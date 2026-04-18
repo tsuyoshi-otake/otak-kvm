@@ -4,6 +4,7 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using OtakKvm.Core;
 using OtakKvm.Transport.Legacy.Bridge;
+using OtakKvm.Transport.Legacy.Clipboard;
 using OtakKvm.Transport.Legacy.Crypto;
 using OtakKvm.Transport.Legacy.Protocol;
 using OtakKvm.Transport.Legacy.Wire;
@@ -44,6 +45,7 @@ public sealed class LegacyPeer : IPeer
     private readonly CancellationTokenSource _cts;
     private readonly LegacyPeerContext _context;
     private readonly ILogger _logger;
+    private readonly LegacyClipboardReassembler _clipboardReassembler = new();
     private Task? _readPump;
     private Task? _writePump;
     private PeerState _state = PeerState.Discovered;
@@ -249,7 +251,23 @@ public sealed class LegacyPeer : IPeer
 
                 errors.MarkValidPacket();
 
-                var evt = LegacyEventConverter.ToInputEvent(frame.Packet, _context.Clock.UnixNanosNow());
+                var ts = _context.Clock.UnixNanosNow();
+
+                // Clipboard text is streamed as a sequence of ClipboardText
+                // chunks + a ClipboardDataEnd terminator. Run them through the
+                // reassembler instead of the single-packet converter.
+                if (frame.Packet.Type is LegacyPackageType.ClipboardText or LegacyPackageType.ClipboardDataEnd)
+                {
+                    var clip = _clipboardReassembler.TryConsume(frame.Packet, ts);
+                    if (clip is not null)
+                    {
+                        await _incoming.Writer.WriteAsync(clip, ct).ConfigureAwait(false);
+                    }
+
+                    continue;
+                }
+
+                var evt = LegacyEventConverter.ToInputEvent(frame.Packet, ts);
                 if (evt is null)
                 {
                     _logger.LogTrace(
@@ -281,6 +299,22 @@ public sealed class LegacyPeer : IPeer
         {
             await foreach (var evt in _outgoing.Reader.ReadAllAsync(ct).ConfigureAwait(false))
             {
+                if (evt is ClipboardTextEvent clip)
+                {
+                    var packets = LegacyClipboardFraming.Encode(
+                        clip.Text,
+                        _context.SelfId,
+                        clip.Target,
+                        () => Interlocked.Increment(ref _outgoingSeq));
+                    foreach (var p in packets)
+                    {
+                        await _writer.WriteAsync(p, ct).ConfigureAwait(false);
+                    }
+
+                    await _writer.FlushAsync(ct).ConfigureAwait(false);
+                    continue;
+                }
+
                 var id = Interlocked.Increment(ref _outgoingSeq);
                 var packet = LegacyEventConverter.FromInputEvent(evt, _context.SelfMachineName, id);
                 if (packet is null)
