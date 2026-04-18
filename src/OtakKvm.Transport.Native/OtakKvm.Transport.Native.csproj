@@ -4,6 +4,14 @@
     <TargetFramework>net10.0</TargetFramework>
     <RootNamespace>OtakKvm.Transport.Native</RootNamespace>
     <AssemblyName>OtakKvm.Transport.Native</AssemblyName>
+    <!--
+      System.Net.Quic targets are gated by [SupportedOSPlatform("windows")|("linux")|("macOS")].
+      otak-kvm is Windows-only as a runtime, so anchor this assembly's
+      supported-platform to windows and silence the cross-platform CA1416
+      reachability analyzer.
+    -->
+    <SupportedOSPlatformVersion>10.0.19041.0</SupportedOSPlatformVersion>
+    <NoWarn>$(NoWarn);CA1416</NoWarn>
   </PropertyGroup>
 
   <ItemGroup>
