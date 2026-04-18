@@ -32,6 +32,8 @@ try
     builder.Logging.ClearProviders();
     builder.Services.AddSerilog();
 
+    builder.Services.Configure<OtakKvmOptions>(
+        builder.Configuration.GetSection(OtakKvmOptions.SectionName));
     builder.Services.AddSingleton<IOtakKvmClock, SystemClock>();
     builder.Services.AddSingleton<PacketRouter>();
     builder.Services.AddHostedService<KvmWorker>();
