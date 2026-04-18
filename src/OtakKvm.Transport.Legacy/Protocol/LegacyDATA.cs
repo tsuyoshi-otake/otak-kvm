@@ -97,11 +97,62 @@ public struct LegacyDATA
     }
 
     /// <summary>
+    /// Offset of the clipboard payload chunk inside a big packet. MWB
+    /// streams clipboard data as a sequence of big packets whose bytes 16..63
+    /// are a raw chunk of the UTF-16 clipboard content. See
+    /// <c>Core/Clipboard.cs:253-306</c>.
+    /// </summary>
+    public const int ClipboardChunkOffset = 16;
+
+    /// <summary>
+    /// Size of the clipboard payload chunk in each big packet (48 bytes).
+    /// </summary>
+    public const int ClipboardChunkSize = 48;
+
+    /// <summary>
     /// Expose the struct's native bytes as a span. The returned span aliases
     /// this instance's storage — do not escape it.
     /// </summary>
     public Span<byte> AsBytes() =>
         MemoryMarshal.AsBytes(MemoryMarshal.CreateSpan(ref this, 1));
+
+    /// <summary>
+    /// Write a clipboard payload chunk into this big-packet's body. The chunk
+    /// occupies bytes 16..63 of the struct, overlapping the union fields.
+    /// The caller must have set <see cref="Type"/> to one of the clipboard
+    /// types. Shorter chunks are zero-padded.
+    /// </summary>
+    public void WriteClipboardChunk(ReadOnlySpan<byte> chunk)
+    {
+        if (chunk.Length > ClipboardChunkSize)
+        {
+            throw new ArgumentException(
+                $"Clipboard chunk must be <= {ClipboardChunkSize} bytes.", nameof(chunk));
+        }
+
+        var body = AsBytes().Slice(ClipboardChunkOffset, ClipboardChunkSize);
+        body.Clear();
+        chunk.CopyTo(body);
+    }
+
+    /// <summary>
+    /// Copy this big-packet's clipboard payload chunk (bytes 16..63) into the
+    /// destination span, which must be at least <see cref="ClipboardChunkSize"/>
+    /// bytes.
+    /// </summary>
+    public readonly void ReadClipboardChunk(Span<byte> destination)
+    {
+        if (destination.Length < ClipboardChunkSize)
+        {
+            throw new ArgumentException(
+                $"Destination must be at least {ClipboardChunkSize} bytes.", nameof(destination));
+        }
+
+        var self = this;
+        MemoryMarshal.AsBytes(MemoryMarshal.CreateSpan(ref self, 1))
+            .Slice(ClipboardChunkOffset, ClipboardChunkSize)
+            .CopyTo(destination);
+    }
 
     /// <summary>
     /// Copy the struct's native bytes into the destination span. <paramref name="dest"/>
