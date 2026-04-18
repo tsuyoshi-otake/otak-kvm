@@ -105,16 +105,17 @@ public struct LegacyDATA
 
     /// <summary>
     /// Copy the struct's native bytes into the destination span. <paramref name="dest"/>
-    /// must be at least 64 bytes (or 32 for a small packet).
+    /// must be at least <see cref="WireSize"/> bytes (32 for small, 64 for big).
     /// </summary>
-    public readonly void CopyTo(Span<byte> dest)
+    public void CopyTo(Span<byte> dest)
     {
-        if (dest.Length < WireSize)
+        var size = WireSize;
+        if (dest.Length < size)
         {
-            throw new ArgumentException($"Destination span must be at least {WireSize} bytes.", nameof(dest));
+            throw new ArgumentException($"Destination span must be at least {size} bytes.", nameof(dest));
         }
 
-        MemoryMarshal.Write(dest, in this);
+        AsBytes()[..size].CopyTo(dest);
     }
 
     /// <summary>
