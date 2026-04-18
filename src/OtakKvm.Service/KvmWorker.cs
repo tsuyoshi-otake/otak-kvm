@@ -9,6 +9,8 @@ using Microsoft.Extensions.Options;
 using OtakKvm.Bridge;
 using OtakKvm.Core;
 using OtakKvm.Input;
+using OtakKvm.Ipc;
+using OtakKvm.Ipc.JsonRpc;
 using OtakKvm.Transport.Legacy.Server;
 using OtakKvm.Transport.Legacy.Session;
 using OtakKvm.Transport.Native.Crypto;
@@ -104,6 +106,36 @@ internal sealed class KvmWorker(
             mdns = new MdnsAdvertiser(logger);
             mdns.Start(router.SelfId, Environment.MachineName, (ushort)opts.NativeListenPort);
         }
+
+        // ---- IPC ----
+        await using var ipcServer = new NdjsonRpcServer(OtakKvmIpcConstants.PipeName, logger);
+        var localNativeServer = nativeServer;
+        var localLegacyServer = legacyServer;
+        var localMdns = mdns;
+        var localOpts = opts;
+        ipcServer.RegisterMethod<string>("ping", (_, _) => Task.FromResult("pong"));
+        ipcServer.RegisterMethod<ServiceStatusSnapshot>("getState", (_, _) =>
+        {
+            var peers = router.Peers
+                .Select(p => new PeerSnapshot(p.Id.Value, p.DisplayName, p.Kind.ToString(), p.State.ToString()))
+                .ToArray();
+            var nativeEndpoint = localNativeServer?.LocalEndPoint?.ToString();
+            var legacyEndpoint = localLegacyServer?.LocalEndPoint?.ToString();
+            var mdnsInstance = localMdns is not null
+                ? $"{Environment.MachineName}-{router.SelfId.Value:X8}"
+                : null;
+            return Task.FromResult(new ServiceStatusSnapshot(
+                SelfId: router.SelfId.Value,
+                SelfName: Environment.MachineName,
+                NativeEndpoint: nativeEndpoint,
+                LegacyEndpoint: legacyEndpoint,
+                MdnsInstance: mdnsInstance,
+                CaptureEnabled: localOpts.CaptureInput,
+                Peers: peers));
+        });
+        ipcServer.Start();
+        logger.LogInformation("IPC server listening on pipe \\\\.\\pipe\\{Pipe}",
+            OtakKvmIpcConstants.PipeName);
 
         using var engine = new InputEngine(logger);
         Task? captureDrain = null;

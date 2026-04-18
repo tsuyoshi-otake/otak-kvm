@@ -14,15 +14,31 @@
                 Appearance="Secondary"
                 Text="モダンなソフトウェア KVM と Mouse Without Borders 互換ブリッジ。" />
 
-            <ui:CardExpander Margin="0,0,0,12">
+            <ui:CardExpander IsExpanded="True" Margin="0,0,0,12">
                 <ui:CardExpander.Header>
-                    <StackPanel>
-                        <ui:TextBlock FontTypography="BodyStrong" Text="接続状態" />
-                        <ui:TextBlock Appearance="Secondary" Text="現在のサービス状態を表示" />
+                    <StackPanel Orientation="Horizontal">
+                        <StackPanel>
+                            <ui:TextBlock FontTypography="BodyStrong" Text="サービス状態" />
+                            <ui:TextBlock
+                                x:Name="ServiceStatusHeader"
+                                Appearance="Secondary"
+                                Text="未接続" />
+                        </StackPanel>
                     </StackPanel>
                 </ui:CardExpander.Header>
                 <StackPanel>
-                    <ui:TextBlock Text="TODO: Service IPC が未接続。接続後にステータスを表示する。" />
+                    <StackPanel Orientation="Horizontal" Margin="0,0,0,12">
+                        <ui:Button
+                            x:Name="RefreshButton"
+                            Click="OnRefreshClick"
+                            Content="状態を取得"
+                            Icon="{ui:SymbolIcon ArrowSync24}" />
+                    </StackPanel>
+                    <ui:TextBlock
+                        x:Name="ServiceStatusDetail"
+                        FontFamily="Consolas"
+                        TextWrapping="Wrap"
+                        Text="Service に接続されていません。『状態を取得』を押してください。" />
                 </StackPanel>
             </ui:CardExpander>
 
@@ -30,15 +46,14 @@
                 <ui:CardExpander.Header>
                     <StackPanel>
                         <ui:TextBlock FontTypography="BodyStrong" Text="Legacy (MWB) 互換" />
-                        <ui:TextBlock Appearance="Secondary" Text="Mouse Without Borders との相互運用を有効化" />
+                        <ui:TextBlock Appearance="Secondary" Text="Mouse Without Borders との相互運用" />
                     </StackPanel>
                 </ui:CardExpander.Header>
                 <StackPanel>
-                    <ui:ToggleSwitch Content="TCP 15100/15101 で listen する" IsChecked="True" />
                     <ui:TextBlock
-                        Margin="0,8,0,0"
                         Appearance="Secondary"
-                        Text="MWB 1.x / 2.x と互換。暗号化強度は制限あり。" />
+                        TextWrapping="Wrap"
+                        Text="appsettings.json の OtakKvm:LegacySecurityCode を設定すると Service が TCP 15101 で listen し、MWB 1.x / 2.x と相互運用できます。" />
                 </StackPanel>
             </ui:CardExpander>
         </StackPanel>
