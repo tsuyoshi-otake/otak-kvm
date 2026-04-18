@@ -1,0 +1,27 @@
+<Page
+    x:Class="OtakKvm.App.Views.PeersView"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:ui="http://schemas.lepo.co/wpfui/2022/xaml"
+    Title="ピア">
+    <Grid Margin="24">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+        </Grid.RowDefinitions>
+
+        <StackPanel Grid.Row="0" Orientation="Horizontal">
+            <ui:Button Content="Native ピア追加" Icon="{ui:SymbolIcon Add24}" />
+            <ui:Button
+                Margin="8,0,0,0"
+                Content="Legacy (MWB) ピア追加"
+                Icon="{ui:SymbolIcon LinkAdd24}" />
+        </StackPanel>
+
+        <ui:Card Grid.Row="1" Margin="0,16,0,0">
+            <ui:TextBlock
+                Appearance="Secondary"
+                Text="TODO: ListView で既知ピアを表示 (Kind, State, DisplayName)。ViewModel は IPC 経由で Service から受信。" />
+        </ui:Card>
+    </Grid>
+</Page>

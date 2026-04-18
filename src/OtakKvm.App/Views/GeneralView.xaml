@@ -1,0 +1,46 @@
+<Page
+    x:Class="OtakKvm.App.Views.GeneralView"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:ui="http://schemas.lepo.co/wpfui/2022/xaml"
+    Title="全般">
+    <ScrollViewer Padding="24">
+        <StackPanel Orientation="Vertical">
+            <ui:TextBlock
+                FontTypography="TitleLarge"
+                Text="otak-kvm" />
+            <ui:TextBlock
+                Margin="0,4,0,24"
+                Appearance="Secondary"
+                Text="モダンなソフトウェア KVM と Mouse Without Borders 互換ブリッジ。" />
+
+            <ui:CardExpander Margin="0,0,0,12">
+                <ui:CardExpander.Header>
+                    <StackPanel>
+                        <ui:TextBlock FontTypography="BodyStrong" Text="接続状態" />
+                        <ui:TextBlock Appearance="Secondary" Text="現在のサービス状態を表示" />
+                    </StackPanel>
+                </ui:CardExpander.Header>
+                <StackPanel>
+                    <ui:TextBlock Text="TODO: Service IPC が未接続。接続後にステータスを表示する。" />
+                </StackPanel>
+            </ui:CardExpander>
+
+            <ui:CardExpander Margin="0,0,0,12">
+                <ui:CardExpander.Header>
+                    <StackPanel>
+                        <ui:TextBlock FontTypography="BodyStrong" Text="Legacy (MWB) 互換" />
+                        <ui:TextBlock Appearance="Secondary" Text="Mouse Without Borders との相互運用を有効化" />
+                    </StackPanel>
+                </ui:CardExpander.Header>
+                <StackPanel>
+                    <ui:ToggleSwitch Content="TCP 15100/15101 で listen する" IsChecked="True" />
+                    <ui:TextBlock
+                        Margin="0,8,0,0"
+                        Appearance="Secondary"
+                        Text="MWB 1.x / 2.x と互換。暗号化強度は制限あり。" />
+                </StackPanel>
+            </ui:CardExpander>
+        </StackPanel>
+    </ScrollViewer>
+</Page>
