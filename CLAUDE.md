@@ -1,0 +1,127 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+## Project summary
+
+otak-kvm is a Windows-only software KVM that aims to replace Microsoft Mouse
+Without Borders (MWB) while retaining wire-level compatibility with it.
+The full rationale and architecture live in [`docs/DESIGN.md`](docs/DESIGN.md).
+Read that before making non-trivial design decisions — this file is the
+operational crib sheet, not the source of truth.
+
+Runtime: **.NET 10 (RC1)** pinned via `global.json`. `Directory.Packages.props`
+uses central package management, so add package versions there, not in csprojs.
+
+## Common commands
+
+All commands run from the repository root unless noted.
+
+```bash
+# Build the whole solution
+dotnet build
+
+# Run all tests (Core currently has the only populated test project)
+dotnet test
+
+# Run a single test class / single test
+dotnet test tests/OtakKvm.Core.Tests/OtakKvm.Core.Tests.csproj --filter "FullyQualifiedName~MachineMatrixTests"
+dotnet test tests/OtakKvm.Core.Tests/OtakKvm.Core.Tests.csproj --filter "FullyQualifiedName=OtakKvm.Core.Tests.PacketRouterTests.DispatchRemote_DoesNotEchoBack"
+
+# Run the WPF tray app (sideload, user session)
+dotnet run --project src/OtakKvm.App
+
+# Run the Windows Service host in foreground console mode (for dev)
+dotnet run --project src/OtakKvm.Service
+```
+
+The service installs as a real Windows Service via
+`Microsoft.Extensions.Hosting.WindowsServices`; during development just run it
+from the console. Logs go to `%ProgramData%\otak-kvm\logs\service-*.log`.
+
+## Architecture (big picture)
+
+Three facts make this codebase unusual and should inform every change:
+
+**1. Two transports, one event type.**  otak-kvm speaks both its own QUIC-based
+protocol (`OtakKvm.Transport.Native`) and the MWB 2008-vintage TCP protocol
+(`OtakKvm.Transport.Legacy`) at the same time. Everything upstream of the
+transports works with a single canonical type hierarchy defined in
+`src/OtakKvm.Core/InputEvent.cs`. Each transport is responsible for
+serializing to/from `InputEvent` on its own wire format. **Never** leak
+protocol-specific types (MWB `DATA`, QUIC envelopes) past the transport
+boundary — the Bridge layer would break.
+
+**2. The host is a bridge.**  An otak-kvm instance can simultaneously route
+events between a Native peer and a Legacy peer (e.g. Win11 talks QUIC to
+another Win11 box while speaking MWB TCP to a Windows XP machine running
+MWB 1.x). Routing lives in `OtakKvm.Core/PacketRouter.cs`, which uses an
+origin-id + timestamp TTL cache (`OriginCache`, default 2s) to prevent
+A→B→A echo when a host is bridging. When you add a new event type, make
+sure both transports can round-trip it and that the router dispatches it
+correctly in all three cases: local-originated broadcast, local-originated
+targeted, and remote-originated forwarding.
+
+**3. MachineId is intentionally MWB-compatible.**  `MachineId` is a 32-bit
+integer derived via `SHA256(mac || hostname)[0..4]`. This collides with
+MWB's identifier scheme on purpose — otak-kvm peers must be indistinguishable
+from MWB peers inside an MWB machine pool. Do not widen it to 64-bit
+without an explicit design decision.
+
+### Process topology
+
+- **`OtakKvm.Service`** runs as a Windows Service under `LocalSystem` so
+  input injection works across UAC prompts / secure desktop. It owns
+  `PacketRouter`, input hooks, transports, and the named-pipe IPC.
+- **`OtakKvm.App`** is the WPF tray/UI process that runs in the user session
+  and talks to the service via `OtakKvm.Ipc`. It does not touch transports
+  or input hooks directly.
+
+IPC between them is a named pipe `\\.\pipe\otak-kvm.service` (JSON-RPC 2.0).
+The App only observes and issues control commands; input events never
+cross the pipe.
+
+### Project layout (non-obvious bits)
+
+| Project | Notes |
+|---|---|
+| `OtakKvm.Core` | Pure `net10.0`, no Windows types. Keep it that way so tests run fast and the door to future cross-platform work stays open. |
+| `OtakKvm.Transport.Native` | QUIC via `System.Net.Quic`, mDNS via `Makaretu.Dns.Multicast`. |
+| `OtakKvm.Transport.Legacy` | MWB binary protocol. `DATA` struct uses `[StructLayout(LayoutKind.Explicit, Size=…)]` because the byte layout must match 2008-era MWB — do not refactor into "cleaner" records without confirming byte-compatibility. |
+| `OtakKvm.Bridge` | Pumps `InputEvent`s between `IPeer`s. Only place allowed to see both `Transport.Native` and `Transport.Legacy`. |
+| `OtakKvm.Input`, `OtakKvm.Clipboard`, `OtakKvm.Ipc`, `OtakKvm.Service`, `OtakKvm.App` | All target `net10.0-windows10.0.19041.0`. The `-windows10.0.19041.0` suffix is required; a bare `net10.0-windows` TFM combined with `SupportedOSPlatformVersion=10.0.19041.0` fails the SDK check. |
+
+### UI
+
+The WPF App uses **WPF-UI (Wpf.Ui)** for Fluent-styled controls and
+**H.NotifyIcon.Wpf** for the tray icon. `TrayHost` owns a single persistent
+`TaskbarIcon` for the app lifetime (MWB's `frmScreen` pattern). Closing
+`MainWindow` hides it rather than exiting — exit is driven by the tray
+context menu. When the user wants a specific page, call
+`MainWindow.NavigateTo(nameof(Views.PagesXxxView))`.
+
+## Reference: Mouse Without Borders source
+
+MWB (MIT licensed) is the primary reference for the Legacy transport and
+for input hook / tray UX behaviour. Expect to consult it often.
+
+- Shallow clone lives at `C:\Users\developer\tmp\mwb-src` (outside this repo).
+- Key files: `App/Core/DATA.cs` (packet struct), `App/Core/PackageType.cs`
+  (57 packet types), `App/Core/Encryption.cs` (AES-CBC + magic number),
+  `App/Class/SocketStuff.cs` (connect/reconnect loop), `App/Class/InputHook.cs`
+  (WH_MOUSE_LL / WH_KEYBOARD_LL), `App/Form/frmScreen.cs` (NotifyIcon usage).
+- The on-wire format has been stable since 2008, so MWB 1.x (XP SP3) is
+  still a supported interop target — see `docs/DESIGN.md` §6.2.
+- When porting MWB code, preserve the MIT attribution in `LICENSE`
+  (already present).
+
+## Working on features
+
+Milestones (from `docs/DESIGN.md` §15) run **M1 → M8**; we are currently
+between M0 (scaffolding complete) and M1 (protocol reverse engineering).
+Before starting non-trivial work, check whether that work is still gated
+by an earlier milestone.
+
+Style knobs: `Directory.Build.props` sets `TreatWarningsAsErrors=true` but
+relaxes style analyzers (`EnforceCodeStyleInBuild=false`). If you tighten
+analyzers, update `.editorconfig` rather than per-project csprojs.

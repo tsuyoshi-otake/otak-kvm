@@ -67,9 +67,10 @@ Microsoft Mouse Without Borders (以下 MWB) は 2008 年に Truong Do によっ
 │                                │  ┌──▼──────┐  ┌────▼───┐ │     │
 │                                │  │ Native  │  │ Legacy │ │     │
 │                                │  │  QUIC + │  │  TCP   │ │     │
-│                                │  │  mDNS   │  │ 15100/ │ │     │
-│                                │  │         │  │ 15101/ │ │     │
-│                                │  │         │  │ 15102  │ │     │
+│                                │  │  mDNS   │  │ 15101  │ │     │
+│                                │  │         │  │ (ctrl) │ │     │
+│                                │  │         │  │ 15100  │ │     │
+│                                │  │         │  │ (clip) │ │     │
 │                                │  └──┬──────┘  └───┬────┘ │     │
 │                                └─────┼─────────────┼──────┘     │
 └──────────────────────────────────────┼─────────────┼────────────┘
@@ -99,7 +100,7 @@ Microsoft Mouse Without Borders (以下 MWB) は 2008 年に Truong Do によっ
 | `OtakKvm.Transport.Legacy` | MWB 互換の TCP トランスポート。`DATA` 構造体 / `PackageType` / AES-CBC 暗号の移植 | なし (MWB コードを MIT ライセンス下で参考) |
 | `OtakKvm.Bridge` | Native ⇄ Legacy 間の `InputEvent` 変換、ルーティングループ防止 | Core, Transport.* |
 | `OtakKvm.Input` | Win32 低レベルフック (WH_MOUSE_LL / WH_KEYBOARD_LL) + `SendInput` 注入 | Core |
-| `OtakKvm.Clipboard` | Native 側クリップボード転送 + MWB 15102 HTTP風プロトコル互換 | Core |
+| `OtakKvm.Clipboard` | Native 側クリップボード転送 + MWB 互換 (制御パケットは 15101、本体転送は 15100 の別 TCP) | Core |
 | `OtakKvm.Service` | Windows Service ホスト (SYSTEM) | `Microsoft.Extensions.Hosting.WindowsServices`, 上記全部 |
 | `OtakKvm.Ipc` | App ⇄ Service 間の named pipe プロトコル | Core |
 | `OtakKvm.App` | WinUI 3 設定/状態 UI (user) | WinUI 3, Ipc |
@@ -251,47 +252,66 @@ message Envelope {
 
 ### 6.2 Legacy プロトコル (otak-kvm ↔ MWB)
 
-**トランスポート**: TCP 15100 (主), 15101 (awake), 15102 (clipboard HTTP風)
+> 詳細は [`docs/PROTOCOL-LEGACY.md`](PROTOCOL-LEGACY.md) を参照。本節はサマリ。
 
-**パケット**: MWB の `DATA` 構造体 (`[StructLayout(LayoutKind.Explicit)]`, 固定サイズ 40 / 1040 バイト)。otak-kvm 側で C# で再実装する:
+**トランスポート**: 2 本の TCP コネクションを使う。既定ベースポートは `TcpPort = 15100`:
+- **制御/入力用**: `TcpPort + 1 = 15101` (`MessageServer` / `MainTCPRoutine`)
+- **クリップボード用**: `TcpPort = 15100` (`ClipboardServer`, 大きめデータ転送時のみ都度 connect)
+
+**パケット**: MWB の `DATA` 構造体 (`[StructLayout(LayoutKind.Explicit)]`)。**固定サイズ 32B (small) / 64B (big)**。
+MWB の `Core/Package.cs` で `PACKAGE_SIZE = 32`, `PACKAGE_SIZE_EX = 64`:
 
 ```csharp
-[StructLayout(LayoutKind.Explicit, Size = 40)]
+[StructLayout(LayoutKind.Explicit, Size = 64)]   // 64B で固定、small は先頭 32B のみ使う
 internal struct LegacyDATA
 {
-    [FieldOffset(0)] public PackageType Type;        // 4B
-    [FieldOffset(4)] public int Id;                  // 4B
-    [FieldOffset(8)] public uint Src;                // MachineId
-    [FieldOffset(12)] public uint Des;               // MachineId
-    [FieldOffset(16)] public long DateTime;          // 8B
-    [FieldOffset(24)] public KEYBDDATA Kd;           // union
-    [FieldOffset(24)] public MOUSEDATA Md;           // union
-    [FieldOffset(24)] public uint Machine1;
-    [FieldOffset(28)] public uint Machine2;
-    [FieldOffset(32)] public uint Machine3;
-    [FieldOffset(36)] public uint Machine4;
-    // "Big" バリアント (1040 バイト) は MachineName / Heartbeat_ex / Clipboard 用
+    [FieldOffset(0)]  public PackageType Type;   // 4B (byte[0] がヘッダ: Type/Checksum/Magic)
+    [FieldOffset(4)]  public int Id;             // 4B
+    [FieldOffset(8)]  public uint Src;           // MachineId
+    [FieldOffset(12)] public uint Des;           // MachineId
+    [FieldOffset(16)] public long DateTime;      // 8B (union の一員)
+    [FieldOffset(16)] public MOUSEDATA Md;       // union: Mouse packet
+    [FieldOffset(16)] public KEYBDDATA Kd;       // union: Keyboard packet
+    [FieldOffset(16)] public uint Machine1;      // union: Handshake
+    [FieldOffset(20)] public uint Machine2;
+    [FieldOffset(24)] public uint Machine3;
+    [FieldOffset(28)] public uint Machine4;
+    // ここまで 32B = PACKAGE_SIZE (small packet)
+    [FieldOffset(32)] public long MachineNameP1; // 以下 32B は big packet (Hello / Heartbeat / Handshake 等)
+    [FieldOffset(40)] public long MachineNameP2;
+    [FieldOffset(48)] public long MachineNameP3;
+    [FieldOffset(56)] public long MachineNameP4;
 }
 ```
 
-`PackageType` enum は MWB の `PackageType.cs` をそのまま移植 (57 個の値)。
+**ヘッダ** (最初の 4 バイト):
+- `bytes[0]` = `PackageType`
+- `bytes[1]` = checksum (`bytes[2..32]` の単純バイト和)
+- `bytes[2]` = magic の bit 16-23 (`(MagicNumber >> 16) & 0xFF`)
+- `bytes[3]` = magic の bit 24-31 (`(MagicNumber >> 24) & 0xFF`)
 
-**暗号**: MWB の `Encryption.cs` ロジックを再現:
-- ユーザ入力のセキュリティコード文字列 → SHA-1 → AES-128 鍵
-- CBC モード、初期 IV は `ulong.MaxValue.ToString()` 派生、連鎖 IV
-- パケット先頭に magic number (XOR 混入) で整合性チェック
+`PackageType` enum は MWB の `PackageType.cs` をそのまま移植 (25 個の具体値 + Invalid/Error/Matrix フラグ)。
+
+**暗号** (MWB `Core/Encryption.cs`):
+- **鍵導出**: `Rfc2898DeriveBytes(passphrase, salt, 50000, HashAlgorithmName.SHA512)` で **32B (=256bit)**
+  - `passphrase` = ユーザ入力のセキュリティコード (最低 16 文字)
+  - `salt` = `ulong.MaxValue.ToString()` = `"18446744073709551615"` (20B)
+- **暗号スイート**: AES-**256**-CBC、`PaddingMode.Zeros`、`BlockSize = 16`
+- **IV**: 初期 IV は `"18446744073709551615"` を 16B に切り詰め (`"1844674407370955"`)、以降は CBC で連鎖
+- **Magic number**: SHA-512 を初回ハッシュ後 **50000 回反復** し、`(h[0]<<23) | (h[1]<<16) | (h[-1]<<8) | h[2]` で 32bit 抽出。上位 16bit のみパケット検証に使う
 
 **ハンドシェイク** (MWB プロトコル):
-1. TCP 15100 に connect
-2. `PackageType.Handshake` を送信 (MachineName + MachineId)
-3. 相手から `PackageType.HandshakeAck` を受信
-4. `PackageType.Hello` 交換で machine pool に登録
-5. 以降 `PackageType.Mouse` / `PackageType.Keyboard` / `PackageType.Heartbeat` を流し続ける
+1. Client: TCP 15101 に connect し、`Handshake` パケットを **10 連射** (Machine1-4 はランダム値)
+2. Server: 最初の `Handshake` を受け取ったら `HandshakeAck` を返す。`Machine1..4` は **ビット反転** (`~`) した値を詰める
+3. Client: 返ってきた ACK の `Machine1..4` が `~(元の値)` と一致するかを検証
+4. 検証成功で `SocketStatus = Connected`、以降 `Mouse` / `Keyboard` / `Heartbeat` を流す
+5. ACK 検証失敗が 10 回を超えると `InvalidKey` で強制切断
 
 **再接続戦略**:
 - MWB 由来の弱点は残る (素の TCP、NIC 切替非対応)
-- 定期的な heartbeat (既定 30 秒) タイムアウトで再 connect を試みる
-- 指数バックオフは otak-kvm 側で強化 (MWB の既定は単純間隔)
+- 連続 5 エラーでソケット閉鎖、60 秒接続タイムアウト
+- WSAEADDRINUSE (10048) は 10 秒 sleep、その他は 5 秒 sleep
+- 指数バックオフは otak-kvm 側で強化 (MWB は単純間隔)
 
 ### 6.3 ブリッジルール (Bridge)
 
@@ -303,7 +323,7 @@ otak-kvm ホスト A が Native ピア B と Legacy ピア XP の両方に接続
 |---|---|
 | `MouseMoveEvent {DeltaX, DeltaY}` | `LegacyDATA {Type=Mouse, Md.dx, Md.dy}` |
 | `KeyEvent {VirtualKey, ScanCode, State}` | `LegacyDATA {Type=Keyboard, Kd.wVk, Kd.wScan, Kd.dwFlags}` |
-| `ClipboardTextEvent` | TCP 15102 の HTTP風プロトコルで送信 |
+| `ClipboardTextEvent` | Base ポート (15100) の別 TCP コネクション経由で送信 |
 | `MouseWheelEvent` | `LegacyDATA {Type=MouseWheel, Md.dwMouseData}` |
 
 **ループ防止**:
@@ -405,8 +425,9 @@ otak-kvm ホスト A が Native ピア B と Legacy ピア XP の両方に接続
 - 1MB 超は別 QUIC ストリームを開いて送る (転送中のキーボード/マウスを詰まらせない)
 
 ### 11.2 Legacy モード (MWB 互換)
-- MWB は TCP 15102 で HTTP風プロトコルを使う。otak-kvm も同じポート/同じプロトコルを実装
-- `PackageType.ClipboardAsk` → `PackageType.Clipboard` の往復でメタデータ交換、実データは 15102 で別コネクション
+- 制御パケット (`PackageType.Clipboard` / `ClipboardAsk` / `ClipboardPush` など) は **15101 の制御コネクション** に乗る
+- 実データは **15100 のベースポートで別 TCP コネクションを都度 open** して転送 (MWB `Class/SocketStuff.cs:1633-1720`, `Core/Clipboard.cs:ShakeHand`)
+- `PackageType.ClipboardAsk` → 相手が 15100 に connect back → `Clipboard.ShakeHand` で post action 合意 → 本体転送
 
 ---
 
@@ -480,14 +501,14 @@ otak-kvm/
 - **成功基準**: MWB プロトコルの全パケット型が文書化されている
 
 ### M2: Core + Legacy Transport (3w)
-- [ ] `OtakKvm.Core` (`InputEvent`, `IPeer`, `MachineMatrix`, `PacketRouter`)
-- [ ] `OtakKvm.Transport.Legacy` (TCP 15100 の listen + connect、`LegacyDATA` の SerDes、AES 暗号)
+- [x] `OtakKvm.Core` (`InputEvent`, `IPeer`, `MachineMatrix`, `PacketRouter`) ← M0 で済
+- [ ] `OtakKvm.Transport.Legacy` (TCP 15101 の listen + connect、`LegacyDATA` の SerDes、AES-256-CBC 暗号)
 - [ ] CLI の簡易ハーネスから MWB 2.2.1 に接続してマウス移動パケットを送信できる
 - **成功基準**: Win11 otak-kvm CLI ↔ MWB 2.2.1 でマウス共有が動く
 
 ### M3: Legacy ↔ XP (1w)
 - [ ] XP SP3 VM の MWB 1.x にも同じ CLI で接続できることを確認
-- [ ] `PackageType.ClipboardAsk` / 15102 チャネルを実装
+- [ ] `PackageType.ClipboardAsk` と 15100 ポートのサブコネクションを実装
 - **成功基準**: otak-kvm CLI ↔ XP MWB でマウス + クリップボード (テキスト) が動く
 
 ### M4: Service + Input HAL (3w)
@@ -526,7 +547,7 @@ otak-kvm/
 1. **Protobuf vs MessagePack**: Native プロトコルのシリアライゼーション。Protobuf は schema tooling が強いが依存が重い。MessagePack-CSharp は軽量だが schema evolution がゆるい。現状は Protobuf 寄りだがベンチ次第。
 2. **MachineId 衝突**: MWB は 32bit。otak-kvm Native は 64bit にするか? → 互換性のため 32bit で揃える方針でいくが、Native-only 運用では 128bit UUID も持てるようにする余地は残す。
 3. **ARM64 ビルド**: WinUI 3 は ARM64 対応するが、NativeAOT + WinUI 3 の組み合わせはまだ癖がある。M7 で検証。
-4. **Legacy クリップボードのファイル転送**: MWB は 15102 で 100MB 超のファイルも転送可能。otak-kvm では v1 でテキスト + 画像のみ対応、ファイルは v2 に後送り?
+4. **Legacy クリップボードのファイル転送**: MWB は 15100 の都度コネクションで 100MB 超のファイルも転送可能。otak-kvm では v1 でテキスト + 画像のみ対応、ファイルは v2 に後送り?
 5. **MWB との UX 互換**: MWB のホットキー (`Ctrl×4`) 等を既定でサポートするかどうか。Legacy ユーザの移行体験のためには推奨。
 
 ---
