@@ -31,3 +31,7 @@ csharp_style_prefer_pattern_matching = true:suggestion
 csharp_style_conditional_delegate_call = true:suggestion
 # Braces
 csharp_prefer_braces = true:suggestion
+
+[tests/**/*.cs]
+# xUnit1051 asks for TestContext.Current.CancellationToken on every async call — too noisy for unit tests.
+dotnet_diagnostic.xUnit1051.severity = none
