@@ -11,9 +11,13 @@
         </Grid.RowDefinitions>
 
         <StackPanel Grid.Row="0" Orientation="Horizontal">
-            <ui:Button Content="Native ピア追加" Icon="{ui:SymbolIcon Add24}" />
+            <ui:Button
+                Click="OnAddNativePeerClick"
+                Content="Native ピア追加"
+                Icon="{ui:SymbolIcon Add24}" />
             <ui:Button
                 Margin="8,0,0,0"
+                Click="OnAddLegacyPeerClick"
                 Content="Legacy (MWB) ピア追加"
                 Icon="{ui:SymbolIcon LinkAdd24}" />
         </StackPanel>
