@@ -1,51 +1,124 @@
+#pragma warning disable CA2252   // System.Net.Quic preview APIs
+
+using System.Net;
 using System.Net.NetworkInformation;
+using System.Security.Cryptography.X509Certificates;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
+using OtakKvm.Bridge;
 using OtakKvm.Core;
 using OtakKvm.Input;
+using OtakKvm.Transport.Legacy.Server;
+using OtakKvm.Transport.Legacy.Session;
+using OtakKvm.Transport.Native.Crypto;
+using OtakKvm.Transport.Native.Discovery;
+using OtakKvm.Transport.Native.Quic;
 
 namespace OtakKvm.Service;
 
 /// <summary>
-/// Background worker that composes the service-side moving parts:
-/// resolves the self machine id, starts the Input HAL (optional in dev),
-/// and holds them open until the host shuts down. Transports and bridge
-/// wiring will land in later milestones.
+/// Composes every long-lived moving part of otak-kvm:
+///
+/// <list type="bullet">
+/// <item><description><see cref="NativeQuicServer"/> on configurable UDP port.</description></item>
+/// <item><description><see cref="LegacyTcpServer"/> on configurable TCP port (MWB-compatible).</description></item>
+/// <item><description><see cref="MdnsAdvertiser"/> broadcasting this host on <c>_otak-kvm._udp.local.</c></description></item>
+/// <item><description><see cref="BridgeService"/> fanning every peer's events through <see cref="PacketRouter"/>.</description></item>
+/// <item><description><see cref="InputEngine"/> (opt-in) capturing local hook events and replaying remote events.</description></item>
+/// </list>
 /// </summary>
-/// <remarks>
-/// Input capture is off by default because a long-running capture in a
-/// console dev-run would swallow every keystroke the developer types into
-/// the host shell. Set <c>OTAKKVM_CAPTURE_INPUT=1</c> (or pass <c>true</c>
-/// via the host config) to exercise the hooks end-to-end.
-/// </remarks>
 internal sealed class KvmWorker(
     ILogger<KvmWorker> logger,
-    PacketRouter router) : BackgroundService
+    IOptions<OtakKvmOptions> options,
+    PacketRouter router,
+    IOtakKvmClock clock) : BackgroundService
 {
-    private const string EnableCaptureEnv = "OTAKKVM_CAPTURE_INPUT";
-
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        logger.LogInformation("otak-kvm service starting (self={SelfId})", router.SelfId);
+        var opts = options.Value;
         router.SelfId = ResolveSelfId();
-        logger.LogInformation("self machine id resolved: {SelfId}", router.SelfId);
+        logger.LogInformation(
+            "otak-kvm starting: self={SelfId} name='{Name}' nativePort={NativePort} legacyPort={LegacyPort}",
+            router.SelfId, Environment.MachineName, opts.NativeListenPort, opts.LegacyListenPort);
 
-        var captureEnabled = string.Equals(
-            Environment.GetEnvironmentVariable(EnableCaptureEnv), "1", StringComparison.Ordinal);
+        await using var bridge = new BridgeService(router, logger);
 
-        using var engine = new InputEngine(logger);
-        Task? drain = null;
-        if (captureEnabled)
+        X509Certificate2? nativeCert = null;
+        NativeQuicServer? nativeServer = null;
+        try
         {
-            engine.Start(router.SelfId);
-            drain = Task.Run(() => DrainCapturedAsync(engine, stoppingToken), CancellationToken.None);
-            logger.LogInformation("Input capture enabled (mouse + keyboard hooks installed).");
+            nativeCert = SelfSignedCertificate.Generate();
+            nativeServer = new NativeQuicServer(
+                nativeCert, router.SelfId, Environment.MachineName,
+                new IPEndPoint(IPAddress.IPv6Any, opts.NativeListenPort),
+                logger);
+            await nativeServer.StartAsync(stoppingToken).ConfigureAwait(false);
+            _ = PumpAcceptedAsync(nativeServer.AcceptedPeers, bridge, "native", stoppingToken);
+            logger.LogInformation(
+                "Native QUIC listener up on {Endpoint}", nativeServer.LocalEndPoint);
+        }
+        catch (PlatformNotSupportedException ex)
+        {
+            logger.LogWarning(ex, "QUIC unavailable on this host; native transport disabled");
+            nativeCert?.Dispose();
+            nativeCert = null;
+        }
+        catch (Exception ex)
+        {
+            logger.LogError(ex, "Failed to start native QUIC listener");
+            nativeCert?.Dispose();
+            nativeCert = null;
+            nativeServer = null;
+        }
+
+        LegacyTcpServer? legacyServer = null;
+        if (!string.IsNullOrWhiteSpace(opts.LegacySecurityCode))
+        {
+            try
+            {
+                var legacyCtx = new LegacyPeerContext(
+                    router.SelfId, Environment.MachineName, opts.LegacySecurityCode, clock);
+                legacyServer = new LegacyTcpServer(
+                    legacyCtx, new IPEndPoint(IPAddress.Any, opts.LegacyListenPort), logger);
+                legacyServer.Start();
+                _ = PumpAcceptedAsync(legacyServer.AcceptedPeers, bridge, "legacy", stoppingToken);
+                logger.LogInformation(
+                    "Legacy MWB listener up on {Endpoint}", legacyServer.LocalEndPoint);
+            }
+            catch (Exception ex)
+            {
+                logger.LogError(ex, "Failed to start legacy MWB listener");
+                legacyServer = null;
+            }
         }
         else
         {
             logger.LogInformation(
-                "Input capture disabled; set {Var}=1 to enable WH_MOUSE_LL / WH_KEYBOARD_LL.",
-                EnableCaptureEnv);
+                "OtakKvm:LegacySecurityCode not set — legacy MWB listener disabled.");
+        }
+
+        MdnsAdvertiser? mdns = null;
+        if (opts.AdvertiseMdns && nativeServer is not null)
+        {
+            mdns = new MdnsAdvertiser(logger);
+            mdns.Start(router.SelfId, Environment.MachineName, (ushort)opts.NativeListenPort);
+        }
+
+        using var engine = new InputEngine(logger);
+        Task? captureDrain = null;
+        if (opts.CaptureInput)
+        {
+            engine.Start(router.SelfId);
+            captureDrain = Task.Run(
+                () => DrainCapturedAsync(engine, stoppingToken),
+                CancellationToken.None);
+            logger.LogInformation("Input capture enabled");
+        }
+        else
+        {
+            logger.LogInformation(
+                "Input capture disabled (set OtakKvm:CaptureInput=true to enable).");
         }
 
         try
@@ -54,61 +127,66 @@ internal sealed class KvmWorker(
         }
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
         {
-            // Graceful shutdown.
+            // Graceful shutdown
         }
 
-        if (drain is not null)
+        logger.LogInformation("otak-kvm shutting down");
+
+        mdns?.Dispose();
+        if (legacyServer is not null)
         {
-            try
-            {
-                await drain.ConfigureAwait(false);
-            }
+            await legacyServer.DisposeAsync().ConfigureAwait(false);
+        }
+
+        if (nativeServer is not null)
+        {
+            await nativeServer.DisposeAsync().ConfigureAwait(false);
+        }
+
+        if (captureDrain is not null)
+        {
+            try { await captureDrain.ConfigureAwait(false); }
             catch (OperationCanceledException) { }
         }
+
+        nativeCert?.Dispose();
     }
 
-    private async Task DrainCapturedAsync(InputEngine engine, CancellationToken ct)
+    private async Task PumpAcceptedAsync<TPeer>(
+        System.Threading.Channels.ChannelReader<TPeer> reader,
+        BridgeService bridge,
+        string kind,
+        CancellationToken ct)
+        where TPeer : IPeer
     {
-        var mouseMoves = 0;
-        var buttons = 0;
-        var keys = 0;
-        using var reportTimer = new PeriodicTimer(TimeSpan.FromSeconds(5));
-
-        var reportTask = Task.Run(async () =>
-        {
-            try
-            {
-                while (await reportTimer.WaitForNextTickAsync(ct).ConfigureAwait(false))
-                {
-                    if (mouseMoves + buttons + keys > 0)
-                    {
-                        logger.LogInformation(
-                            "input stats (last 5s): moves={Moves} buttons={Buttons} keys={Keys}",
-                            mouseMoves, buttons, keys);
-                        Interlocked.Exchange(ref mouseMoves, 0);
-                        Interlocked.Exchange(ref buttons, 0);
-                        Interlocked.Exchange(ref keys, 0);
-                    }
-                }
-            }
-            catch (OperationCanceledException) { }
-        }, CancellationToken.None);
-
         try
         {
-            await foreach (var evt in engine.Captured.ReadAllAsync(ct).ConfigureAwait(false))
+            await foreach (var peer in reader.ReadAllAsync(ct).ConfigureAwait(false))
             {
-                switch (evt)
+                try
                 {
-                    case MouseMoveEvent: Interlocked.Increment(ref mouseMoves); break;
-                    case MouseButtonEvent: Interlocked.Increment(ref buttons); break;
-                    case KeyEvent: Interlocked.Increment(ref keys); break;
+                    bridge.AttachPeer(peer);
+                }
+                catch (Exception ex)
+                {
+                    logger.LogWarning(ex, "Failed to attach {Kind} peer {Id}", kind, peer.Id);
+                    await peer.DisposeAsync().ConfigureAwait(false);
                 }
             }
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+    }
 
-        await reportTask.ConfigureAwait(false);
+    private async Task DrainCapturedAsync(InputEngine engine, CancellationToken ct)
+    {
+        try
+        {
+            await foreach (var evt in engine.Captured.ReadAllAsync(ct).ConfigureAwait(false))
+            {
+                await router.DispatchLocalAsync(evt, ct).ConfigureAwait(false);
+            }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
     }
 
     private static MachineId ResolveSelfId()
