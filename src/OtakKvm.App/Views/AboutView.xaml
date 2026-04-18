@@ -1,0 +1,14 @@
+<Page
+    x:Class="OtakKvm.App.Views.AboutView"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:ui="http://schemas.lepo.co/wpfui/2022/xaml"
+    Title="バージョン情報">
+    <Grid Margin="24">
+        <StackPanel>
+            <ui:TextBlock FontTypography="TitleLarge" Text="otak-kvm" />
+            <ui:TextBlock Appearance="Secondary" Text="MIT licensed. Portions derived from Mouse Without Borders (MIT, Microsoft Corporation)." />
+            <ui:TextBlock Margin="0,16,0,0" Text="https://github.com/tsuyoshi-otake/otak-kvm" />
+        </StackPanel>
+    </Grid>
+</Page>

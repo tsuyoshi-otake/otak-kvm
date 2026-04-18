@@ -1,0 +1,540 @@
+# otak-kvm 設計書
+
+> Status: Draft v0.1 (2026-04-18)
+> Author: tsuyoshi-otake
+> Target platform: Windows (x64 / ARM64)
+> Runtime: .NET 10 (NativeAOT)
+
+---
+
+## 1. 背景と目的
+
+Microsoft Mouse Without Borders (以下 MWB) は 2008 年に Truong Do によって設計された KVM-over-LAN ツールで、現在は PowerToys に統合されている。ワイヤプロトコルは 2008 年以降ほぼ変わっておらず、Windows XP SP3 時代の MWB 1.x と現行版 2.2.1.327 (PowerToys 同梱) は相互運用できる。
+
+一方で MWB には以下の構造的弱点がある:
+
+- **再接続が脆弱**: 素の TCP + 独自ハートビート。スリープ復帰 / Wi-Fi ローミング / NIC 切替で張り直しに 30～60 秒かかる、あるいは UI から手動 Reconnect が必要になる。
+- **発見が固定 IP ベース**: Machine Pool に IP をキャッシュするため、DHCP でアドレスが変わると壊れる。
+- **暗号が古い**: AES-CBC + SHA1 派生鍵。AEAD でない。
+- **自動更新なし**: 2021-03 の MSI のまま単体配布が停止している。
+- **UI が WinForms**: 高 DPI / ダークテーマで破綻。
+
+**otak-kvm** はこれらを解消する後継ツールとして以下を提供する:
+
+1. **モダンなトランスポート** (QUIC + mDNS) により再接続/ローミングを構造的に解決
+2. **MWB 互換レイヤ** を同梱し、XP SP3 を含む既存 MWB マシンとも透過的にメッシュ参加
+3. **自動更新** (Velopack) によって継続配布
+4. **WinUI 3** によるモダン UI
+
+## 2. スコープ
+
+### In scope
+- Windows 10 21H2 以降 (x64 / ARM64) で動作する otak-kvm ネイティブ同士のマウス/キーボード/クリップボード共有
+- MWB 1.x (XP SP3) から MWB 2.2.1.x (Win11) までの既存 MWB インスタンスとの相互運用
+- 異種混成メッシュ (otak-kvm と MWB の混在)
+- Windows Service による SYSTEM 権限での入力注入 (UAC プロンプト越しでも動作)
+
+### Out of scope
+- macOS / Linux サポート (将来的にやるとしても別フェーズ)
+- ファイル転送の汎用プロトコル化 (MWB 互換のクリップボード経由ファイル共有のみ)
+- モバイル (iOS/Android) 端末からの接続
+
+### 非目標
+- MWB のバグ/UX 癖を再現すること (互換は wire 形式のみ)
+- MWB の画面プレビュー機能の完全再現 (v1 では省略可)
+
+---
+
+## 3. 全体アーキテクチャ
+
+```
+┌─────────────────────────────────────────────────────────────────┐
+│ Windows 11 (otak-kvm ホスト A)                                   │
+│                                                                  │
+│  ┌────────────────────┐       ┌──────────────────────────┐     │
+│  │ OtakKvm.App        │◀─IPC─▶│ OtakKvm.Service (SYSTEM) │     │
+│  │ (WinUI 3 / user)   │ Pipe  │                          │     │
+│  └────────────────────┘       │  ┌────────────────────┐  │     │
+│                                │  │ Input HAL          │  │     │
+│                                │  │  (Hook / Inject)   │  │     │
+│                                │  └────────┬───────────┘  │     │
+│                                │           │              │     │
+│                                │  ┌────────▼───────────┐  │     │
+│                                │  │ PacketRouter       │  │     │
+│                                │  │  (InputEvent bus)  │  │     │
+│                                │  └──┬──────────────┬──┘  │     │
+│                                │     │              │     │     │
+│                                │  ┌──▼──────┐  ┌────▼───┐ │     │
+│                                │  │ Native  │  │ Legacy │ │     │
+│                                │  │  QUIC + │  │  TCP   │ │     │
+│                                │  │  mDNS   │  │ 15100/ │ │     │
+│                                │  │         │  │ 15101/ │ │     │
+│                                │  │         │  │ 15102  │ │     │
+│                                │  └──┬──────┘  └───┬────┘ │     │
+│                                └─────┼─────────────┼──────┘     │
+└──────────────────────────────────────┼─────────────┼────────────┘
+                                       │             │
+                 ┌─────────────────────┘             └────────────┐
+                 │                                                 │
+                 ▼                                                 ▼
+  ┌──────────────────────────┐              ┌────────────────────────────┐
+  │ Windows 11 (otak-kvm B)  │              │ Windows XP SP3             │
+  │                          │              │  MWB 1.x (.NET 3.5)        │
+  │  QUIC over UDP           │              │  TCP 15100                 │
+  └──────────────────────────┘              └────────────────────────────┘
+```
+
+- **otak-kvm ↔ otak-kvm**: QUIC (0-RTT 再開, AES-GCM, mDNS 発見)
+- **otak-kvm ↔ MWB**: TCP 15100/15101 + MWB 独自 `DATA` パケット + AES-CBC
+- **混成メッシュ**: otak-kvm ホストがブリッジとして振る舞い、両プロトコル間で `InputEvent` を双方向に変換
+
+---
+
+## 4. コンポーネント構成
+
+| プロジェクト | 責務 | 主要依存 |
+|---|---|---|
+| `OtakKvm.Core` | `InputEvent`, `IPeer`, `MachineMatrix`, `PacketRouter` などプロトコル非依存の内部ドメイン | なし (純 netstandard) |
+| `OtakKvm.Transport.Native` | QUIC トランスポート、mDNS ディスカバリ、X25519 ハンドシェイク | `System.Net.Quic`, `Makaretu.Dns` |
+| `OtakKvm.Transport.Legacy` | MWB 互換の TCP トランスポート。`DATA` 構造体 / `PackageType` / AES-CBC 暗号の移植 | なし (MWB コードを MIT ライセンス下で参考) |
+| `OtakKvm.Bridge` | Native ⇄ Legacy 間の `InputEvent` 変換、ルーティングループ防止 | Core, Transport.* |
+| `OtakKvm.Input` | Win32 低レベルフック (WH_MOUSE_LL / WH_KEYBOARD_LL) + `SendInput` 注入 | Core |
+| `OtakKvm.Clipboard` | Native 側クリップボード転送 + MWB 15102 HTTP風プロトコル互換 | Core |
+| `OtakKvm.Service` | Windows Service ホスト (SYSTEM) | `Microsoft.Extensions.Hosting.WindowsServices`, 上記全部 |
+| `OtakKvm.Ipc` | App ⇄ Service 間の named pipe プロトコル | Core |
+| `OtakKvm.App` | WinUI 3 設定/状態 UI (user) | WinUI 3, Ipc |
+| `OtakKvm.Updater` | Velopack 自己更新 | Velopack |
+
+---
+
+## 5. ドメインモデル
+
+### 5.1 `InputEvent` (中核)
+
+otak-kvm の内部で流れる共通イベント型。Native / Legacy どちらのトランスポートから来たイベントもここに正規化される。
+
+```csharp
+public abstract record InputEvent(
+    MachineId Origin,       // 発生元マシン (ループ防止)
+    MachineId Target,       // 宛先マシン (FlowFrom ルールで導出)
+    long TimestampUnixNs);  // 発信側の単調増加タイムスタンプ
+
+public sealed record MouseMoveEvent(
+    MachineId Origin, MachineId Target, long TimestampUnixNs,
+    int DeltaX, int DeltaY,
+    bool Absolute, int VirtualX, int VirtualY) : InputEvent(...);
+
+public sealed record MouseButtonEvent(
+    MachineId Origin, MachineId Target, long TimestampUnixNs,
+    MouseButton Button, ButtonState State) : InputEvent(...);
+
+public sealed record MouseWheelEvent(
+    MachineId Origin, MachineId Target, long TimestampUnixNs,
+    int DeltaV, int DeltaH) : InputEvent(...);
+
+public sealed record KeyEvent(
+    MachineId Origin, MachineId Target, long TimestampUnixNs,
+    ushort VirtualKey, ushort ScanCode, KeyState State) : InputEvent(...);
+
+public sealed record ClipboardTextEvent(...) : InputEvent(...);
+public sealed record ClipboardImageEvent(...) : InputEvent(...);
+public sealed record ClipboardFilesEvent(...) : InputEvent(...);
+
+public sealed record PeerHelloEvent(...) : InputEvent(...);
+public sealed record PeerHeartbeatEvent(...) : InputEvent(...);
+public sealed record PeerGoodbyeEvent(...) : InputEvent(...);
+public sealed record MatrixUpdateEvent(...) : InputEvent(...);
+```
+
+### 5.2 `MachineId`
+
+```csharp
+public readonly record struct MachineId(uint Value)
+{
+    // MWB 互換: 下位 32bit を MAC 下位 + PC名ハッシュで生成
+    // otak-kvm native: ランダム 32bit (永続化)
+    public static MachineId FromMac(PhysicalAddress mac, string hostName) { ... }
+    public static MachineId NewRandom() { ... }
+}
+```
+
+MWB のマシン ID は 4 バイト整数で、MAC 下位 + ホスト名ハッシュから生成される。otak-kvm はこれと衝突しないように生成ポリシーを分けるか、マシン定義をユーザが直接管理できるようにする。
+
+### 5.3 `IPeer`
+
+```csharp
+public enum PeerKind { Native, Legacy }
+public enum PeerState { Discovered, Handshaking, Connected, Degraded, Lost }
+
+public interface IPeer : IAsyncDisposable
+{
+    MachineId Id { get; }
+    string DisplayName { get; }
+    PeerKind Kind { get; }
+    PeerState State { get; }
+
+    // トランスポートが状態を変えたら発火
+    event Action<IPeer, PeerState> StateChanged;
+    // 受信イベントを PacketRouter に流す
+    ChannelReader<InputEvent> Incoming { get; }
+
+    Task SendAsync(InputEvent evt, CancellationToken ct);
+    Task ReconnectAsync(CancellationToken ct);
+}
+```
+
+### 5.4 `MachineMatrix`
+
+ピアの 2D レイアウト (MWB 互換: 最大 4 スロットの 2x2)。otak-kvm native は最大 16 スロット (4x4) まで拡張するが、Legacy ピアには 2x2 に投影したビューを見せる。
+
+```csharp
+public sealed class MachineMatrix
+{
+    public Size Dimensions { get; }                      // 例: (4, 4) for native
+    public ImmutableDictionary<(int X, int Y), MachineId> Slots { get; }
+
+    // Legacy ピア (MWB) に見せる時は 2x2 に圧縮
+    public MachineMatrix ProjectForLegacy(MachineId legacyPeer);
+}
+```
+
+---
+
+## 6. プロトコル
+
+### 6.1 Native プロトコル (otak-kvm ↔ otak-kvm)
+
+**トランスポート**: QUIC (IETF RFC 9000, TLS 1.3 baked-in)。UDP ベースなので NIC 切替で connection migration が働く。
+
+**発見**: mDNS (`_otak-kvm._udp.local`). TXT レコードに以下を含める:
+```
+ver=1
+id=<MachineId hex>
+name=<hostname>
+pubkey=<X25519 public key, base64>
+```
+
+**ハンドシェイク**:
+1. クライアントが QUIC ハンドシェイク開始 (TLS 1.3)。証明書は自己署名 + pinned by `pubkey` in mDNS TXT
+2. 初期ストリーム (bidirectional, id=0) で `Hello { version, machine_id, display_name, capabilities }` を交換
+3. `capabilities` に `clipboard`, `image`, `files`, `legacy-bridge` などを宣言
+4. 以降は目的別ストリームを開く:
+   - Stream 1: `InputEvent` (unidirectional, 各方向 1 本)
+   - Stream 2+: Clipboard 大きめ転送 (bidirectional, 動的に開閉)
+
+**パケットフォーマット** (Stream 1 の `InputEvent`):
+
+長さ prefix + MessagePack / protobuf のどちらか。設計としては **protobuf** を採用 (schema evolution の容易さ):
+
+```proto
+message Envelope {
+  uint32 origin = 1;
+  uint32 target = 2;
+  sfixed64 timestamp_ns = 3;
+  oneof payload {
+    MouseMove mouse_move = 10;
+    MouseButton mouse_button = 11;
+    MouseWheel mouse_wheel = 12;
+    Key key = 13;
+    ClipboardText clipboard_text = 20;
+    Heartbeat heartbeat = 90;
+    Goodbye goodbye = 91;
+  }
+}
+```
+
+**再接続戦略**:
+- QUIC の connection migration で NIC 変更 / ローミングは透過
+- 相手側ピアが応答しなくなったら指数バックオフ (100ms → 200 → 400 → ... 上限 30s) で再接続
+- mDNS で再発見された場合は即時再試行
+- `SystemEvents.PowerModeChanged` で `Resume` 受信時に全ピアの即時 heartbeat 強制、応答なければ 5 秒で再接続
+
+### 6.2 Legacy プロトコル (otak-kvm ↔ MWB)
+
+**トランスポート**: TCP 15100 (主), 15101 (awake), 15102 (clipboard HTTP風)
+
+**パケット**: MWB の `DATA` 構造体 (`[StructLayout(LayoutKind.Explicit)]`, 固定サイズ 40 / 1040 バイト)。otak-kvm 側で C# で再実装する:
+
+```csharp
+[StructLayout(LayoutKind.Explicit, Size = 40)]
+internal struct LegacyDATA
+{
+    [FieldOffset(0)] public PackageType Type;        // 4B
+    [FieldOffset(4)] public int Id;                  // 4B
+    [FieldOffset(8)] public uint Src;                // MachineId
+    [FieldOffset(12)] public uint Des;               // MachineId
+    [FieldOffset(16)] public long DateTime;          // 8B
+    [FieldOffset(24)] public KEYBDDATA Kd;           // union
+    [FieldOffset(24)] public MOUSEDATA Md;           // union
+    [FieldOffset(24)] public uint Machine1;
+    [FieldOffset(28)] public uint Machine2;
+    [FieldOffset(32)] public uint Machine3;
+    [FieldOffset(36)] public uint Machine4;
+    // "Big" バリアント (1040 バイト) は MachineName / Heartbeat_ex / Clipboard 用
+}
+```
+
+`PackageType` enum は MWB の `PackageType.cs` をそのまま移植 (57 個の値)。
+
+**暗号**: MWB の `Encryption.cs` ロジックを再現:
+- ユーザ入力のセキュリティコード文字列 → SHA-1 → AES-128 鍵
+- CBC モード、初期 IV は `ulong.MaxValue.ToString()` 派生、連鎖 IV
+- パケット先頭に magic number (XOR 混入) で整合性チェック
+
+**ハンドシェイク** (MWB プロトコル):
+1. TCP 15100 に connect
+2. `PackageType.Handshake` を送信 (MachineName + MachineId)
+3. 相手から `PackageType.HandshakeAck` を受信
+4. `PackageType.Hello` 交換で machine pool に登録
+5. 以降 `PackageType.Mouse` / `PackageType.Keyboard` / `PackageType.Heartbeat` を流し続ける
+
+**再接続戦略**:
+- MWB 由来の弱点は残る (素の TCP、NIC 切替非対応)
+- 定期的な heartbeat (既定 30 秒) タイムアウトで再 connect を試みる
+- 指数バックオフは otak-kvm 側で強化 (MWB の既定は単純間隔)
+
+### 6.3 ブリッジルール (Bridge)
+
+otak-kvm ホスト A が Native ピア B と Legacy ピア XP の両方に接続している場合、A はブリッジとして振る舞う。
+
+**変換ルール**:
+
+| Native 方向 | Legacy 方向 |
+|---|---|
+| `MouseMoveEvent {DeltaX, DeltaY}` | `LegacyDATA {Type=Mouse, Md.dx, Md.dy}` |
+| `KeyEvent {VirtualKey, ScanCode, State}` | `LegacyDATA {Type=Keyboard, Kd.wVk, Kd.wScan, Kd.dwFlags}` |
+| `ClipboardTextEvent` | TCP 15102 の HTTP風プロトコルで送信 |
+| `MouseWheelEvent` | `LegacyDATA {Type=MouseWheel, Md.dwMouseData}` |
+
+**ループ防止**:
+- `InputEvent.Origin` フィールドでルーティングテーブルを管理
+- ブリッジは `evt.Origin` がブリッジ自身のマシン ID でない限り、受信したイベントを他のピア全員に flood しない
+- 具体的には `PacketRouter` が「このイベントは XP から来て既に B に送った」という履歴 (TTL 付き短命キャッシュ) を持つ
+
+**座標投影**:
+- otak-kvm Native メッシュは 4x4 グリッド上でマシン配置
+- Legacy ピア XP には「XP から見える 2x2」に投影したビューだけ見せる
+- XP のマウスカーソルが「右」に出たら、その先にあるのがブリッジ A か、A を経由した先の B か、どちらにするかは UI でユーザが設定
+
+---
+
+## 7. プロセス / IPC
+
+### 7.1 プロセス構成
+
+- **`OtakKvm.Service`**: Windows Service として SYSTEM 権限で常駐。入力フックと注入、ネットワーク通信を担当。UAC プロンプト表示中も動作する必要があるため SYSTEM 必須。
+- **`OtakKvm.App`**: ユーザセッションで動く WinUI 3 設定 UI。Service の状態表示、ペアリング、Matrix 編集、自動更新の UI。
+
+### 7.2 IPC
+
+- Named pipe: `\\.\pipe\otak-kvm.service`
+- ACL: Service 起動時に `LocalSystem` と `Interactive Users` の RW を許可
+- プロトコル: JSON-RPC 2.0 (単純、デバッグしやすい)
+- メソッド例:
+  - `service.getState() -> { peers: [...], matrix: {...}, version }`
+  - `service.addPeer({ kind, address, securityCode? })`
+  - `service.updateMatrix({...})`
+  - `service.restart()`
+
+状態変更は Service 側から pipe 越しに `event.peerStateChanged` として push。
+
+---
+
+## 8. セキュリティ
+
+### 8.1 Native モード
+- トランスポート: QUIC + TLS 1.3、自己署名証明書 + mDNS TXT の公開鍵ピンニング
+- 鍵交換: X25519 ECDH、セッション毎に新規
+- 認証: 初回ペアリング時に **ペアリング PIN (6 桁数字)** を両端で入力、PIN からの PBKDF2 で派生した MAC で公開鍵を相互認証。以降は pinned key を信頼
+- パケット暗号: AES-128-GCM (QUIC 標準) + アプリレイヤでは平文 (二重暗号不要)
+
+### 8.2 Legacy モード (MWB 互換)
+- MWB のセキュリティコード文字列を UI で入力させる
+- それ以上の強化はできない (プロトコル上 AES-CBC + 独自鍵導出)
+- UI では「Legacy 接続は暗号強度が弱い」旨の警告を表示
+
+### 8.3 プロセスセキュリティ
+- Service のバイナリは Authenticode 署名 (将来的に EV 証明書推奨)
+- App → Service の IPC は pipe ACL で制御
+- ネットワーク listen 時は Windows Defender Firewall に自動登録 (インストーラで)
+- クリップボード履歴はディスクに落とさない (メモリのみ、受信後即 SetClipboardData)
+
+---
+
+## 9. 発見 (Discovery)
+
+### 9.1 Native
+- mDNS サービス名: `_otak-kvm._udp.local`
+- TXT: `ver`, `id`, `name`, `pubkey`, `caps`
+- ホスト名: `<sanitized-hostname>._otak-kvm._udp.local`
+
+### 9.2 Legacy
+- MWB のブロードキャストに相乗り: サブネットに UDP でマシン ID を散布 (MWB がやってるのと同じパケットを送る)
+- あるいは UI で XP マシンの IP を手動登録
+
+### 9.3 固定登録 (両モード)
+- ユーザが IP / ホスト名 / セキュリティコード / ピアリング PIN を手動登録する経路は常にサポート (Wi-Fi がない環境や異サブネットでの使用)
+
+---
+
+## 10. 入力層 (Input HAL)
+
+### 10.1 フック (キャプチャ側)
+- `SetWindowsHookEx(WH_MOUSE_LL, ...)` と `WH_KEYBOARD_LL`
+- メッセージループは Service の専用スレッド (STA)
+- カーソルが画面端を越えたら「移動中」モードに入り、以降の入力を `InputEvent` に変換してピアに送信
+- MWB の `InputHook.cs` が完成度高いので初版はほぼそのまま移植 (MIT, 帰属表記必須)
+
+### 10.2 注入 (受信側)
+- `SendInput` を使う
+- リモートからの `KeyEvent` を受けたら `INPUT.ki.wVk` に詰めて `SendInput`
+- Secure Desktop (UAC / Ctrl-Alt-Del 画面) では SendInput が効かないため、Service の SYSTEM 権限で動作させる + `WTSSendMessage` で対処
+
+### 10.3 カーソル位置管理
+- 「今はどのマシンにフォーカスがある」という状態を Service が保持
+- 自マシンにフォーカスがある間は通常動作
+- 他マシンにフォーカスが移ったら自マシンのカーソルを画面外に飛ばし、マウスフック出力を全部ピア送信に回す (MWB と同じ方式)
+
+---
+
+## 11. クリップボード
+
+### 11.1 Native モード
+- `InputEvent` として `ClipboardTextEvent` / `ClipboardImageEvent` / `ClipboardFilesEvent` を流す
+- 1MB 以下はインラインで送信
+- 1MB 超は別 QUIC ストリームを開いて送る (転送中のキーボード/マウスを詰まらせない)
+
+### 11.2 Legacy モード (MWB 互換)
+- MWB は TCP 15102 で HTTP風プロトコルを使う。otak-kvm も同じポート/同じプロトコルを実装
+- `PackageType.ClipboardAsk` → `PackageType.Clipboard` の往復でメタデータ交換、実データは 15102 で別コネクション
+
+---
+
+## 12. 自動更新
+
+- **Velopack** を採用
+- GitHub Releases にインストーラ + 差分更新パッケージを配置
+- App の起動時と Service の起動時に更新チェック
+- 更新は以下の手順で:
+  1. 新バージョンを Velopack が `%LocalAppData%\otak-kvm\update` にダウンロード
+  2. Service を一旦停止、新バイナリに差し替え、Service 再開
+  3. App はユーザに再起動を促す (自動再起動はしない)
+
+MSIX は採用しない (Service 動作の制約が強いため)。
+
+---
+
+## 13. ロギング
+
+- `Microsoft.Extensions.Logging` + Serilog
+- Service: `%ProgramData%\otak-kvm\logs\service-{date}.log` (ローリング、7 日保持)
+- App: `%LocalAppData%\otak-kvm\logs\app-{date}.log`
+- 高頻度のマウス移動は既定で DEBUG 以上、本番は INFO 以上
+- ETW プロバイダ (`otak-kvm`) も提供し、Windows Performance Recorder で解析可能にする
+
+---
+
+## 14. ディレクトリ構成
+
+```
+otak-kvm/
+├─ README.md
+├─ LICENSE
+├─ docs/
+│  ├─ DESIGN.md                 ← 本書
+│  ├─ PROTOCOL-NATIVE.md         (9.1/6.1 の詳細)
+│  ├─ PROTOCOL-LEGACY.md         (MWB プロトコルの実測ドキュメント)
+│  └─ SECURITY.md
+├─ src/
+│  ├─ OtakKvm.Core/
+│  ├─ OtakKvm.Transport.Native/
+│  ├─ OtakKvm.Transport.Legacy/
+│  ├─ OtakKvm.Bridge/
+│  ├─ OtakKvm.Input/
+│  ├─ OtakKvm.Clipboard/
+│  ├─ OtakKvm.Service/
+│  ├─ OtakKvm.Ipc/
+│  ├─ OtakKvm.App/
+│  └─ OtakKvm.Updater/
+├─ tests/
+│  ├─ OtakKvm.Core.Tests/
+│  ├─ OtakKvm.Transport.Native.Tests/
+│  ├─ OtakKvm.Transport.Legacy.Tests/
+│  └─ OtakKvm.Bridge.Tests/
+├─ build/
+│  ├─ installer/                 (Velopack 設定)
+│  └─ ci/                        (GitHub Actions)
+├─ samples/
+│  └─ LegacyInterop/             (MWB 実機との相互運用試験用の小ツール)
+└─ otak-kvm.sln
+```
+
+---
+
+## 15. マイルストーン
+
+### M1: Protocol Reverse Engineering (2w)
+- [ ] `Encryption.cs` / `Receiver.cs` / `SocketStuff.cs` / `DATA.cs` の精読
+- [ ] `docs/PROTOCOL-LEGACY.md` に wire フォーマットを完全記述
+- [ ] XP SP3 VM を用意し MWB 1.x を導入、MWB 2.2.1 と通信する際の Wireshark キャプチャを取得
+- **成功基準**: MWB プロトコルの全パケット型が文書化されている
+
+### M2: Core + Legacy Transport (3w)
+- [ ] `OtakKvm.Core` (`InputEvent`, `IPeer`, `MachineMatrix`, `PacketRouter`)
+- [ ] `OtakKvm.Transport.Legacy` (TCP 15100 の listen + connect、`LegacyDATA` の SerDes、AES 暗号)
+- [ ] CLI の簡易ハーネスから MWB 2.2.1 に接続してマウス移動パケットを送信できる
+- **成功基準**: Win11 otak-kvm CLI ↔ MWB 2.2.1 でマウス共有が動く
+
+### M3: Legacy ↔ XP (1w)
+- [ ] XP SP3 VM の MWB 1.x にも同じ CLI で接続できることを確認
+- [ ] `PackageType.ClipboardAsk` / 15102 チャネルを実装
+- **成功基準**: otak-kvm CLI ↔ XP MWB でマウス + クリップボード (テキスト) が動く
+
+### M4: Service + Input HAL (3w)
+- [ ] `OtakKvm.Service` を Windows Service として動かす
+- [ ] `OtakKvm.Input` で WH_MOUSE_LL / WH_KEYBOARD_LL / SendInput 実装 (MWB からの移植)
+- [ ] SYSTEM で動作確認、UAC プロンプト越しでも入力が通る
+- **成功基準**: Service 版で Win11 ↔ Win11 (Legacy 経由) のフル機能が動く
+
+### M5: Native Transport (3w)
+- [ ] `OtakKvm.Transport.Native` (QUIC + mDNS + X25519 ハンドシェイク)
+- [ ] ペアリング PIN フロー
+- [ ] `SystemEvents.PowerModeChanged` 連携の再接続ロジック
+- **成功基準**: otak-kvm ↔ otak-kvm でマウス/キー/クリップボードが動き、スリープ復帰で 5 秒以内に再接続する
+
+### M6: Bridge (2w)
+- [ ] `OtakKvm.Bridge` で Native ⇄ Legacy 変換
+- [ ] ループ防止、座標投影
+- **成功基準**: Win11-A (Native) + Win11-B (Native) + XP (Legacy) の 3 ノードが A を経由して 1 つのマウスで使える
+
+### M7: UI (3w)
+- [ ] `OtakKvm.App` WinUI 3
+- [ ] Matrix 編集、ピア管理、PIN ペアリング、ログビューア
+- **成功基準**: 非エンジニアでもセットアップ可能
+
+### M8: 自動更新 + リリース (1w)
+- [ ] Velopack 統合
+- [ ] GitHub Actions で CI/CD
+- [ ] 0.1.0 リリース
+
+累計: 約 18 週 (4.5 ヶ月)
+
+---
+
+## 16. 未解決の問題 / ToBe-decided
+
+1. **Protobuf vs MessagePack**: Native プロトコルのシリアライゼーション。Protobuf は schema tooling が強いが依存が重い。MessagePack-CSharp は軽量だが schema evolution がゆるい。現状は Protobuf 寄りだがベンチ次第。
+2. **MachineId 衝突**: MWB は 32bit。otak-kvm Native は 64bit にするか? → 互換性のため 32bit で揃える方針でいくが、Native-only 運用では 128bit UUID も持てるようにする余地は残す。
+3. **ARM64 ビルド**: WinUI 3 は ARM64 対応するが、NativeAOT + WinUI 3 の組み合わせはまだ癖がある。M7 で検証。
+4. **Legacy クリップボードのファイル転送**: MWB は 15102 で 100MB 超のファイルも転送可能。otak-kvm では v1 でテキスト + 画像のみ対応、ファイルは v2 に後送り?
+5. **MWB との UX 互換**: MWB のホットキー (`Ctrl×4`) 等を既定でサポートするかどうか。Legacy ユーザの移行体験のためには推奨。
+
+---
+
+## 17. 参考資料
+
+- MWB ソース (PowerToys): https://github.com/microsoft/PowerToys/tree/main/src/modules/MouseWithoutBorders
+- QUIC in .NET 10: https://learn.microsoft.com/dotnet/fundamentals/networking/quic/quic-overview
+- WinUI 3: https://learn.microsoft.com/windows/apps/winui/winui3/
+- Velopack: https://github.com/velopack/velopack
+- Makaretu.Dns (mDNS): https://github.com/richardschneider/net-mdns
