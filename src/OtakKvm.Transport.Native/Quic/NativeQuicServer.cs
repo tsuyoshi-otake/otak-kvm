@@ -9,6 +9,7 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using OtakKvm.Core;
 using OtakKvm.Transport.Native.Codec;
+using OtakKvm.Transport.Native.Pairing;
 
 namespace OtakKvm.Transport.Native.Quic;
 
@@ -35,18 +36,22 @@ public sealed class NativeQuicServer : IAsyncDisposable
     private Task? _acceptLoop;
     private CancellationTokenSource? _cts;
 
+    private readonly PeerCertificateStore? _pinnedPeers;
+
     public NativeQuicServer(
         X509Certificate2 serverCertificate,
         MachineId selfId,
         string selfName,
         IPEndPoint? endpoint = null,
-        ILogger? logger = null)
+        ILogger? logger = null,
+        PeerCertificateStore? pinnedPeers = null)
     {
         _serverCertificate = serverCertificate ?? throw new ArgumentNullException(nameof(serverCertificate));
         _selfId = selfId;
         _selfName = selfName ?? throw new ArgumentNullException(nameof(selfName));
         _endpoint = endpoint ?? new IPEndPoint(IPAddress.IPv6Any, NativeQuicConstants.DefaultListenerPort);
         _logger = logger ?? NullLogger.Instance;
+        _pinnedPeers = pinnedPeers;
         _peers = Channel.CreateUnbounded<QuicPeer>(new UnboundedChannelOptions
         {
             SingleReader = true,
@@ -80,8 +85,8 @@ public sealed class NativeQuicServer : IAsyncDisposable
                 {
                     ServerCertificate = _serverCertificate,
                     ApplicationProtocols = NativeQuicConstants.AlpnProtocols(),
-                    ClientCertificateRequired = false,
-                    RemoteCertificateValidationCallback = (_, _, _, _) => true,
+                    ClientCertificateRequired = _pinnedPeers is not null,
+                    RemoteCertificateValidationCallback = ValidateClientCertificate,
                 },
             }),
         };
@@ -152,6 +157,36 @@ public sealed class NativeQuicServer : IAsyncDisposable
             catch { /* best-effort */ }
             await connection.DisposeAsync().ConfigureAwait(false);
         }
+    }
+
+    private bool ValidateClientCertificate(
+        object sender,
+        System.Security.Cryptography.X509Certificates.X509Certificate? certificate,
+        System.Security.Cryptography.X509Certificates.X509Chain? chain,
+        System.Net.Security.SslPolicyErrors errors)
+    {
+        if (_pinnedPeers is null)
+        {
+            // Pre-pairing phase: anything goes. PeerHello origin is what
+            // actually identifies the peer in this mode.
+            return true;
+        }
+
+        if (certificate is not X509Certificate2 x)
+        {
+            _logger.LogWarning("Client presented no certificate; rejecting");
+            return false;
+        }
+
+        var fingerprint = PeerCertificateStore.ComputeFingerprint(x);
+        if (_pinnedPeers.Contains(fingerprint))
+        {
+            return true;
+        }
+
+        _logger.LogWarning(
+            "Client SPKI fingerprint {Fingerprint} is not pinned; rejecting", fingerprint);
+        return false;
     }
 
     public async ValueTask DisposeAsync()

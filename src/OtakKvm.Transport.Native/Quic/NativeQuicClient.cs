@@ -7,6 +7,7 @@ using System.Security.Cryptography.X509Certificates;
 using Microsoft.Extensions.Logging;
 using OtakKvm.Core;
 using OtakKvm.Transport.Native.Codec;
+using OtakKvm.Transport.Native.Pairing;
 
 namespace OtakKvm.Transport.Native.Quic;
 
@@ -27,7 +28,8 @@ public static class NativeQuicClient
         MachineId selfId,
         string selfName,
         ILogger? logger = null,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        PeerCertificateStore? pinnedPeers = null)
     {
         ArgumentNullException.ThrowIfNull(remote);
         ArgumentNullException.ThrowIfNull(clientCertificate);
@@ -36,6 +38,26 @@ public static class NativeQuicClient
         {
             throw new PlatformNotSupportedException(
                 "QUIC is not available on this host (missing libmsquic).");
+        }
+
+        bool ValidateServerCertificate(
+            object sender,
+            X509Certificate? certificate,
+            System.Security.Cryptography.X509Certificates.X509Chain? chain,
+            System.Net.Security.SslPolicyErrors errors)
+        {
+            if (pinnedPeers is null)
+            {
+                return true;
+            }
+
+            if (certificate is not X509Certificate2 x)
+            {
+                return false;
+            }
+
+            var fingerprint = PeerCertificateStore.ComputeFingerprint(x);
+            return pinnedPeers.Contains(fingerprint);
         }
 
         var options = new QuicClientConnectionOptions
@@ -47,7 +69,7 @@ public static class NativeQuicClient
             {
                 ApplicationProtocols = NativeQuicConstants.AlpnProtocols(),
                 ClientCertificates = new X509CertificateCollection { clientCertificate },
-                RemoteCertificateValidationCallback = (_, _, _, _) => true,
+                RemoteCertificateValidationCallback = ValidateServerCertificate,
             },
         };
 
