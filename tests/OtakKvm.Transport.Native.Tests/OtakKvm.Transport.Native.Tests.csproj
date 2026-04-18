@@ -5,9 +5,11 @@
     <OutputType>Exe</OutputType>
     <IsPackable>false</IsPackable>
     <IsTestProject>true</IsTestProject>
+    <NoWarn>$(NoWarn);CA1416</NoWarn>
   </PropertyGroup>
 
   <ItemGroup>
+    <ProjectReference Include="..\..\src\OtakKvm.Core\OtakKvm.Core.csproj" />
     <ProjectReference Include="..\..\src\OtakKvm.Transport.Native\OtakKvm.Transport.Native.csproj" />
   </ItemGroup>
 

@@ -1,0 +1,202 @@
+#pragma warning disable CA2252   // System.Net.Quic is marked Preview in net10.0 RC
+
+using System.Net.Quic;
+using System.Threading.Channels;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
+using OtakKvm.Core;
+using OtakKvm.Transport.Native.Codec;
+
+namespace OtakKvm.Transport.Native.Quic;
+
+/// <summary>
+/// <see cref="IPeer"/> implementation wrapping a single established QUIC
+/// connection. One bidirectional stream carries <see cref="InputEvent"/>
+/// envelopes in both directions; additional streams are reserved for
+/// clipboard and matrix-state transfers (M5-next).
+/// </summary>
+public sealed class QuicPeer : IPeer
+{
+    private readonly QuicConnection _connection;
+    private readonly QuicStream _stream;
+    private readonly Channel<InputEvent> _incoming;
+    private readonly Channel<InputEvent> _outgoing;
+    private readonly CancellationTokenSource _cts = new();
+    private readonly ILogger _logger;
+    private Task? _readPump;
+    private Task? _writePump;
+    private PeerState _state = PeerState.Discovered;
+
+    private QuicPeer(
+        QuicConnection connection,
+        QuicStream stream,
+        MachineId remoteId,
+        string remoteName,
+        ILogger? logger)
+    {
+        _connection = connection;
+        _stream = stream;
+        _logger = logger ?? NullLogger.Instance;
+        Id = remoteId;
+        DisplayName = remoteName;
+
+        _incoming = Channel.CreateUnbounded<InputEvent>(new UnboundedChannelOptions
+        {
+            SingleReader = true,
+            SingleWriter = true,
+        });
+        _outgoing = Channel.CreateUnbounded<InputEvent>(new UnboundedChannelOptions
+        {
+            SingleReader = true,
+            SingleWriter = false,
+        });
+    }
+
+    public MachineId Id { get; }
+
+    public string DisplayName { get; }
+
+    public PeerKind Kind => PeerKind.Native;
+
+    public PeerState State
+    {
+        get => _state;
+        private set
+        {
+            if (_state == value)
+            {
+                return;
+            }
+
+            _state = value;
+            StateChanged?.Invoke(this, value);
+        }
+    }
+
+    public event Action<IPeer, PeerState>? StateChanged;
+
+    public ChannelReader<InputEvent> Incoming => _incoming.Reader;
+
+    public ValueTask SendAsync(InputEvent evt, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(evt);
+        return _outgoing.Writer.WriteAsync(evt, ct);
+    }
+
+    public Task ReconnectAsync(CancellationToken ct) =>
+        throw new NotSupportedException(
+            "QuicPeer does not self-reconnect; the transport layer disposes and redials.");
+
+    /// <summary>
+    /// Wire up an already-connected <see cref="QuicConnection"/> + bidirectional
+    /// stream as a peer. Starts the read + write pumps; callers receive the
+    /// peer via a transport-owned channel.
+    /// </summary>
+    public static QuicPeer FromEstablishedConnection(
+        QuicConnection connection,
+        QuicStream stream,
+        MachineId remoteId,
+        string remoteName,
+        ILogger? logger = null)
+    {
+        ArgumentNullException.ThrowIfNull(connection);
+        ArgumentNullException.ThrowIfNull(stream);
+
+        var peer = new QuicPeer(connection, stream, remoteId, remoteName, logger);
+        peer.Start();
+        return peer;
+    }
+
+    private void Start()
+    {
+        State = PeerState.Connected;
+        _readPump = Task.Run(() => RunReadPumpAsync(_cts.Token));
+        _writePump = Task.Run(() => RunWritePumpAsync(_cts.Token));
+    }
+
+    private async Task RunReadPumpAsync(CancellationToken ct)
+    {
+        try
+        {
+            while (!ct.IsCancellationRequested)
+            {
+                var evt = await NativeEventCodec.DecodeAsync(_stream, ct).ConfigureAwait(false);
+                if (evt is null)
+                {
+                    return;
+                }
+
+                await _incoming.Writer.WriteAsync(evt, ct).ConfigureAwait(false);
+            }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            // Graceful dispose.
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Native peer {Id} read pump failed", Id);
+        }
+        finally
+        {
+            State = PeerState.Lost;
+            _incoming.Writer.TryComplete();
+        }
+    }
+
+    private async Task RunWritePumpAsync(CancellationToken ct)
+    {
+        try
+        {
+            await foreach (var evt in _outgoing.Reader.ReadAllAsync(ct).ConfigureAwait(false))
+            {
+                var bytes = NativeEventCodec.Encode(evt);
+                await _stream.WriteAsync(bytes, ct).ConfigureAwait(false);
+                await _stream.FlushAsync(ct).ConfigureAwait(false);
+            }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            // Graceful dispose.
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Native peer {Id} write pump failed", Id);
+            State = PeerState.Lost;
+        }
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        if (!_cts.IsCancellationRequested)
+        {
+            _cts.Cancel();
+        }
+
+        _outgoing.Writer.TryComplete();
+
+        if (_readPump is not null)
+        {
+            try { await _readPump.ConfigureAwait(false); } catch { /* already logged */ }
+        }
+
+        if (_writePump is not null)
+        {
+            try { await _writePump.ConfigureAwait(false); } catch { /* already logged */ }
+        }
+
+        try
+        {
+            await _stream.DisposeAsync().ConfigureAwait(false);
+        }
+        catch { /* already cancelled */ }
+
+        try
+        {
+            await _connection.DisposeAsync().ConfigureAwait(false);
+        }
+        catch { /* already cancelled */ }
+
+        _cts.Dispose();
+    }
+}
