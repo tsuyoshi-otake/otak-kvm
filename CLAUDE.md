@@ -117,11 +117,34 @@ for input hook / tray UX behaviour. Expect to consult it often.
 
 ## Working on features
 
-Milestones (from `docs/DESIGN.md` §15) run **M1 → M8**; we are currently
-between M0 (scaffolding complete) and M1 (protocol reverse engineering).
+Milestones (from `docs/DESIGN.md` §15) run **M1 → M8**; M0-M2 are complete.
 Before starting non-trivial work, check whether that work is still gated
 by an earlier milestone.
 
 Style knobs: `Directory.Build.props` sets `TreatWarningsAsErrors=true` but
 relaxes style analyzers (`EnforceCodeStyleInBuild=false`). If you tighten
 analyzers, update `.editorconfig` rather than per-project csprojs.
+
+## Estimates are ~350x inflated vs. Agentic Coding
+
+The per-milestone durations in `docs/DESIGN.md` §15 were sized for a
+human engineer working solo in a normal workweek (M1 = 1w, M2 = 3w,
+etc). When executed via Agentic Coding (Claude Code driving the edits,
+commits, and tests directly) the observed ratio has been **roughly
+350x**: M1 + M2 combined was estimated at 4 weeks (160 h) and completed
+in **26 minutes** of wall-clock time across 7 commits (git log between
+`f1e991c` and `9c90827`).
+
+Use this when reading the schedule table:
+
+- Treat the `期間` column as a **scope indicator**, not a time budget.
+  "3 weeks" means "roughly as much design + implementation + test work
+  as a human would do in 3 weeks."
+- For Agentic sessions, project **M3-M8 remainder (13 weeks) ≈ 2-3 hours
+  of wall-clock time** if the work stays within the same loop (mostly
+  .NET code + tests + docs). M4 (Win32 input HAL) and M7 (UI polish)
+  will pull the ratio down because they require hardware-in-the-loop
+  validation that can't be automated from the conversation.
+- Do not pad estimates to match the original table when the user asks
+  "how long will this take" — quote the realistic wall-clock figure and
+  note the scope.
