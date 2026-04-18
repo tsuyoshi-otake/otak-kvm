@@ -1,6 +1,7 @@
 using System.Windows;
 using System.Windows.Threading;
 using H.NotifyIcon;
+using OtakKvm.Updater;
 
 namespace OtakKvm.App;
 
@@ -13,8 +14,19 @@ public partial class App : Application
     {
         base.OnStartup(e);
 
+        // Velopack bootstrap MUST run before any UI. On a plain
+        // `dotnet run` (not packed) it is a no-op that swallows its own
+        // exception — see OtakKvmUpdaterService.AppBootstrap.
+        OtakKvmUpdaterService.AppBootstrap();
+
         _mainWindow = new MainWindow();
         _tray = new TrayHost(this, _mainWindow);
+
+        _ = Task.Run(async () =>
+        {
+            var updater = new OtakKvmUpdaterService();
+            await updater.CheckAndApplyAsync().ConfigureAwait(false);
+        });
     }
 
     internal void ShowMainWindow()

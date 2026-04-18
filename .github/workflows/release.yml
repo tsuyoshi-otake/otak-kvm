@@ -1,0 +1,70 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+
+permissions:
+  contents: write
+
+jobs:
+  pack-and-release:
+    name: Pack + upload (windows-latest)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup .NET 10 (RC1)
+        uses: actions/setup-dotnet@v4
+        with:
+          global-json-file: global.json
+
+      - name: Extract version from tag
+        id: version
+        shell: pwsh
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $version = $tag.TrimStart('v')
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Publish App
+        run: >
+          dotnet publish src/OtakKvm.App/OtakKvm.App.csproj
+          -c Release
+          -r win-x64
+          --self-contained false
+          -p:PublishSingleFile=false
+          -o publish/app
+
+      - name: Publish Service
+        run: >
+          dotnet publish src/OtakKvm.Service/OtakKvm.Service.csproj
+          -c Release
+          -r win-x64
+          --self-contained false
+          -p:PublishSingleFile=false
+          -o publish/service
+
+      - name: Install Velopack CLI (vpk)
+        run: dotnet tool install -g vpk
+
+      - name: Velopack pack
+        run: >
+          vpk pack
+          --packId otak-kvm
+          --packVersion ${{ steps.version.outputs.version }}
+          --packDir publish/app
+          --mainExe otak-kvm.exe
+          --outputDir publish/releases
+
+      - name: Upload to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            publish/releases/*
+          body_path: docs/RELEASES.md
+          draft: false
+          prerelease: false
