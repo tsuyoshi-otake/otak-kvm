@@ -15,6 +15,7 @@ using OtakKvm.Transport.Legacy.Server;
 using OtakKvm.Transport.Legacy.Session;
 using OtakKvm.Transport.Native.Crypto;
 using OtakKvm.Transport.Native.Discovery;
+using OtakKvm.Transport.Native.Pairing;
 using OtakKvm.Transport.Native.Quic;
 
 namespace OtakKvm.Service;
@@ -46,6 +47,20 @@ internal sealed class KvmWorker(
 
         await using var bridge = new BridgeService(router, logger);
 
+        var pinnedPeers = new PeerCertificateStore();
+        try
+        {
+            await pinnedPeers.LoadAsync(stoppingToken).ConfigureAwait(false);
+            logger.LogInformation("Loaded {Count} paired peers from {Path}",
+                pinnedPeers.Snapshot().Count, pinnedPeers.FilePath);
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(ex, "Could not load paired peers from {Path}", pinnedPeers.FilePath);
+        }
+
+        var pairing = new PairingService();
+
         X509Certificate2? nativeCert = null;
         NativeQuicServer? nativeServer = null;
         try
@@ -54,7 +69,9 @@ internal sealed class KvmWorker(
             nativeServer = new NativeQuicServer(
                 nativeCert, router.SelfId, Environment.MachineName,
                 new IPEndPoint(IPAddress.IPv6Any, opts.NativeListenPort),
-                logger);
+                logger,
+                pinnedPeers: pinnedPeers,
+                pairing: pairing);
             await nativeServer.StartAsync(stoppingToken).ConfigureAwait(false);
             _ = PumpAcceptedAsync(nativeServer.AcceptedPeers, bridge, "native", stoppingToken);
             logger.LogInformation(
@@ -113,7 +130,72 @@ internal sealed class KvmWorker(
         var localLegacyServer = legacyServer;
         var localMdns = mdns;
         var localOpts = opts;
+        var localNativeCert = nativeCert;
+        var localPinnedPeers = pinnedPeers;
+        var localPairing = pairing;
         ipcServer.RegisterMethod<string>("ping", (_, _) => Task.FromResult("pong"));
+        ipcServer.RegisterMethod<IReadOnlyList<PairedPeerSnapshot>>("listPairedPeers", (_, _) =>
+        {
+            var snapshot = localPinnedPeers.Snapshot()
+                .Select(p => new PairedPeerSnapshot(p.Id, p.Name, p.FingerprintHex, p.PairedAtUnixSeconds))
+                .ToArray();
+            return Task.FromResult<IReadOnlyList<PairedPeerSnapshot>>(snapshot);
+        });
+        ipcServer.RegisterMethod<InvitationSnapshot>("beginInvite", (p, _) =>
+        {
+            var name = p?.GetProperty("displayName").GetString() ?? Environment.MachineName;
+            var inv = localPairing.CreateInvitation(name);
+            logger.LogInformation("Pairing invitation created (PIN expires {Expiry:u})", inv.ExpiresAtUtc);
+            return Task.FromResult(new InvitationSnapshot(inv.Pin, inv.ExpiresAtUtc));
+        });
+        ipcServer.RegisterMethod<bool>("cancelInvite", (p, _) =>
+        {
+            var pin = p?.GetProperty("pin").GetString() ?? string.Empty;
+            return Task.FromResult(localPairing.Cancel(pin));
+        });
+        ipcServer.RegisterMethod<JoinResult>("joinPeer", async (p, innerCt) =>
+        {
+            if (p is null || localNativeCert is null)
+            {
+                return new JoinResult(false, null, null,
+                    "native transport is not initialized");
+            }
+
+            var host = p.Value.GetProperty("host").GetString() ?? string.Empty;
+            var port = p.Value.GetProperty("port").GetInt32();
+            var pin = p.Value.GetProperty("pin").GetString() ?? string.Empty;
+            var displayName = p.Value.GetProperty("displayName").GetString()
+                ?? Environment.MachineName;
+
+            try
+            {
+                var outcome = await NativeQuicClient.PairAsync(
+                    new IPEndPoint(IPAddress.Parse(host), port),
+                    localNativeCert,
+                    router.SelfId, displayName,
+                    pin,
+                    localPinnedPeers,
+                    innerCt).ConfigureAwait(false);
+                return new JoinResult(
+                    outcome.Paired, outcome.RemoteName,
+                    outcome.RemoteFingerprintHex, outcome.Reason);
+            }
+            catch (Exception ex)
+            {
+                return new JoinResult(false, null, null, $"{ex.GetType().Name}: {ex.Message}");
+            }
+        });
+        ipcServer.RegisterMethod<bool>("removePairedPeer", async (p, innerCt) =>
+        {
+            var fp = p?.GetProperty("fingerprintHex").GetString() ?? string.Empty;
+            var removed = localPinnedPeers.Remove(fp);
+            if (removed)
+            {
+                await localPinnedPeers.SaveAsync(innerCt).ConfigureAwait(false);
+            }
+
+            return removed;
+        });
         ipcServer.RegisterMethod<ServiceStatusSnapshot>("getState", (_, _) =>
         {
             var peers = router.Peers

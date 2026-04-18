@@ -37,6 +37,7 @@ public sealed class NativeQuicServer : IAsyncDisposable
     private CancellationTokenSource? _cts;
 
     private readonly PeerCertificateStore? _pinnedPeers;
+    private readonly PairingService? _pairing;
 
     public NativeQuicServer(
         X509Certificate2 serverCertificate,
@@ -44,7 +45,8 @@ public sealed class NativeQuicServer : IAsyncDisposable
         string selfName,
         IPEndPoint? endpoint = null,
         ILogger? logger = null,
-        PeerCertificateStore? pinnedPeers = null)
+        PeerCertificateStore? pinnedPeers = null,
+        PairingService? pairing = null)
     {
         _serverCertificate = serverCertificate ?? throw new ArgumentNullException(nameof(serverCertificate));
         _selfId = selfId;
@@ -52,6 +54,7 @@ public sealed class NativeQuicServer : IAsyncDisposable
         _endpoint = endpoint ?? new IPEndPoint(IPAddress.IPv6Any, NativeQuicConstants.DefaultListenerPort);
         _logger = logger ?? NullLogger.Instance;
         _pinnedPeers = pinnedPeers;
+        _pairing = pairing;
         _peers = Channel.CreateUnbounded<QuicPeer>(new UnboundedChannelOptions
         {
             SingleReader = true,
@@ -126,26 +129,39 @@ public sealed class NativeQuicServer : IAsyncDisposable
         {
             var stream = await connection.AcceptInboundStreamAsync(ct).ConfigureAwait(false);
 
-            // Peer hello exchange: server reads client's Hello then echoes
-            // its own. Acts as the native analog of the MWB handshake.
-            var peerHello = (await NativeEventCodec.DecodeAsync(stream, ct).ConfigureAwait(false))
-                as PeerHelloEvent
-                ?? throw new InvalidOperationException("First native envelope must be PeerHelloEvent.");
+            // First envelope decides the connection mode: a PairingRequest
+            // means the client is trying to be added to our peers.json via
+            // a PIN we minted earlier; a PeerHello means "I am already
+            // paired — please set me up as a normal peer".
+            var firstEnvelope = await NativeEventCodec.DecodeAsync(stream, ct).ConfigureAwait(false);
 
-            var myHello = new PeerHelloEvent
+            switch (firstEnvelope)
             {
-                Origin = _selfId,
-                Target = peerHello.Origin,
-                TimestampUnixNs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() * 1_000_000L,
-                DisplayName = _selfName,
-                Version = "otak-kvm/1",
-            };
-            await stream.WriteAsync(NativeEventCodec.Encode(myHello), ct).ConfigureAwait(false);
-            await stream.FlushAsync(ct).ConfigureAwait(false);
+                case PairingRequestEvent req:
+                    await HandlePairingAsync(connection, stream, req, ct).ConfigureAwait(false);
+                    return;
 
-            var peer = QuicPeer.FromEstablishedConnection(
-                connection, stream, peerHello.Origin, peerHello.DisplayName, _logger);
-            await _peers.Writer.WriteAsync(peer, ct).ConfigureAwait(false);
+                case PeerHelloEvent peerHello:
+                    var myHello = new PeerHelloEvent
+                    {
+                        Origin = _selfId,
+                        Target = peerHello.Origin,
+                        TimestampUnixNs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() * 1_000_000L,
+                        DisplayName = _selfName,
+                        Version = "otak-kvm/1",
+                    };
+                    await stream.WriteAsync(NativeEventCodec.Encode(myHello), ct).ConfigureAwait(false);
+                    await stream.FlushAsync(ct).ConfigureAwait(false);
+
+                    var peer = QuicPeer.FromEstablishedConnection(
+                        connection, stream, peerHello.Origin, peerHello.DisplayName, _logger);
+                    await _peers.Writer.WriteAsync(peer, ct).ConfigureAwait(false);
+                    return;
+
+                default:
+                    throw new InvalidOperationException(
+                        $"First native envelope must be PairingRequestEvent or PeerHelloEvent; got {firstEnvelope?.GetType().Name ?? "(null)"}.");
+            }
         }
         catch (Exception ex)
         {
@@ -157,6 +173,69 @@ public sealed class NativeQuicServer : IAsyncDisposable
             catch { /* best-effort */ }
             await connection.DisposeAsync().ConfigureAwait(false);
         }
+    }
+
+    private async Task HandlePairingAsync(
+        QuicConnection connection,
+        QuicStream stream,
+        PairingRequestEvent request,
+        CancellationToken ct)
+    {
+        string reason = "pairing is not enabled on this host";
+        bool accepted = false;
+
+        if (_pairing is not null && _pinnedPeers is not null)
+        {
+            if (_pairing.TryConsume(request.Pin, out var invitation))
+            {
+                // TLS gave us the client's cert. Persist its SPKI.
+                var clientCert = connection.RemoteCertificate as X509Certificate2;
+                if (clientCert is null)
+                {
+                    reason = "no client certificate presented";
+                }
+                else
+                {
+                    var fingerprint = PeerCertificateStore.ComputeFingerprint(clientCert);
+                    _pinnedPeers.Upsert(new PairedPeer(
+                        Id: request.Origin.Value,
+                        Name: request.DisplayName,
+                        FingerprintHex: fingerprint,
+                        PairedAtUnixSeconds: DateTimeOffset.UtcNow.ToUnixTimeSeconds()));
+                    await _pinnedPeers.SaveAsync(ct).ConfigureAwait(false);
+                    accepted = true;
+                    reason = $"paired (invitation created {invitation!.CreatedAtUtc:u})";
+                    _logger.LogInformation(
+                        "Paired new native peer {Id} '{Name}' fp={Fingerprint}",
+                        request.Origin, request.DisplayName, fingerprint);
+                }
+            }
+            else
+            {
+                reason = "PIN is unknown or expired";
+            }
+        }
+
+        var response = new PairingResponseEvent
+        {
+            Origin = _selfId,
+            Target = request.Origin,
+            TimestampUnixNs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() * 1_000_000L,
+            Accepted = accepted,
+            DisplayName = _selfName,
+            Reason = reason,
+        };
+        await stream.WriteAsync(NativeEventCodec.Encode(response), ct).ConfigureAwait(false);
+        await stream.FlushAsync(ct).ConfigureAwait(false);
+
+        // Close the pairing connection cleanly; the joiner will reconnect
+        // in pinning mode.
+        try
+        {
+            await connection.CloseAsync(0x00).ConfigureAwait(false);
+        }
+        catch { /* best-effort */ }
+        await connection.DisposeAsync().ConfigureAwait(false);
     }
 
     private bool ValidateClientCertificate(
@@ -181,6 +260,17 @@ public sealed class NativeQuicServer : IAsyncDisposable
         var fingerprint = PeerCertificateStore.ComputeFingerprint(x);
         if (_pinnedPeers.Contains(fingerprint))
         {
+            return true;
+        }
+
+        // Pairing window: while at least one active invitation exists, we
+        // temporarily accept unknown certs so the joiner can reach the
+        // pairing handler. The PairingRequestEvent's PIN then decides.
+        if (_pairing is not null && _pairing.HasActiveInvitations)
+        {
+            _logger.LogInformation(
+                "Client fp={Fingerprint} not pinned but pairing invitation is open; allowing handshake",
+                fingerprint);
             return true;
         }
 

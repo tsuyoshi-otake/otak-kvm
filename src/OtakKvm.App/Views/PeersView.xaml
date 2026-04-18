@@ -4,28 +4,125 @@
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
     xmlns:ui="http://schemas.lepo.co/wpfui/2022/xaml"
     Title="ピア">
-    <Grid Margin="24">
-        <Grid.RowDefinitions>
-            <RowDefinition Height="Auto" />
-            <RowDefinition Height="*" />
-        </Grid.RowDefinitions>
-
-        <StackPanel Grid.Row="0" Orientation="Horizontal">
-            <ui:Button
-                Click="OnAddNativePeerClick"
-                Content="Native ピア追加"
-                Icon="{ui:SymbolIcon Add24}" />
-            <ui:Button
-                Margin="8,0,0,0"
-                Click="OnAddLegacyPeerClick"
-                Content="Legacy (MWB) ピア追加"
-                Icon="{ui:SymbolIcon LinkAdd24}" />
-        </StackPanel>
-
-        <ui:Card Grid.Row="1" Margin="0,16,0,0">
+    <ScrollViewer Padding="24">
+        <StackPanel Orientation="Vertical">
             <ui:TextBlock
+                FontTypography="TitleLarge"
+                Text="ピア" />
+            <ui:TextBlock
+                Margin="0,4,0,24"
                 Appearance="Secondary"
-                Text="TODO: ListView で既知ピアを表示 (Kind, State, DisplayName)。ViewModel は IPC 経由で Service から受信。" />
-        </ui:Card>
-    </Grid>
+                Text="otak-kvm 他ホストとのペアリングと接続状態。Legacy (MWB) は Service 側の security code で自動受諾。" />
+
+            <ui:CardExpander IsExpanded="True" Margin="0,0,0,12">
+                <ui:CardExpander.Header>
+                    <StackPanel>
+                        <ui:TextBlock FontTypography="BodyStrong" Text="招待 (PIN を表示)" />
+                        <ui:TextBlock Appearance="Secondary" Text="相手に PIN を伝えて Join してもらう" />
+                    </StackPanel>
+                </ui:CardExpander.Header>
+                <StackPanel>
+                    <StackPanel Orientation="Horizontal">
+                        <ui:Button
+                            x:Name="InviteButton"
+                            Click="OnInviteClick"
+                            Content="PIN を発行"
+                            Icon="{ui:SymbolIcon Key24}" />
+                        <ui:TextBlock
+                            Margin="16,0,0,0"
+                            x:Name="InvitePinText"
+                            FontFamily="Consolas"
+                            FontSize="24"
+                            VerticalAlignment="Center"
+                            Text="" />
+                        <ui:TextBlock
+                            Margin="16,0,0,0"
+                            x:Name="InviteExpiryText"
+                            Appearance="Secondary"
+                            VerticalAlignment="Center"
+                            Text="" />
+                    </StackPanel>
+                </StackPanel>
+            </ui:CardExpander>
+
+            <ui:CardExpander IsExpanded="True" Margin="0,0,0,12">
+                <ui:CardExpander.Header>
+                    <StackPanel>
+                        <ui:TextBlock FontTypography="BodyStrong" Text="参加 (PIN を入力)" />
+                        <ui:TextBlock Appearance="Secondary" Text="相手の IP と PIN を入れてペアリング" />
+                    </StackPanel>
+                </ui:CardExpander.Header>
+                <StackPanel>
+                    <StackPanel Orientation="Horizontal" Margin="0,0,0,8">
+                        <ui:TextBox
+                            x:Name="JoinHostBox"
+                            Width="200"
+                            PlaceholderText="相手ホスト (IP)" />
+                        <ui:TextBox
+                            x:Name="JoinPortBox"
+                            Width="80"
+                            Margin="8,0,0,0"
+                            Text="15201"
+                            PlaceholderText="port" />
+                        <ui:TextBox
+                            x:Name="JoinPinBox"
+                            Width="120"
+                            Margin="8,0,0,0"
+                            PlaceholderText="6 桁 PIN" />
+                        <ui:Button
+                            Margin="8,0,0,0"
+                            x:Name="JoinButton"
+                            Click="OnJoinClick"
+                            Content="参加"
+                            Icon="{ui:SymbolIcon PlugConnected24}" />
+                    </StackPanel>
+                    <ui:TextBlock
+                        x:Name="JoinResultText"
+                        Appearance="Secondary"
+                        TextWrapping="Wrap" />
+                </StackPanel>
+            </ui:CardExpander>
+
+            <ui:Card Margin="0,0,0,12">
+                <StackPanel>
+                    <StackPanel Orientation="Horizontal" Margin="0,0,0,8">
+                        <ui:TextBlock FontTypography="BodyStrong" Text="ペア済みピア" />
+                        <ui:Button
+                            Margin="16,0,0,0"
+                            x:Name="RefreshPeersButton"
+                            Click="OnRefreshPeersClick"
+                            Content="再読込"
+                            Appearance="Secondary"
+                            Icon="{ui:SymbolIcon ArrowSync24}" />
+                    </StackPanel>
+                    <ListBox x:Name="PeerList" BorderThickness="0">
+                        <ListBox.ItemTemplate>
+                            <DataTemplate>
+                                <StackPanel Orientation="Horizontal" Margin="0,4,0,4">
+                                    <ui:TextBlock
+                                        FontFamily="Consolas"
+                                        FontSize="13"
+                                        Width="110"
+                                        Text="{Binding IdHex}" />
+                                    <ui:TextBlock
+                                        Width="200"
+                                        Text="{Binding Name}" />
+                                    <ui:TextBlock
+                                        FontFamily="Consolas"
+                                        FontSize="11"
+                                        Appearance="Secondary"
+                                        Text="{Binding FingerprintShort}" />
+                                </StackPanel>
+                            </DataTemplate>
+                        </ListBox.ItemTemplate>
+                    </ListBox>
+                </StackPanel>
+            </ui:Card>
+
+            <ui:InfoBar
+                x:Name="ErrorBar"
+                IsOpen="False"
+                Severity="Error" />
+        </StackPanel>
+    </ScrollViewer>
 </Page>
