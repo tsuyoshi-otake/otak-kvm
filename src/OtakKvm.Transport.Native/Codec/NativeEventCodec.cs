@@ -52,6 +52,8 @@ public static class NativeEventCodec
         typeof(PeerHeartbeatEvent),
         typeof(PeerGoodbyeEvent),
         typeof(MatrixUpdateEvent),
+        typeof(PairingRequestEvent),
+        typeof(PairingResponseEvent),
     ];
 
     /// <summary>
@@ -151,6 +153,8 @@ public static class NativeEventCodec
         nameof(PeerHeartbeatEvent) => Deserialize<PeerHeartbeatEvent>(body),
         nameof(PeerGoodbyeEvent) => Deserialize<PeerGoodbyeEvent>(body),
         nameof(MatrixUpdateEvent) => Deserialize<MatrixUpdateEvent>(body),
+        nameof(PairingRequestEvent) => Deserialize<PairingRequestEvent>(body),
+        nameof(PairingResponseEvent) => Deserialize<PairingResponseEvent>(body),
         _ => throw new NotSupportedException($"Unknown native envelope type: {type}"),
     };
 

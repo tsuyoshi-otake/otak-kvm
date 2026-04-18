@@ -102,3 +102,28 @@ public sealed record MatrixUpdateEvent : InputEvent
     public required int Width { get; init; }
     public required int Height { get; init; }
 }
+
+/// <summary>
+/// Sent by a joining peer as the first envelope on a fresh native
+/// connection when it is attempting to pair rather than reconnect to an
+/// already-paired peer. Carries the 6-digit PIN the inviter generated
+/// out-of-band. Transport-specific — never reaches the input HAL.
+/// </summary>
+public sealed record PairingRequestEvent : InputEvent
+{
+    public required string Pin { get; init; }
+    public required string DisplayName { get; init; }
+}
+
+/// <summary>
+/// Sent by the inviter after processing a <see cref="PairingRequestEvent"/>.
+/// <see cref="Accepted"/> is <see langword="true"/> when the PIN matched an
+/// active invitation and both sides have persisted each other's fingerprint
+/// in their <c>peers.json</c> store.
+/// </summary>
+public sealed record PairingResponseEvent : InputEvent
+{
+    public required bool Accepted { get; init; }
+    public required string DisplayName { get; init; }
+    public string? Reason { get; init; }
+}
