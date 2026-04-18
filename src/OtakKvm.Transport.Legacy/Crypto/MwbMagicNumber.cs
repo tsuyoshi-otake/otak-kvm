@@ -1,0 +1,63 @@
+using System.Security.Cryptography;
+
+namespace OtakKvm.Transport.Legacy.Crypto;
+
+/// <summary>
+/// Computes the 32-bit "magic number" MWB uses as a lightweight integrity
+/// check in every packet header. Matches <c>Encryption.Get24BitHash</c>
+/// (<c>Core/Encryption.cs:170-197</c>).
+/// </summary>
+/// <remarks>
+/// <para>
+/// Only the upper 16 bits of this value make it onto the wire (bytes 2-3 of
+/// each packet header), but the full 32-bit value is computed here for
+/// diagnostic logging and so that test vectors can lock the exact MWB
+/// algorithm, including the <c>&lt;&lt;23</c> quirk noted below.
+/// </para>
+/// <para>
+/// Algorithm (do not "simplify"):
+/// 1. Take the security code. Low-byte cast each char into a 32-byte buffer,
+///    zero-padded beyond the code's length (<c>bytes[i] = (byte)st[i]</c> in
+///    MWB, which for ASCII inputs is equivalent to ASCII encoding).
+/// 2. SHA-512 it. Then SHA-512 the output 50,000 more times.
+/// 3. Pack into uint: <c>(h[0] &lt;&lt; 23) | (h[1] &lt;&lt; 16) | (h[63] &lt;&lt; 8) | h[2]</c>.
+///    Note the <c>&lt;&lt;23</c> (not &lt;&lt;24) — this matches MWB exactly.
+/// </para>
+/// </remarks>
+public static class MwbMagicNumber
+{
+    public const int PaddedSize = 32;   // Package.PACKAGE_SIZE
+    private const int Iterations = 50_000;
+
+    /// <summary>
+    /// Compute the magic number for a given security code. Same security
+    /// code → same magic, deterministically.
+    /// </summary>
+    public static uint Compute(string securityCode)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(securityCode);
+
+        Span<byte> buffer = stackalloc byte[PaddedSize];
+        var len = Math.Min(securityCode.Length, PaddedSize);
+        for (var i = 0; i < len; i++)
+        {
+            // Low-byte cast; matches MWB's `bytes[i] = (byte)st[i]`.
+            buffer[i] = (byte)securityCode[i];
+        }
+
+        Span<byte> hash = stackalloc byte[SHA512.HashSizeInBytes];
+        SHA512.HashData(buffer, hash);
+
+        for (var i = 0; i < Iterations; i++)
+        {
+            // SHA-512 is idempotent input-size; reuse hash buffer.
+            SHA512.HashData(hash, hash);
+        }
+
+        // Intentional <<23 (not <<24) — MWB quirk, must replicate.
+        return ((uint)hash[0] << 23)
+             | ((uint)hash[1] << 16)
+             | ((uint)hash[^1] << 8)
+             | (uint)hash[2];
+    }
+}
