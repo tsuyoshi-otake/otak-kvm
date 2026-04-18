@@ -35,4 +35,22 @@ public sealed class OtakKvmOptions
     /// native peers can auto-discover it.
     /// </summary>
     public bool AdvertiseMdns { get; set; } = true;
+
+    /// <summary>
+    /// Outbound legacy (MWB) peers to keep a connection to. Each entry is
+    /// reconnected on failure with exponential backoff and woken on system
+    /// resume (PowerModeChanged). Requires
+    /// <see cref="LegacySecurityCode"/> to be set.
+    /// </summary>
+    public List<LegacyOutboundPeer> OutboundLegacyPeers { get; set; } = [];
+}
+
+/// <summary>
+/// One outbound MWB-compatible peer to dial. The service will maintain a
+/// persistent connection to this host using exponential-backoff retry.
+/// </summary>
+public sealed class LegacyOutboundPeer
+{
+    public required string Host { get; set; }
+    public int Port { get; set; } = 15101;
 }

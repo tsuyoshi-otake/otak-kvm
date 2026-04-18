@@ -219,6 +219,60 @@ internal sealed class KvmWorker(
         logger.LogInformation("IPC server listening on pipe \\\\.\\pipe\\{Pipe}",
             OtakKvmIpcConstants.PipeName);
 
+        // ---- Outbound legacy reconnectors ----
+        var reconnectors = new List<LegacyReconnector>();
+        if (!string.IsNullOrWhiteSpace(opts.LegacySecurityCode)
+            && opts.OutboundLegacyPeers.Count > 0)
+        {
+            foreach (var entry in opts.OutboundLegacyPeers)
+            {
+                if (string.IsNullOrWhiteSpace(entry.Host))
+                {
+                    continue;
+                }
+
+                var legacyCtx = new LegacyPeerContext(
+                    router.SelfId, Environment.MachineName, opts.LegacySecurityCode, clock);
+                var reconnector = new LegacyReconnector(
+                    entry.Host, entry.Port, legacyCtx,
+                    async (peer, _) =>
+                    {
+                        try
+                        {
+                            bridge.AttachPeer(peer);
+                        }
+                        catch (Exception ex)
+                        {
+                            logger.LogWarning(ex, "Failed to attach outbound legacy peer {Id}", peer.Id);
+                        }
+                        await Task.CompletedTask;
+                    },
+                    logger);
+                reconnector.Start();
+                reconnectors.Add(reconnector);
+                logger.LogInformation(
+                    "Legacy reconnector started for {Host}:{Port}", entry.Host, entry.Port);
+            }
+        }
+
+        void OnPowerModeChanged(object? _, Microsoft.Win32.PowerModeChangedEventArgs args)
+        {
+            if (args.Mode == Microsoft.Win32.PowerModes.Resume)
+            {
+                logger.LogInformation(
+                    "System resume detected; notifying {Count} reconnector(s)", reconnectors.Count);
+                foreach (var r in reconnectors)
+                {
+                    r.NotifyNetworkResume();
+                }
+            }
+        }
+
+        if (reconnectors.Count > 0)
+        {
+            Microsoft.Win32.SystemEvents.PowerModeChanged += OnPowerModeChanged;
+        }
+
         using var engine = new InputEngine(logger);
         Task? captureDrain = null;
         if (opts.CaptureInput)
@@ -245,6 +299,16 @@ internal sealed class KvmWorker(
         }
 
         logger.LogInformation("otak-kvm shutting down");
+
+        if (reconnectors.Count > 0)
+        {
+            Microsoft.Win32.SystemEvents.PowerModeChanged -= OnPowerModeChanged;
+        }
+
+        foreach (var r in reconnectors)
+        {
+            await r.DisposeAsync().ConfigureAwait(false);
+        }
 
         mdns?.Dispose();
         if (legacyServer is not null)
