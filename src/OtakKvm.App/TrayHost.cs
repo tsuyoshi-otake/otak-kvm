@@ -177,9 +177,10 @@ internal sealed class TrayHost : IDisposable
             return cached;
         }
 
-        // Composite a 32×32 colored circle onto a transparent bitmap so
-        // the tray icon visually distinguishes state without needing
-        // four pre-rendered .ico files.
+        // H.NotifyIcon's IconSource setter re-reads the underlying URI,
+        // so a pure StreamSource-backed BitmapImage NREs. Persist each
+        // state variant as a real .ico file under %TEMP% and hand back
+        // a URI-backed BitmapImage pointing at it.
         var (r, g, b) = state switch
         {
             TrayState.Connected => (30, 160, 60),   // green
@@ -199,19 +200,35 @@ internal sealed class TrayHost : IDisposable
             gfx.DrawEllipse(pen, 2, 2, 28, 28);
         }
 
-        using var ms = new MemoryStream();
-        bmp.Save(ms, System.Drawing.Imaging.ImageFormat.Png);
-        ms.Position = 0;
+        var cacheDir = Path.Combine(Path.GetTempPath(), "otak-kvm-tray");
+        Directory.CreateDirectory(cacheDir);
+        var path = Path.Combine(cacheDir, $"{state}.ico");
+
+        var hIcon = bmp.GetHicon();
+        try
+        {
+            using var icon = System.Drawing.Icon.FromHandle(hIcon);
+            using var fs = File.Create(path);
+            icon.Save(fs);
+        }
+        finally
+        {
+            DestroyIcon(hIcon);
+        }
 
         var img = new BitmapImage();
         img.BeginInit();
         img.CacheOption = BitmapCacheOption.OnLoad;
-        img.StreamSource = ms;
+        img.UriSource = new Uri(path, UriKind.Absolute);
         img.EndInit();
         img.Freeze();
         _iconCache[state] = img;
         return img;
     }
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    [return: System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.Bool)]
+    private static extern bool DestroyIcon(IntPtr hIcon);
 
     internal enum NotificationCategory
     {
