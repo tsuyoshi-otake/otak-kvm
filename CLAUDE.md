@@ -77,9 +77,24 @@ without an explicit design decision.
   and talks to the service via `OtakKvm.Ipc`. It does not touch transports
   or input hooks directly.
 
-IPC between them is a named pipe `\\.\pipe\otak-kvm.service` (JSON-RPC 2.0).
-The App only observes and issues control commands; input events never
-cross the pipe.
+IPC between them is a named pipe `\\.\pipe\otak-kvm.service` (JSON-RPC 2.0)
+with **bidirectional push** — the server runs `NotifyAsync(method, params)`
+to send unsolicited notifications (e.g. `hotkeyFired`) and the client's
+background read loop dispatches them to `NdjsonRpcClient.NotificationReceived`
+/ `OtakKvmServiceClient.HotkeyFired`. TrayHost keeps a persistent push
+client alive with a 10 s ping heartbeat. The App only observes and issues
+control commands; input events never cross the pipe.
+
+### Port map
+
+| Port | Role | Dev override |
+|---|---|---|
+| 15100/tcp | MWB clipboard + file-transfer subconnection | `LegacyClipboardPort=15198` in `appsettings.Development.json` |
+| 15101/tcp | MWB main control channel | `LegacyListenPort=15199` |
+| 15201/udp | Native QUIC | — |
+
+15100 is privileged-looking on some Windows hosts (`WSAEACCES 10013`
+bind error); dev builds move clipboard to 15198 to avoid the collision.
 
 ### Project layout (non-obvious bits)
 
@@ -117,13 +132,51 @@ for input hook / tray UX behaviour. Expect to consult it often.
 
 ## Working on features
 
-Milestones (from `docs/DESIGN.md` §15) run **M1 → M8**; M0-M2 are complete.
-Before starting non-trivial work, check whether that work is still gated
-by an earlier milestone.
+Milestones M0–M8 are complete, and the MWB 2.2.1 Settings-form parity
+work (cursor handoff, hotkeys, Easy Mouse, ALL PC, clipboard image,
+same-subnet gate, log viewer, IP mappings, file-transfer D&D, tray
+state icons, hotkeys reference) landed on top of M8. Before writing a
+"new" feature, grep for the subsystem first — there's a good chance
+something already exists:
+
+- Cursor handoff / edge cross: `OtakKvm.Input/State/EdgeDetector.cs`,
+  `Switching/MachineSwitcher.cs`, `State/CursorOwnership.cs`
+- Hotkeys: `OtakKvm.Input/Hotkeys/HotkeyProcessor.cs` (12 hardcoded
+  combos; `HotkeysView` is currently read-only reference)
+- MWB clipboard / file transfer: `OtakKvm.Transport.Legacy/Clipboard/`
+  (header + handshake + channel client/server). Receiver writes
+  `file:*` labels under `%USERPROFILE%\Downloads\otak-kvm\`.
+- Profiles / matrix persistence: `OtakKvm.Service/{ProfileStore,MatrixStore}.cs`
+- Subnet gate: `OtakKvm.Transport.Native/Validation/SubnetValidator.cs`
+  (wired into both QUIC and Legacy inbound accept paths)
 
 Style knobs: `Directory.Build.props` sets `TreatWarningsAsErrors=true` but
 relaxes style analyzers (`EnforceCodeStyleInBuild=false`). If you tighten
 analyzers, update `.editorconfig` rather than per-project csprojs.
+
+## Known parallel-test flakes
+
+Two tests flake under heavy-CPU parallel `dotnet test` runs but pass
+every time when run in isolation. Do not "fix" them by disabling
+parallelism or rewriting the transport — rerun the single test and
+move on:
+
+- `OtakKvm.Transport.Legacy.Tests.LegacyReconnectorTests.Reconnector_ReconnectsAfterServerDrop`
+- `OtakKvm.Transport.Native.Tests.PairingFlowTests.PairAsync_WrongPin_IsRejectedWithReason`
+
+The Reconnector case has already been hardened once (`LegacyReconnector`
+uses `Socket.Poll` liveness + fire-and-forget dispose on hung read
+pumps). The remaining flakiness is test-harness scheduling under
+load, not a production bug.
+
+## Tray icon gotcha
+
+`H.NotifyIcon.Wpf`'s `TaskbarIcon.IconSource` setter re-reads the
+backing URI — a `BitmapImage` built from `StreamSource` NREs inside
+the library. The 4 state icons in `TrayHost` are therefore persisted
+to `%TEMP%\otak-kvm-tray\*.ico` first (via `Bitmap.GetHicon` +
+`Icon.Save`) and the `BitmapImage` points at `UriSource`. Respect
+that constraint if you add more dynamic icons.
 
 ## Estimates are ~350x inflated vs. Agentic Coding
 
