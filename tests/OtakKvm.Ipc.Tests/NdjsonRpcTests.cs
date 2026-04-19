@@ -74,6 +74,35 @@ public class NdjsonRpcTests
     }
 
     [Fact]
+    public async Task Notification_FromServer_ReachesClient()
+    {
+        var pipeName = UniquePipeName();
+        await using var server = new NdjsonRpcServer(pipeName);
+        server.RegisterMethod<string>("ping", (_, _) => Task.FromResult("pong"));
+        server.Start();
+
+        await using var client = await NdjsonRpcClient.ConnectAsync(
+            pipeName, TimeSpan.FromSeconds(5));
+
+        var tcs = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        client.NotificationReceived += (_, e) =>
+        {
+            if (e.Method == "hotkeyFired"
+                && e.Params is { } p
+                && p.TryGetProperty("action", out var a))
+            {
+                tcs.TrySetResult(a.GetString() ?? "");
+            }
+        };
+
+        await client.CallAsync<string>("ping");
+        await server.NotifyAsync("hotkeyFired", new { action = "ShowSettings" });
+
+        var seen = await tcs.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        seen.ShouldBe("ShowSettings");
+    }
+
+    [Fact]
     public async Task MethodThrows_SurfacesAsInternalError()
     {
         var pipeName = UniquePipeName();

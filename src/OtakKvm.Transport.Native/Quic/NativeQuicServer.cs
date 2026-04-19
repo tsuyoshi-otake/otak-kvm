@@ -38,6 +38,7 @@ public sealed class NativeQuicServer : IAsyncDisposable
 
     private readonly PeerCertificateStore? _pinnedPeers;
     private readonly PairingService? _pairing;
+    private readonly Func<IPAddress, bool>? _inboundValidator;
 
     public NativeQuicServer(
         X509Certificate2 serverCertificate,
@@ -46,7 +47,8 @@ public sealed class NativeQuicServer : IAsyncDisposable
         IPEndPoint? endpoint = null,
         ILogger? logger = null,
         PeerCertificateStore? pinnedPeers = null,
-        PairingService? pairing = null)
+        PairingService? pairing = null,
+        Func<IPAddress, bool>? inboundValidator = null)
     {
         _serverCertificate = serverCertificate ?? throw new ArgumentNullException(nameof(serverCertificate));
         _selfId = selfId;
@@ -55,6 +57,7 @@ public sealed class NativeQuicServer : IAsyncDisposable
         _logger = logger ?? NullLogger.Instance;
         _pinnedPeers = pinnedPeers;
         _pairing = pairing;
+        _inboundValidator = inboundValidator;
         _peers = Channel.CreateUnbounded<QuicPeer>(new UnboundedChannelOptions
         {
             SingleReader = true,
@@ -127,6 +130,19 @@ public sealed class NativeQuicServer : IAsyncDisposable
     {
         try
         {
+            if (_inboundValidator is not null
+                && connection.RemoteEndPoint is IPEndPoint remoteEp
+                && !_inboundValidator(remoteEp.Address))
+            {
+                _logger.LogWarning(
+                    "Rejecting native QUIC inbound from {Remote}: subnet policy",
+                    remoteEp.Address);
+                try { await connection.CloseAsync(0x0B).ConfigureAwait(false); }
+                catch { }
+                await connection.DisposeAsync().ConfigureAwait(false);
+                return;
+            }
+
             var stream = await connection.AcceptInboundStreamAsync(ct).ConfigureAwait(false);
 
             // First envelope decides the connection mode: a PairingRequest

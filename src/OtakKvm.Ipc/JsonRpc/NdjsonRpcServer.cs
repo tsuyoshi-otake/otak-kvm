@@ -30,6 +30,8 @@ public sealed class NdjsonRpcServer : IAsyncDisposable
     private readonly ILogger _logger;
     private readonly Dictionary<string, Func<JsonElement?, CancellationToken, Task<object?>>> _methods = new();
     private readonly CancellationTokenSource _cts = new();
+    private readonly SemaphoreSlim _writeLock = new(1, 1);
+    private StreamWriter? _activeWriter;
     private Task? _acceptLoop;
 
     public NdjsonRpcServer(string pipeName, ILogger? logger = null)
@@ -100,6 +102,9 @@ public sealed class NdjsonRpcServer : IAsyncDisposable
             AutoFlush = true,
         };
 
+        Volatile.Write(ref _activeWriter, writer);
+        try
+        {
         while (!ct.IsCancellationRequested && pipe.IsConnected)
         {
             string? line;
@@ -165,12 +170,59 @@ public sealed class NdjsonRpcServer : IAsyncDisposable
                     .ConfigureAwait(false);
             }
         }
+        }
+        finally
+        {
+            Volatile.Write(ref _activeWriter, null);
+        }
     }
 
-    private static async ValueTask WriteAsync(StreamWriter writer, RpcResponse resp, CancellationToken ct)
+    /// <summary>
+    /// Push a JSON-RPC 2.0 notification to the currently connected client,
+    /// if any. Silently no-ops when nobody is connected or the write fails
+    /// (the client will reconnect on its own).
+    /// </summary>
+    public async Task NotifyAsync(string method, object? parameters, CancellationToken ct = default)
+    {
+        var writer = Volatile.Read(ref _activeWriter);
+        if (writer is null)
+        {
+            return;
+        }
+
+        var paramsElement = parameters is null
+            ? (JsonElement?)null
+            : JsonSerializer.SerializeToElement(parameters, Options);
+        var note = new RpcRequest("2.0", null, method, paramsElement);
+        var json = JsonSerializer.Serialize(note, Options);
+
+        await _writeLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            await writer.WriteLineAsync(json.AsMemory(), ct).ConfigureAwait(false);
+        }
+        catch (IOException)
+        {
+            Volatile.Write(ref _activeWriter, null);
+        }
+        finally
+        {
+            _writeLock.Release();
+        }
+    }
+
+    private async ValueTask WriteAsync(StreamWriter writer, RpcResponse resp, CancellationToken ct)
     {
         var json = JsonSerializer.Serialize(resp, Options);
-        await writer.WriteLineAsync(json.AsMemory(), ct).ConfigureAwait(false);
+        await _writeLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            await writer.WriteLineAsync(json.AsMemory(), ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            _writeLock.Release();
+        }
     }
 
     public async ValueTask DisposeAsync()
@@ -193,5 +245,6 @@ public sealed class NdjsonRpcServer : IAsyncDisposable
         }
 
         _cts.Dispose();
+        _writeLock.Dispose();
     }
 }

@@ -57,6 +57,13 @@
                     </ui:NavigationViewItem.Icon>
                 </ui:NavigationViewItem>
                 <ui:NavigationViewItem
+                    Content="ホットキー"
+                    TargetPageType="{x:Type views:HotkeysView}">
+                    <ui:NavigationViewItem.Icon>
+                        <ui:SymbolIcon Symbol="Keyboard24" />
+                    </ui:NavigationViewItem.Icon>
+                </ui:NavigationViewItem>
+                <ui:NavigationViewItem
                     Content="ログ"
                     TargetPageType="{x:Type views:LogView}">
                     <ui:NavigationViewItem.Icon>

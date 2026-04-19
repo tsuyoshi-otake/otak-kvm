@@ -41,6 +41,9 @@ public sealed class OtakKvmOptions
     /// <summary>TCP port for the MWB-compatible legacy listener.</summary>
     public int LegacyListenPort { get; set; } = 15101;
 
+    /// <summary>TCP port for the MWB clipboard / file-transfer subconnection.</summary>
+    public int LegacyClipboardPort { get; set; } = 15100;
+
     /// <summary>UDP port for the native QUIC listener.</summary>
     public int NativeListenPort { get; set; } = 15201;
 

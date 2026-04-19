@@ -1,3 +1,4 @@
+using System.IO;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media.Imaging;
@@ -30,6 +31,8 @@ internal sealed class TrayHost : IDisposable
     private int _lastPeerCount = -1;
     private TrayState _lastState = TrayState.Disconnected;
     private bool _disposed;
+    private OtakKvmServiceClient? _pushClient;
+    private CancellationTokenSource? _pushCts;
 
     public TrayHost(App app, MainWindow mainWindow)
     {
@@ -55,6 +58,61 @@ internal sealed class TrayHost : IDisposable
         _poll.Tick += async (_, _) => await PollServiceStateAsync();
         _poll.Start();
         _ = PollServiceStateAsync();   // kick once at startup
+
+        _pushCts = new CancellationTokenSource();
+        _ = MaintainPushClientAsync(_pushCts.Token);
+    }
+
+    private async Task MaintainPushClientAsync(CancellationToken ct)
+    {
+        while (!ct.IsCancellationRequested)
+        {
+            try
+            {
+                var client = await OtakKvmServiceClient.ConnectAsync(
+                    connectTimeout: TimeSpan.FromSeconds(2), ct: ct);
+                client.HotkeyFired += OnHotkeyFired;
+                _pushClient = client;
+                await client.PingAsync(ct);
+
+                while (!ct.IsCancellationRequested)
+                {
+                    try { await client.PingAsync(ct); }
+                    catch { break; }
+                    await Task.Delay(TimeSpan.FromSeconds(10), ct);
+                }
+            }
+            catch (OperationCanceledException) { return; }
+            catch { /* reconnect after delay */ }
+            finally
+            {
+                if (_pushClient is { } old)
+                {
+                    old.HotkeyFired -= OnHotkeyFired;
+                    try { await old.DisposeAsync(); } catch { }
+                    _pushClient = null;
+                }
+            }
+
+            try { await Task.Delay(TimeSpan.FromSeconds(3), ct); }
+            catch (OperationCanceledException) { return; }
+        }
+    }
+
+    private void OnHotkeyFired(object? sender, HotkeyFiredEventArgs e)
+    {
+        Application.Current?.Dispatcher.BeginInvoke(() =>
+        {
+            switch (e.Action)
+            {
+                case "ShowSettings":
+                    _app.ShowMainWindow();
+                    break;
+                case "ExitApp":
+                    _app.Shutdown();
+                    break;
+            }
+        });
     }
 
     private async Task PollServiceStateAsync()
@@ -107,9 +165,52 @@ internal sealed class TrayHost : IDisposable
         }
 
         _lastState = state;
-        // Icon swapping (4 variants) is Phase C polish. For now reflect
-        // state in the tooltip and emit a one-shot notification on the
-        // disconnect → connect transition.
+        _icon.IconSource = BuildStateIcon(state);
+    }
+
+    private static readonly Dictionary<TrayState, BitmapImage> _iconCache = new();
+
+    private static BitmapImage BuildStateIcon(TrayState state)
+    {
+        if (_iconCache.TryGetValue(state, out var cached))
+        {
+            return cached;
+        }
+
+        // Composite a 32×32 colored circle onto a transparent bitmap so
+        // the tray icon visually distinguishes state without needing
+        // four pre-rendered .ico files.
+        var (r, g, b) = state switch
+        {
+            TrayState.Connected => (30, 160, 60),   // green
+            TrayState.Connecting => (230, 180, 30), // amber
+            TrayState.Error => (210, 50, 50),       // red
+            _ => (140, 140, 140),                   // grey
+        };
+
+        using var bmp = new System.Drawing.Bitmap(32, 32);
+        using (var gfx = System.Drawing.Graphics.FromImage(bmp))
+        {
+            gfx.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+            gfx.Clear(System.Drawing.Color.Transparent);
+            using var brush = new System.Drawing.SolidBrush(System.Drawing.Color.FromArgb(r, g, b));
+            gfx.FillEllipse(brush, 2, 2, 28, 28);
+            using var pen = new System.Drawing.Pen(System.Drawing.Color.FromArgb(40, 40, 40), 2);
+            gfx.DrawEllipse(pen, 2, 2, 28, 28);
+        }
+
+        using var ms = new MemoryStream();
+        bmp.Save(ms, System.Drawing.Imaging.ImageFormat.Png);
+        ms.Position = 0;
+
+        var img = new BitmapImage();
+        img.BeginInit();
+        img.CacheOption = BitmapCacheOption.OnLoad;
+        img.StreamSource = ms;
+        img.EndInit();
+        img.Freeze();
+        _iconCache[state] = img;
+        return img;
     }
 
     internal enum NotificationCategory
@@ -189,6 +290,8 @@ internal sealed class TrayHost : IDisposable
     {
         _disposed = true;
         _poll.Stop();
+        _pushCts?.Cancel();
+        _pushCts?.Dispose();
         _icon.Dispose();
     }
 }
