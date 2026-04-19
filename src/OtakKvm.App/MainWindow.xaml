@@ -5,6 +5,7 @@
     xmlns:ui="http://schemas.lepo.co/wpfui/2022/xaml"
     xmlns:views="clr-namespace:OtakKvm.App.Views"
     Title="otak-kvm"
+    Icon="pack://application:,,,/Assets/app.ico"
     Width="900"
     Height="560"
     MinWidth="720"
@@ -46,6 +47,20 @@
                     TargetPageType="{x:Type views:MatrixView}">
                     <ui:NavigationViewItem.Icon>
                         <ui:SymbolIcon Symbol="Grid24" />
+                    </ui:NavigationViewItem.Icon>
+                </ui:NavigationViewItem>
+                <ui:NavigationViewItem
+                    Content="プロファイル"
+                    TargetPageType="{x:Type views:ProfilesView}">
+                    <ui:NavigationViewItem.Icon>
+                        <ui:SymbolIcon Symbol="Settings24" />
+                    </ui:NavigationViewItem.Icon>
+                </ui:NavigationViewItem>
+                <ui:NavigationViewItem
+                    Content="ログ"
+                    TargetPageType="{x:Type views:LogView}">
+                    <ui:NavigationViewItem.Icon>
+                        <ui:SymbolIcon Symbol="DocumentText24" />
                     </ui:NavigationViewItem.Icon>
                 </ui:NavigationViewItem>
             </ui:NavigationView.MenuItems>

@@ -41,4 +41,30 @@ public sealed class InMemoryClipboardAccessor : IClipboardAccessor
     }
 
     public event Action<string?>? TextChanged;
+
+    private byte[]? _imagePng;
+
+    public ValueTask<byte[]?> GetImagePngAsync(CancellationToken ct = default)
+    {
+        lock (_gate)
+        {
+            return ValueTask.FromResult(_imagePng);
+        }
+    }
+
+    public ValueTask SetImagePngAsync(byte[] pngBytes, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(pngBytes);
+        byte[] snapshot;
+        lock (_gate)
+        {
+            _imagePng = pngBytes;
+            snapshot = pngBytes;
+        }
+
+        ImageChanged?.Invoke(snapshot);
+        return ValueTask.CompletedTask;
+    }
+
+    public event Action<byte[]>? ImageChanged;
 }

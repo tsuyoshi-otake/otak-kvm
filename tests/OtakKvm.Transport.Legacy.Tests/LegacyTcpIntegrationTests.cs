@@ -54,8 +54,15 @@ public class LegacyTcpIntegrationTests
             cts.Token);
 
         // Server should observe the event via its Incoming channel.
-        var received = await serverPeer.Incoming.ReadAsync(cts.Token);
-        var move = received.ShouldBeOfType<MouseMoveEvent>();
+        // The peer sends a Hello + periodic Heartbeats right after the
+        // handshake; skip them when looking for the MouseMoveEvent.
+        MouseMoveEvent? move = null;
+        while (move is null)
+        {
+            var received = await serverPeer.Incoming.ReadAsync(cts.Token);
+            move = received as MouseMoveEvent;
+        }
+
         move.VirtualX.ShouldBe(30000);
         move.VirtualY.ShouldBe(15000);
         move.Origin.ShouldBe(clientCtx.SelfId);

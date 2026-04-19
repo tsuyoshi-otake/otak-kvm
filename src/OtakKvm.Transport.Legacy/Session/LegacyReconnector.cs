@@ -133,11 +133,12 @@ public sealed class LegacyReconnector : IAsyncDisposable
 
                 await _onConnected(peer, ct).ConfigureAwait(false);
 
-                // Hand off to the peer's lifetime: when the read pump
-                // completes (peer lost or disposed), we loop around.
-                // ChannelReader.Completion ignores cancellation, so gate it
-                // with Task.WaitAsync so DisposeAsync can reclaim the loop.
-                await peer.Incoming.Completion.WaitAsync(ct).ConfigureAwait(false);
+                // Hand off to the peer's lifetime. The read pump's
+                // finally-block completes the Incoming channel on a clean
+                // FIN; but if the OS hangs the kernel read (heavy CPU
+                // contention) we might never observe the FIN. Poll the
+                // socket as a belt-and-braces drop detector.
+                await WaitForPeerDropAsync(peer, ct).ConfigureAwait(false);
                 _logger.LogInformation("Legacy reconnector: peer {Id} dropped", peer.Id);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -191,6 +192,38 @@ public sealed class LegacyReconnector : IAsyncDisposable
             catch (OperationCanceledException)
             {
                 // Either path got cancelled — either way, loop again.
+            }
+        }
+    }
+
+    private static async Task WaitForPeerDropAsync(LegacyPeer peer, CancellationToken ct)
+    {
+        var pollInterval = TimeSpan.FromSeconds(1);
+        while (!ct.IsCancellationRequested)
+        {
+            var winner = await Task.WhenAny(
+                peer.Incoming.Completion,
+                Task.Delay(pollInterval, ct)).ConfigureAwait(false);
+
+            if (winner == peer.Incoming.Completion)
+            {
+                return;
+            }
+
+            if (!peer.IsTcpConnected)
+            {
+                // Kernel hasn't delivered FIN to the blocked read yet. Force
+                // the pumps to shut down so the loop can retry immediately.
+                // Don't await DisposeAsync — under parallel-test CPU pressure
+                // the peer's DisposeAsync itself can block on the hung read
+                // pump. Fire-and-forget lets the outer loop proceed
+                // immediately; dispose finishes in the background.
+                _ = Task.Run(async () =>
+                {
+                    try { await peer.DisposeAsync().ConfigureAwait(false); }
+                    catch { }
+                });
+                return;
             }
         }
     }

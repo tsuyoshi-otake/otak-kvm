@@ -35,3 +35,6 @@ desktop.ini
 ## Logs
 logs/
 *.log
+
+## Local dev config (developer-specific security codes, peer lists)
+src/OtakKvm.Service/appsettings.Development.json

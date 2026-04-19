@@ -49,8 +49,10 @@ public sealed class MwbCipher : IDisposable
     /// <summary>
     /// Convenience constructor: derive key + IV from the security code.
     /// </summary>
-    public static MwbCipher FromSecurityCode(string securityCode) =>
-        new(MwbKeyDerivation.DeriveKey(securityCode), MwbKeyDerivation.DeriveIV());
+    public static MwbCipher FromSecurityCode(
+        string securityCode,
+        MwbCompat compat = MwbCompat.Garage) =>
+        new(MwbKeyDerivation.DeriveKey(securityCode, compat), MwbKeyDerivation.DeriveIV());
 
     /// <summary>
     /// Wrap <paramref name="underlying"/> in an encrypting <see cref="CryptoStream"/>.

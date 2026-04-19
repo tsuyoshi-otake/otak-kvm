@@ -10,7 +10,10 @@
     </Page.DataContext>
     <ScrollViewer Padding="24">
         <StackPanel Orientation="Vertical">
-            <ui:TextBlock FontTypography="TitleLarge" Text="ピア" />
+            <ui:TextBlock
+                FontTypography="TitleLarge"
+                Foreground="{DynamicResource TextFillColorPrimaryBrush}"
+                Text="ピア" />
             <ui:TextBlock
                 Margin="0,4,0,24"
                 Appearance="Secondary"

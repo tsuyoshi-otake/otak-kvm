@@ -92,6 +92,68 @@ public sealed record MachineMatrix
         return new MachineMatrix(2, 2, builder.ToImmutable());
     }
 
+    /// <summary>Direction of an edge transition.</summary>
+    public enum Direction
+    {
+        Left,
+        Right,
+        Up,
+        Down,
+    }
+
+    /// <summary>
+    /// Return the machine that sits adjacent to <paramref name="from"/> in
+    /// <paramref name="direction"/>, or <see cref="MachineId.None"/> if the
+    /// source isn't in the matrix, no neighbour exists, or the neighbour
+    /// cell is empty. Edge-of-matrix means "no neighbour" — callers decide
+    /// whether wrap-around is desired.
+    /// </summary>
+    public MachineId GetNeighbour(MachineId from, Direction direction)
+    {
+        var slot = FindSlot(from);
+        if (slot is null)
+        {
+            return MachineId.None;
+        }
+
+        var (x, y) = slot.Value;
+        (int nx, int ny) = direction switch
+        {
+            Direction.Left => (x - 1, y),
+            Direction.Right => (x + 1, y),
+            Direction.Up => (x, y - 1),
+            Direction.Down => (x, y + 1),
+            _ => (-1, -1),
+        };
+
+        if (nx < 0 || nx >= Width || ny < 0 || ny >= Height)
+        {
+            return MachineId.None;
+        }
+
+        return At(nx, ny);
+    }
+
+    /// <summary>Index-based lookup. F1..F4 → slot 0..3 in reading order.</summary>
+    public MachineId GetByIndex(int index)
+    {
+        if (index < 0)
+        {
+            return MachineId.None;
+        }
+
+        var ordered = Slots
+            .OrderBy(kvp => kvp.Key.Y)
+            .ThenBy(kvp => kvp.Key.X)
+            .ToArray();
+        if (index >= ordered.Length)
+        {
+            return MachineId.None;
+        }
+
+        return ordered[index].Value;
+    }
+
     private (int X, int Y)? FindSlot(MachineId id)
     {
         foreach (var ((x, y), value) in Slots)

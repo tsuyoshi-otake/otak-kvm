@@ -62,18 +62,18 @@ public sealed class InputInjector
 
     private void InjectMouseMove(MouseMoveEvent evt)
     {
-        var screen = ScreenOverride ?? ScreenConfiguration.Snapshot();
-        var normX = evt.VirtualX;
-        var normY = evt.VirtualY;
-
-        // If the peer sent relative deltas (MWB does not, but future native
-        // peers might), integrate them against the current cursor position.
-        // For now, absolute is the only mode we inject.
-        if (!evt.Absolute)
+        if (evt.Absolute)
         {
-            return;
+            InjectMouseMoveAbsolute(evt.VirtualX, evt.VirtualY);
         }
+        else
+        {
+            InjectMouseMoveRelative(evt.DeltaX, evt.DeltaY);
+        }
+    }
 
+    private static void InjectMouseMoveAbsolute(int normX, int normY)
+    {
         var input = new NativeMethods.INPUT
         {
             Type = NativeMethods.INPUT_MOUSE,
@@ -86,7 +86,21 @@ public sealed class InputInjector
                         | NativeMethods.MOUSEEVENTF_VIRTUALDESK,
             },
         };
-        _ = screen; // suppress unused-local if compiler complains; kept for future relative-to-pixel use
+        Send(input);
+    }
+
+    private static void InjectMouseMoveRelative(int dx, int dy)
+    {
+        var input = new NativeMethods.INPUT
+        {
+            Type = NativeMethods.INPUT_MOUSE,
+            Mi = new NativeMethods.MOUSEINPUT
+            {
+                Dx = dx,
+                Dy = dy,
+                DwFlags = NativeMethods.MOUSEEVENTF_MOVE,
+            },
+        };
         Send(input);
     }
 

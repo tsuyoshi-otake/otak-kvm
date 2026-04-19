@@ -66,5 +66,57 @@ public sealed class OtakKvmServiceClient : IAsyncDisposable
     public Task<bool> RemovePairedPeerAsync(string fingerprintHex, CancellationToken ct = default) =>
         _rpc.CallAsync<bool>("removePairedPeer", new { fingerprintHex }, ct);
 
+    // ---- Profile management ----
+
+    /// <summary>List all named profiles on disk.</summary>
+    public Task<IReadOnlyList<ProfileSummary>> ListProfilesAsync(CancellationToken ct = default) =>
+        _rpc.CallAsync<IReadOnlyList<ProfileSummary>>("listProfiles", null, ct);
+
+    /// <summary>Load a profile's full body (null if missing).</summary>
+    public Task<ProfileBody?> GetProfileAsync(string name, CancellationToken ct = default) =>
+        _rpc.CallAsync<ProfileBody?>("getProfile", new { name }, ct);
+
+    /// <summary>Create or replace a profile.</summary>
+    public Task<bool> SaveProfileAsync(string name, ProfileBody body, CancellationToken ct = default) =>
+        _rpc.CallAsync<bool>("saveProfile", new { name, body }, ct);
+
+    /// <summary>Delete a profile. Returns false if it didn't exist.</summary>
+    public Task<bool> DeleteProfileAsync(string name, CancellationToken ct = default) =>
+        _rpc.CallAsync<bool>("deleteProfile", new { name }, ct);
+
+    /// <summary>
+    /// Mark a profile as active. Takes effect on the next Service restart.
+    /// Pass null to clear the marker (fall back to appsettings.json only).
+    /// </summary>
+    public Task<bool> SetActiveProfileAsync(string? name, CancellationToken ct = default) =>
+        _rpc.CallAsync<bool>("setActiveProfile", new { name }, ct);
+
+    /// <summary>
+    /// Ask the Service to exit with a non-zero code so the SCM auto-restart
+    /// policy (restart/5000/...) kicks in. For dev/foreground runs, the
+    /// Service simply exits and must be relaunched manually.
+    /// </summary>
+    public Task<bool> RestartServiceAsync(CancellationToken ct = default) =>
+        _rpc.CallAsync<bool>("restartService", null, ct);
+
+    // ---- Matrix management ----
+
+    /// <summary>Fetch the current machine matrix layout for the editor.</summary>
+    public Task<MatrixSnapshot> GetMatrixAsync(CancellationToken ct = default) =>
+        _rpc.CallAsync<MatrixSnapshot>("getMatrix", null, ct);
+
+    /// <summary>
+    /// Replace the layout. Width/Height + Slots determine cell contents.
+    /// Slots not present are treated as empty.
+    /// </summary>
+    public Task<bool> SaveMatrixAsync(MatrixSnapshot layout, CancellationToken ct = default) =>
+        _rpc.CallAsync<bool>("saveMatrix", new { layout }, ct);
+
+    /// <summary>
+    /// Force a focus switch to <paramref name="machineId"/>. 0 = self.
+    /// </summary>
+    public Task<bool> SwitchActiveMachineAsync(uint machineId, CancellationToken ct = default) =>
+        _rpc.CallAsync<bool>("switchActiveMachine", new { machineId }, ct);
+
     public ValueTask DisposeAsync() => _rpc.DisposeAsync();
 }

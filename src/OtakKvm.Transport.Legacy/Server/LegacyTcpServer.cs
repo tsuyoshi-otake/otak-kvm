@@ -87,14 +87,26 @@ public sealed class LegacyTcpServer : IAsyncDisposable
         tcp.NoDelay = true;
         tcp.SendTimeout = 500;
 
-        var cipher = MwbCipher.FromSecurityCode(_context.SecurityCode);
-        var magic = MwbMagicNumber.Compute(_context.SecurityCode);
+        if (_context.InboundIpValidator is not null
+            && tcp.Client.RemoteEndPoint is System.Net.IPEndPoint remoteEp
+            && !_context.InboundIpValidator(remoteEp.Address))
+        {
+            _logger.LogWarning(
+                "Rejecting inbound legacy client {Endpoint} — failed IP validation (same-subnet policy)",
+                remoteEp);
+            tcp.Dispose();
+            return;
+        }
+
+        var cipher = MwbCipher.FromSecurityCode(_context.SecurityCode, _context.Compat);
+        var magic = MwbMagicNumber.Compute(_context.SecurityCode, _context.Compat);
         var network = tcp.GetStream();
         var encStream = cipher.CreateEncryptingStream(network);
         var decStream = cipher.CreateDecryptingStream(network);
 
         try
         {
+            await MwbIvPriming.PrimeAsync(encStream, decStream, ct).ConfigureAwait(false);
             var reader = new LegacyFrameReader(decStream, magic);
             var writer = new LegacyFrameWriter(encStream, magic);
 

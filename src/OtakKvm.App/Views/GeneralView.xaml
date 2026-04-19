@@ -10,7 +10,10 @@
     </Page.DataContext>
     <ScrollViewer Padding="24">
         <StackPanel Orientation="Vertical">
-            <ui:TextBlock FontTypography="TitleLarge" Text="otak-kvm" />
+            <ui:TextBlock
+                FontTypography="TitleLarge"
+                Foreground="{DynamicResource TextFillColorPrimaryBrush}"
+                Text="otak-kvm" />
             <ui:TextBlock
                 Margin="0,4,0,24"
                 Appearance="Secondary"
@@ -29,15 +32,26 @@
                             Command="{Binding RefreshCommand}"
                             Content="状態を取得"
                             Icon="{ui:SymbolIcon ArrowSync24}" />
+                        <ui:Button
+                            Margin="8,0,0,0"
+                            Command="{Binding RestartServiceCommand}"
+                            Content="Service を再起動"
+                            Appearance="Secondary"
+                            Icon="{ui:SymbolIcon ArrowClockwise24}" />
                     </StackPanel>
                     <ui:TextBlock
                         FontFamily="Consolas"
                         TextWrapping="Wrap"
                         Text="{Binding StatusDetail}" />
+                    <ui:TextBlock
+                        Margin="0,8,0,0"
+                        Appearance="Secondary"
+                        Text="{Binding RestartStatus}"
+                        TextWrapping="Wrap" />
                 </StackPanel>
             </ui:CardExpander>
 
-            <ui:CardExpander Margin="0,0,0,12">
+            <ui:CardExpander IsExpanded="True" Margin="0,0,0,12">
                 <ui:CardExpander.Header>
                     <StackPanel>
                         <ui:TextBlock FontTypography="BodyStrong" Text="Legacy (MWB) 互換" />
@@ -46,9 +60,17 @@
                 </ui:CardExpander.Header>
                 <StackPanel>
                     <ui:TextBlock
+                        Text="{Binding LegacyCompatLabel}"
+                        FontFamily="Consolas" />
+                    <ui:TextBlock
+                        Margin="0,8,0,0"
+                        Appearance="Secondary"
+                        Text="{Binding LegacyStatus}" />
+                    <ui:TextBlock
+                        Margin="0,8,0,0"
                         Appearance="Secondary"
                         TextWrapping="Wrap"
-                        Text="appsettings.json の OtakKvm:LegacySecurityCode を設定すると Service が TCP 15101 で listen し、MWB 1.x / 2.x と相互運用できます。" />
+                        Text="互換モードと SecurityCode は appsettings.json (または appsettings.Development.json) の OtakKvm:LegacyCompat / OtakKvm:LegacySecurityCode で設定してください。Garage = 標準 MWB 2.2.1 (SHA-1 / SHA-256)、PowerToys = PowerToys 版 (SHA-512)。" />
                 </StackPanel>
             </ui:CardExpander>
         </StackPanel>

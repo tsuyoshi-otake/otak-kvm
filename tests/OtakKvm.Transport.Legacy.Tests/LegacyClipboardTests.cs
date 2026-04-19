@@ -157,8 +157,14 @@ public class LegacyClipboardTests
             },
             cts.Token);
 
-        var received = await serverPeer.Incoming.ReadAsync(cts.Token);
-        var clip = received.ShouldBeOfType<ClipboardTextEvent>();
+        // Skip Hello / Heartbeat keep-alive frames; wait for the clipboard.
+        ClipboardTextEvent? clip = null;
+        while (clip is null)
+        {
+            var received = await serverPeer.Incoming.ReadAsync(cts.Token);
+            clip = received as ClipboardTextEvent;
+        }
+
         clip.Text.ShouldBe("clipboard streamed over control port");
         clip.Origin.ShouldBe(clientCtx.SelfId);
     }

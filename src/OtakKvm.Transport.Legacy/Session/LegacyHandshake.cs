@@ -38,15 +38,42 @@ public static class LegacyHandshake
     private const int PreTrustErrorLimit = PacketErrorCounter.MaxPreTrustErrors;
 
     /// <summary>
-    /// Client-side handshake: generate nonces, send 10 Handshake packets,
-    /// wait for a valid HandshakeAck with matching inverted nonces.
+    /// Client-side handshake. MWB is symmetric: both sides open by sending
+    /// 10 Handshake packets with random <c>Machine1..4</c> nonces, and
+    /// whichever side reads a peer Handshake first answers it with a
+    /// <see cref="LegacyPackageType.HandshakeAck"/> carrying bit-inverted
+    /// nonces (<c>SocketStuff.cs:1291-1299, 1371-1395</c>). The caller is
+    /// "done" once it has verified its OWN Ack — the peer's Ack confirmation
+    /// travels back on their side in parallel.
     /// </summary>
-    public static async Task<HandshakeResult> PerformClientAsync(
+    public static Task<HandshakeResult> PerformClientAsync(
         LegacyFrameReader reader,
         LegacyFrameWriter writer,
         MachineId selfId,
         string selfMachineName,
         CancellationToken ct = default)
+        => RunSymmetricAsync(reader, writer, selfId, selfMachineName, clientSide: true, ct);
+
+    /// <summary>
+    /// Server-side handshake. Same mechanism as <see cref="PerformClientAsync"/> —
+    /// we also send our 10 Handshake nonces proactively, and answer any peer
+    /// Handshake we see before our own Ack returns.
+    /// </summary>
+    public static Task<HandshakeResult> PerformServerAsync(
+        LegacyFrameReader reader,
+        LegacyFrameWriter writer,
+        MachineId selfId,
+        string selfMachineName,
+        CancellationToken ct = default)
+        => RunSymmetricAsync(reader, writer, selfId, selfMachineName, clientSide: false, ct);
+
+    private static async Task<HandshakeResult> RunSymmetricAsync(
+        LegacyFrameReader reader,
+        LegacyFrameWriter writer,
+        MachineId selfId,
+        string selfMachineName,
+        bool clientSide,
+        CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(reader);
         ArgumentNullException.ThrowIfNull(writer);
@@ -59,7 +86,7 @@ public static class LegacyHandshake
         uint n3 = MemoryMarshal.Read<uint>(nonceBytes[8..]);
         uint n4 = MemoryMarshal.Read<uint>(nonceBytes[12..]);
 
-        var packet = new LegacyDATA
+        var handshake = new LegacyDATA
         {
             Type = LegacyPackageType.Handshake,
             Id = 0,
@@ -70,11 +97,11 @@ public static class LegacyHandshake
             Machine3 = n3,
             Machine4 = n4,
         };
-        packet.WriteMachineName(selfMachineName);
+        handshake.WriteMachineName(selfMachineName);
 
         for (var i = 0; i < HandshakeRepeats; i++)
         {
-            await writer.WriteAsync(packet, ct).ConfigureAwait(false);
+            await writer.WriteAsync(handshake, ct).ConfigureAwait(false);
         }
 
         await writer.FlushAsync(ct).ConfigureAwait(false);
@@ -84,80 +111,9 @@ public static class LegacyHandshake
         uint expected3 = ~n3;
         uint expected4 = ~n4;
 
-        return await WaitForAckAsync(
-            reader, expected1, expected2, expected3, expected4, ct).ConfigureAwait(false);
-    }
+        MachineId peerId = default;
+        string? peerName = null;
 
-    /// <summary>
-    /// Server-side handshake: read frames until a Handshake arrives, then
-    /// respond with a HandshakeAck containing bit-inverted nonces.
-    /// </summary>
-    public static async Task<HandshakeResult> PerformServerAsync(
-        LegacyFrameReader reader,
-        LegacyFrameWriter writer,
-        MachineId selfId,
-        string selfMachineName,
-        CancellationToken ct = default)
-    {
-        ArgumentNullException.ThrowIfNull(reader);
-        ArgumentNullException.ThrowIfNull(writer);
-        ArgumentException.ThrowIfNullOrEmpty(selfMachineName);
-
-        var errors = 0;
-        while (errors < PreTrustErrorLimit)
-        {
-            var frame = await reader.ReadAsync(ct).ConfigureAwait(false);
-            switch (frame.Outcome)
-            {
-                case FrameReadOutcome.EndOfStream:
-                case FrameReadOutcome.TruncatedFrame:
-                    return new HandshakeResult(HandshakeOutcome.PeerClosed, default, null, frame.Outcome.ToString());
-                case FrameReadOutcome.InvalidMagic:
-                case FrameReadOutcome.InvalidChecksum:
-                    errors++;
-                    continue;
-            }
-
-            if (frame.Packet.Type != LegacyPackageType.Handshake)
-            {
-                errors++;
-                continue;
-            }
-
-            var remoteId = new MachineId(frame.Packet.Src);
-            var remoteName = frame.Packet.ReadMachineName();
-
-            var ack = new LegacyDATA
-            {
-                Type = LegacyPackageType.HandshakeAck,
-                Id = 0,
-                Src = selfId.Value,
-                Des = 0,
-                Machine1 = ~frame.Packet.Machine1,
-                Machine2 = ~frame.Packet.Machine2,
-                Machine3 = ~frame.Packet.Machine3,
-                Machine4 = ~frame.Packet.Machine4,
-            };
-            ack.WriteMachineName(selfMachineName);
-
-            await writer.WriteAsync(ack, ct).ConfigureAwait(false);
-            await writer.FlushAsync(ct).ConfigureAwait(false);
-
-            return new HandshakeResult(HandshakeOutcome.Ok, remoteId, remoteName, null);
-        }
-
-        return new HandshakeResult(HandshakeOutcome.TooManyInvalidPackets, default, null,
-            $"server: received {errors} invalid frames before any Handshake");
-    }
-
-    private static async Task<HandshakeResult> WaitForAckAsync(
-        LegacyFrameReader reader,
-        uint expected1,
-        uint expected2,
-        uint expected3,
-        uint expected4,
-        CancellationToken ct)
-    {
         var errors = 0;
         while (errors < PreTrustErrorLimit)
         {
@@ -182,9 +138,42 @@ public static class LegacyHandshake
                     continue;
             }
 
+            // The MWB main loop responds to every inbound Handshake with an
+            // Ack containing bit-inverted nonces. Do the same — MWB relies
+            // on our Ack to complete its side of the handshake.
+            if (frame.Packet.Type == LegacyPackageType.Handshake)
+            {
+                if (peerId.Value == 0 && frame.Packet.Src != 0)
+                {
+                    peerId = new MachineId(frame.Packet.Src);
+                    peerName = frame.Packet.ReadMachineName();
+                }
+
+                // MWB's MainTCPRoutine sets Src = ID.NONE (0) on the ACK
+                // response (SocketStuff.cs:1375). Match it exactly —
+                // deviating here has caused MWB to RST the connection.
+                var ack = new LegacyDATA
+                {
+                    Type = LegacyPackageType.HandshakeAck,
+                    Id = 0,
+                    Src = 0,
+                    Des = frame.Packet.Src,
+                    Machine1 = ~frame.Packet.Machine1,
+                    Machine2 = ~frame.Packet.Machine2,
+                    Machine3 = ~frame.Packet.Machine3,
+                    Machine4 = ~frame.Packet.Machine4,
+                };
+                ack.WriteMachineName(selfMachineName);
+
+                await writer.WriteAsync(ack, ct).ConfigureAwait(false);
+                await writer.FlushAsync(ct).ConfigureAwait(false);
+                continue;
+            }
+
             if (frame.Packet.Type != LegacyPackageType.HandshakeAck)
             {
-                // Non-ACK packets received during handshake — tolerate up to the pre-trust limit.
+                // Tolerate stray non-handshake traffic (MWB sometimes sends
+                // Hello/Heartbeat interleaved) up to the pre-trust error cap.
                 errors++;
                 continue;
             }
@@ -198,14 +187,17 @@ public static class LegacyHandshake
                     "HandshakeAck nonces did not match bit-inverted originals; wrong security code?");
             }
 
-            return new HandshakeResult(
-                HandshakeOutcome.Ok,
-                new MachineId(frame.Packet.Src),
-                frame.Packet.ReadMachineName(),
-                null);
+            if (peerId.Value == 0)
+            {
+                peerId = new MachineId(frame.Packet.Src);
+                peerName ??= frame.Packet.ReadMachineName();
+            }
+
+            return new HandshakeResult(HandshakeOutcome.Ok, peerId, peerName, null);
         }
 
+        var role = clientSide ? "client" : "server";
         return new HandshakeResult(HandshakeOutcome.TooManyInvalidPackets, default, null,
-            $"client: received {errors} invalid frames before HandshakeAck");
+            $"{role}: received {errors} invalid frames before HandshakeAck");
     }
 }
