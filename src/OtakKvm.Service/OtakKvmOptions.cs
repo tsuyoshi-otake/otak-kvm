@@ -1,3 +1,5 @@
+using OtakKvm.Transport.Legacy.Crypto;
+
 namespace OtakKvm.Service;
 
 /// <summary>
@@ -18,6 +20,24 @@ public sealed class OtakKvmOptions
     /// </summary>
     public string? LegacySecurityCode { get; set; }
 
+    /// <summary>
+    /// Which MWB variant the peers speak. <see cref="MwbCompat.Garage"/>
+    /// (SHA-1 PBKDF2) matches the standalone Microsoft Garage MWB 2.2.1.x.
+    /// <see cref="MwbCompat.PowerToys"/> (SHA-512) matches PowerToys' port
+    /// (v0.64+). Default Garage because that is the more widely deployed
+    /// binary in the wild.
+    /// </summary>
+    public MwbCompat LegacyCompat { get; set; } = MwbCompat.Garage;
+
+    /// <summary>
+    /// Override the machine name broadcast to MWB peers. When null,
+    /// <see cref="Environment.MachineName"/> is used. Set this to something
+    /// distinct from the peer's host name when testing against an MWB
+    /// instance running on the same Windows box — MWB otherwise sees the
+    /// connection as coming from itself and closes.
+    /// </summary>
+    public string? SelfNameOverride { get; set; }
+
     /// <summary>TCP port for the MWB-compatible legacy listener.</summary>
     public int LegacyListenPort { get; set; } = 15101;
 
@@ -29,6 +49,56 @@ public sealed class OtakKvmOptions
     /// so a foreground dev run doesn't swallow the developer's keystrokes.
     /// </summary>
     public bool CaptureInput { get; set; }
+
+    /// <summary>
+    /// MWB "Easy Mouse" behaviour. <see cref="EasyMouseMode.Enable"/> =
+    /// screen-edge switches always allowed; <see cref="EasyMouseMode.Ctrl"/>
+    /// = only while Ctrl is held; <see cref="EasyMouseMode.Disable"/> =
+    /// require hotkey to switch.
+    /// </summary>
+    public OtakKvm.Input.State.EasyMouseMode EasyMouseMode { get; set; } = OtakKvm.Input.State.EasyMouseMode.Enable;
+
+    /// <summary>
+    /// MWB "Block mouse at screen corners" — hides the 3-pixel corner
+    /// zones from edge detection so close/maximize buttons stay clickable.
+    /// </summary>
+    public bool BlockAtCorners { get; set; } = true;
+
+    /// <summary>
+    /// MWB "Move mouse relatively" — send <c>MOUSEEVENTF_MOVE</c> deltas
+    /// instead of <c>MOUSEEVENTF_ABSOLUTE</c>. Useful when peer monitors
+    /// have very different DPIs and the absolute mapping feels too fast
+    /// on one side.
+    /// </summary>
+    public bool MoveMouseRelatively { get; set; }
+
+    /// <summary>
+    /// MWB "Wrap Mouse" — when the cursor walks past the rightmost
+    /// matrix column, it re-enters from the leftmost column (and vice
+    /// versa). Off = edges just stop.
+    /// </summary>
+    public bool WrapMouse { get; set; }
+
+    /// <summary>
+    /// MWB "Same subnet only" — refuse peers from outside the local
+    /// subnet. Safe default for home/office networks where cross-VPN
+    /// discovery is a misconfiguration.
+    /// </summary>
+    public bool SameSubnetOnly { get; set; }
+
+    /// <summary>
+    /// MWB "Block Screen Saver on other machines" — while we're the
+    /// active input owner, nudge idle peers with a no-op event every
+    /// 30 seconds so their screensaver / auto-lock doesn't engage.
+    /// </summary>
+    public bool BlockScreenSaverOnOtherMachines { get; set; }
+
+    /// <summary>
+    /// MWB "Hide mouse at screen edge" — when a remote peer is the
+    /// active input owner, hide our local cursor so no stale arrow
+    /// bumps around the user's display.
+    /// </summary>
+    public bool HideCursorWhenRemote { get; set; } = true;
 
     /// <summary>
     /// Advertise this host on <c>_otak-kvm._udp.local</c> via mDNS so
@@ -43,6 +113,14 @@ public sealed class OtakKvmOptions
     /// <see cref="LegacySecurityCode"/> to be set.
     /// </summary>
     public List<LegacyOutboundPeer> OutboundLegacyPeers { get; set; } = [];
+
+    /// <summary>
+    /// MWB "IP Mappings" — manual <c>hostname → IP</c> overrides. Used
+    /// when mDNS discovery is unavailable or the user wants to pin a
+    /// name to a specific IP. Keys are machine names; values are IP
+    /// addresses or hostnames.
+    /// </summary>
+    public Dictionary<string, string> IpMappings { get; set; } = [];
 }
 
 /// <summary>
@@ -53,4 +131,23 @@ public sealed class LegacyOutboundPeer
 {
     public required string Host { get; set; }
     public int Port { get; set; } = 15101;
+
+    /// <summary>
+    /// Per-peer compat override. When null, inherits
+    /// <see cref="OtakKvmOptions.LegacyCompat"/>. Lets a single service
+    /// bridge a Garage 2.2.1 host and a PowerToys MWB host at the same time.
+    /// </summary>
+    public MwbCompat? Compat { get; set; }
+
+    /// <summary>
+    /// Per-peer security code override. When null, inherits
+    /// <see cref="OtakKvmOptions.LegacySecurityCode"/>. Lets peers with
+    /// different security keys coexist in a single profile.
+    /// </summary>
+    public string? SecurityCode { get; set; }
+
+    /// <summary>
+    /// Human-friendly label used in UI + logs. Optional.
+    /// </summary>
+    public string? DisplayName { get; set; }
 }

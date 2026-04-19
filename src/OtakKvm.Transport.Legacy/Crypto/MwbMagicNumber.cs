@@ -33,7 +33,11 @@ public static class MwbMagicNumber
     /// Compute the magic number for a given security code. Same security
     /// code → same magic, deterministically.
     /// </summary>
-    public static uint Compute(string securityCode)
+    /// <param name="compat">
+    /// Garage MWB 2.2.1 uses SHA-256 for the hash chain; PowerToys uses
+    /// SHA-512. Must match the peer you are talking to.
+    /// </param>
+    public static uint Compute(string securityCode, MwbCompat compat = MwbCompat.Garage)
     {
         ArgumentException.ThrowIfNullOrEmpty(securityCode);
 
@@ -45,13 +49,26 @@ public static class MwbMagicNumber
             buffer[i] = (byte)securityCode[i];
         }
 
-        Span<byte> hash = stackalloc byte[SHA512.HashSizeInBytes];
-        SHA512.HashData(buffer, hash);
+        var hashSize = compat == MwbCompat.Garage
+            ? SHA256.HashSizeInBytes
+            : SHA512.HashSizeInBytes;
+        Span<byte> hash = stackalloc byte[hashSize];
 
-        for (var i = 0; i < Iterations; i++)
+        if (compat == MwbCompat.Garage)
         {
-            // SHA-512 is idempotent input-size; reuse hash buffer.
-            SHA512.HashData(hash, hash);
+            SHA256.HashData(buffer, hash);
+            for (var i = 0; i < Iterations; i++)
+            {
+                SHA256.HashData(hash, hash);
+            }
+        }
+        else
+        {
+            SHA512.HashData(buffer, hash);
+            for (var i = 0; i < Iterations; i++)
+            {
+                SHA512.HashData(hash, hash);
+            }
         }
 
         // Intentional <<23 (not <<24) — MWB quirk, must replicate.

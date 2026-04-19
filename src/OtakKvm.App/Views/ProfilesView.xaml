@@ -1,0 +1,212 @@
+<Page
+    x:Class="OtakKvm.App.Views.ProfilesView"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:ui="http://schemas.lepo.co/wpfui/2022/xaml"
+    xmlns:vm="clr-namespace:OtakKvm.App.ViewModels"
+    Title="プロファイル">
+    <Page.DataContext>
+        <vm:ProfilesViewModel />
+    </Page.DataContext>
+    <Grid Margin="24">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+        </Grid.RowDefinitions>
+
+        <StackPanel Grid.Row="0" Margin="0,0,0,16">
+            <ui:TextBlock
+                FontTypography="TitleLarge"
+                Foreground="{DynamicResource TextFillColorPrimaryBrush}"
+                Text="プロファイル" />
+            <ui:TextBlock
+                Margin="0,4,0,0"
+                Appearance="Secondary"
+                Text="接続設定のプリセットを保存・切替。切替は Service 再起動で反映。" />
+            <ui:TextBlock
+                Margin="0,8,0,0"
+                Text="{Binding Status}"
+                Appearance="Secondary"
+                FontFamily="Consolas" />
+        </StackPanel>
+
+        <StackPanel Grid.Row="1" Orientation="Horizontal" Margin="0,0,0,12">
+            <ui:Button
+                Command="{Binding RefreshCommand}"
+                Content="再読込"
+                Icon="{ui:SymbolIcon ArrowSync24}" />
+            <ui:Button
+                Margin="8,0,0,0"
+                Command="{Binding LoadSelectedCommand}"
+                Content="編集"
+                Appearance="Secondary"
+                Icon="{ui:SymbolIcon Edit24}" />
+            <ui:Button
+                Margin="8,0,0,0"
+                Command="{Binding ActivateSelectedCommand}"
+                Content="アクティブに"
+                Icon="{ui:SymbolIcon Checkmark24}" />
+            <ui:Button
+                Margin="8,0,0,0"
+                Command="{Binding ClearActiveCommand}"
+                Content="アクティブ解除"
+                Appearance="Secondary"
+                Icon="{ui:SymbolIcon Dismiss24}" />
+            <ui:Button
+                Margin="8,0,0,0"
+                Command="{Binding DeleteSelectedCommand}"
+                Content="削除"
+                Appearance="Danger"
+                Icon="{ui:SymbolIcon Delete24}" />
+        </StackPanel>
+
+        <Grid Grid.Row="2">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="320" />
+                <ColumnDefinition Width="*" />
+            </Grid.ColumnDefinitions>
+
+            <ui:Card Grid.Column="0" Margin="0,0,12,0">
+                <ListBox
+                    ItemsSource="{Binding Profiles}"
+                    SelectedItem="{Binding Selected}"
+                    BorderThickness="0">
+                    <ListBox.ItemTemplate>
+                        <DataTemplate>
+                            <StackPanel Margin="0,4,0,4">
+                                <StackPanel Orientation="Horizontal">
+                                    <ui:TextBlock FontTypography="BodyStrong" Text="{Binding Name}" />
+                                    <ui:TextBlock
+                                        Margin="8,0,0,0"
+                                        Appearance="Tertiary"
+                                        Text="★"
+                                        Visibility="{Binding IsActive, Converter={StaticResource BooleanToVisibilityConverter}}" />
+                                </StackPanel>
+                                <ui:TextBlock
+                                    Appearance="Secondary"
+                                    FontSize="12"
+                                    Text="{Binding Compat, StringFormat='compat: {0}'}" />
+                                <ui:TextBlock
+                                    Appearance="Secondary"
+                                    FontSize="12"
+                                    Text="{Binding PeerCount, StringFormat='outbound peers: {0}'}" />
+                            </StackPanel>
+                        </DataTemplate>
+                    </ListBox.ItemTemplate>
+                </ListBox>
+            </ui:Card>
+
+            <ScrollViewer Grid.Column="1">
+                <StackPanel>
+                    <ui:Card Margin="0,0,0,12">
+                        <StackPanel>
+                            <ui:TextBlock FontTypography="BodyStrong" Text="プロファイル編集" Margin="0,0,0,12" />
+                            <StackPanel Orientation="Horizontal" Margin="0,0,0,8">
+                                <ui:TextBlock Width="140" VerticalAlignment="Center" Text="名前" />
+                                <ui:TextBox Width="240" PlaceholderText="home, office, ..." Text="{Binding EditName, UpdateSourceTrigger=PropertyChanged}" />
+                            </StackPanel>
+                            <StackPanel Orientation="Horizontal" Margin="0,0,0,8">
+                                <ui:TextBlock Width="140" VerticalAlignment="Center" Text="互換モード" />
+                                <ComboBox Width="240" ItemsSource="{Binding CompatOptions}" SelectedItem="{Binding EditLegacyCompat}" />
+                            </StackPanel>
+                            <StackPanel Orientation="Horizontal" Margin="0,0,0,8">
+                                <ui:TextBlock Width="140" VerticalAlignment="Center" Text="SecurityCode" />
+                                <ui:TextBox Width="360" Text="{Binding EditSecurityCode, UpdateSourceTrigger=PropertyChanged}" />
+                            </StackPanel>
+                            <StackPanel Orientation="Horizontal" Margin="0,0,0,8">
+                                <ui:TextBlock Width="140" VerticalAlignment="Center" Text="自機名上書き" />
+                                <ui:TextBox Width="240" PlaceholderText="(未設定で MachineName)" Text="{Binding EditSelfNameOverride, UpdateSourceTrigger=PropertyChanged}" />
+                            </StackPanel>
+                            <StackPanel Orientation="Horizontal" Margin="0,0,0,8">
+                                <ui:TextBlock Width="140" VerticalAlignment="Center" Text="Legacy listen port" />
+                                <ui:TextBox Width="100" Text="{Binding EditLegacyListenPort, UpdateSourceTrigger=PropertyChanged}" />
+                                <ui:TextBlock Width="140" Margin="24,0,0,0" VerticalAlignment="Center" Text="Native listen port" />
+                                <ui:TextBox Width="100" Text="{Binding EditNativeListenPort, UpdateSourceTrigger=PropertyChanged}" />
+                            </StackPanel>
+                            <StackPanel Orientation="Horizontal" Margin="0,0,0,8">
+                                <CheckBox Content="入力キャプチャ" IsChecked="{Binding EditCaptureInput}" />
+                                <CheckBox Margin="24,0,0,0" Content="mDNS 広告" IsChecked="{Binding EditAdvertiseMdns}" />
+                            </StackPanel>
+                        </StackPanel>
+                    </ui:Card>
+
+                    <ui:Card Margin="0,0,0,12">
+                        <StackPanel>
+                            <StackPanel Orientation="Horizontal" Margin="0,0,0,8">
+                                <ui:TextBlock FontTypography="BodyStrong" Text="外部への MWB 接続先" />
+                                <ui:Button
+                                    Margin="16,0,0,0"
+                                    Command="{Binding AddPeerRowCommand}"
+                                    Content="行追加"
+                                    Appearance="Secondary"
+                                    Icon="{ui:SymbolIcon Add24}" />
+                            </StackPanel>
+                            <ItemsControl ItemsSource="{Binding EditPeers}">
+                                <ItemsControl.ItemTemplate>
+                                    <DataTemplate>
+                                        <StackPanel Orientation="Horizontal" Margin="0,4,0,4">
+                                            <ui:TextBox Width="160" PlaceholderText="Host" Text="{Binding Host, UpdateSourceTrigger=PropertyChanged}" />
+                                            <ui:TextBox Width="70" Margin="4,0,0,0" PlaceholderText="Port" Text="{Binding Port, UpdateSourceTrigger=PropertyChanged}" />
+                                            <ComboBox Width="110" Margin="4,0,0,0" SelectedValue="{Binding Compat}" SelectedValuePath="Content">
+                                                <ComboBoxItem Content="" />
+                                                <ComboBoxItem Content="Garage" />
+                                                <ComboBoxItem Content="PowerToys" />
+                                            </ComboBox>
+                                            <ui:TextBox Width="160" Margin="4,0,0,0" PlaceholderText="SecurityCode (override)" Text="{Binding SecurityCode, UpdateSourceTrigger=PropertyChanged}" />
+                                            <ui:TextBox Width="100" Margin="4,0,0,0" PlaceholderText="表示名" Text="{Binding DisplayName, UpdateSourceTrigger=PropertyChanged}" />
+                                            <ui:Button
+                                                Margin="4,0,0,0"
+                                                Appearance="Secondary"
+                                                Command="{Binding DataContext.RemovePeerRowCommand, RelativeSource={RelativeSource AncestorType=ItemsControl}}"
+                                                CommandParameter="{Binding}"
+                                                Icon="{ui:SymbolIcon Delete24}" />
+                                        </StackPanel>
+                                    </DataTemplate>
+                                </ItemsControl.ItemTemplate>
+                            </ItemsControl>
+                        </StackPanel>
+                    </ui:Card>
+
+                    <ui:Card Margin="0,0,0,12">
+                        <StackPanel>
+                            <StackPanel Orientation="Horizontal" Margin="0,0,0,8">
+                                <ui:TextBlock FontTypography="BodyStrong" Text="IP Mappings (マシン名 → IP)" />
+                                <ui:Button
+                                    Margin="16,0,0,0"
+                                    Command="{Binding AddIpMappingRowCommand}"
+                                    Content="行追加"
+                                    Appearance="Secondary"
+                                    Icon="{ui:SymbolIcon Add24}" />
+                            </StackPanel>
+                            <ItemsControl ItemsSource="{Binding EditIpMappings}">
+                                <ItemsControl.ItemTemplate>
+                                    <DataTemplate>
+                                        <StackPanel Orientation="Horizontal" Margin="0,4,0,4">
+                                            <ui:TextBox Width="200" PlaceholderText="machine-name" Text="{Binding MachineName, UpdateSourceTrigger=PropertyChanged}" />
+                                            <ui:TextBox Width="200" Margin="4,0,0,0" PlaceholderText="192.168.1.10" Text="{Binding IpAddress, UpdateSourceTrigger=PropertyChanged}" />
+                                            <ui:Button
+                                                Margin="4,0,0,0"
+                                                Appearance="Secondary"
+                                                Command="{Binding DataContext.RemoveIpMappingRowCommand, RelativeSource={RelativeSource AncestorType=ItemsControl}}"
+                                                CommandParameter="{Binding}"
+                                                Icon="{ui:SymbolIcon Delete24}" />
+                                        </StackPanel>
+                                    </DataTemplate>
+                                </ItemsControl.ItemTemplate>
+                            </ItemsControl>
+                        </StackPanel>
+                    </ui:Card>
+
+                    <StackPanel Orientation="Horizontal">
+                        <ui:Button
+                            Command="{Binding SaveCommand}"
+                            Content="保存"
+                            Appearance="Primary"
+                            Icon="{ui:SymbolIcon Save24}" />
+                    </StackPanel>
+                </StackPanel>
+            </ScrollViewer>
+        </Grid>
+    </Grid>
+</Page>

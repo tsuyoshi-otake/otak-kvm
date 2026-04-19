@@ -31,9 +31,16 @@ public sealed class LowLevelKeyboardHook : IDisposable
 {
     private NativeMethods.HookProc? _callback;
     private IntPtr _hook;
-    private Action<LowLevelKeyboardEvent>? _sink;
+    private Func<LowLevelKeyboardEvent, bool>? _sink;
 
-    public void Install(Action<LowLevelKeyboardEvent> sink)
+    /// <summary>
+    /// Install the hook. The sink returns <see langword="true"/> to
+    /// <b>absorb</b> the key event (do not forward it to the next hook or
+    /// target window), or <see langword="false"/> to let it through. Used
+    /// by <c>HotkeyProcessor</c> to swallow Ctrl+Alt+F1 etc. so the target
+    /// app never sees them.
+    /// </summary>
+    public void Install(Func<LowLevelKeyboardEvent, bool> sink)
     {
         ArgumentNullException.ThrowIfNull(sink);
         if (_hook != IntPtr.Zero)
@@ -53,6 +60,16 @@ public sealed class LowLevelKeyboardHook : IDisposable
         }
     }
 
+    /// <summary>
+    /// Back-compat overload for sinks that only observe keys. Never
+    /// absorbs.
+    /// </summary>
+    public void Install(Action<LowLevelKeyboardEvent> sink)
+    {
+        ArgumentNullException.ThrowIfNull(sink);
+        Install(evt => { sink(evt); return false; });
+    }
+
     private IntPtr HookProc(int nCode, IntPtr wParam, IntPtr lParam)
     {
         if (nCode != NativeMethods.HC_ACTION || _sink is null)
@@ -61,12 +78,19 @@ public sealed class LowLevelKeyboardHook : IDisposable
         }
 
         var data = Marshal.PtrToStructure<NativeMethods.KBDLLHOOKSTRUCT>(lParam);
-        _sink(new LowLevelKeyboardEvent(
+        var absorb = _sink(new LowLevelKeyboardEvent(
             WindowMessage: wParam.ToInt32(),
             VirtualKey: (ushort)data.VkCode,
             ScanCode: (ushort)data.ScanCode,
             Flags: data.Flags,
             TimestampMs: data.Time));
+
+        if (absorb)
+        {
+            // Non-zero return stops delivery to the target window + other
+            // hooks. MWB uses the same trick (InputHook.cs:516-624).
+            return new IntPtr(1);
+        }
 
         return NativeMethods.CallNextHookEx(_hook, nCode, wParam, lParam);
     }

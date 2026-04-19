@@ -25,4 +25,25 @@ public interface IClipboardAccessor
     /// is the latest text (or null). Implementations may coalesce events.
     /// </summary>
     event Action<string?>? TextChanged;
+
+    /// <summary>
+    /// Return the current clipboard image encoded as PNG bytes, or
+    /// <see langword="null"/> when the clipboard does not hold an image.
+    /// Optional — default implementation throws <see cref="NotSupportedException"/>.
+    /// </summary>
+    ValueTask<byte[]?> GetImagePngAsync(CancellationToken ct = default) =>
+        throw new NotSupportedException();
+
+    /// <summary>
+    /// Replace the clipboard with <paramref name="pngBytes"/> as an image.
+    /// Default implementation throws <see cref="NotSupportedException"/>.
+    /// </summary>
+    ValueTask SetImagePngAsync(byte[] pngBytes, CancellationToken ct = default) =>
+        throw new NotSupportedException();
+
+    /// <summary>
+    /// Raised after a local clipboard image change. Arg = PNG bytes.
+    /// Default implementations do not fire; override when supported.
+    /// </summary>
+    event Action<byte[]>? ImageChanged;
 }

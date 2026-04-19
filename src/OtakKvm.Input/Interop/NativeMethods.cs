@@ -200,4 +200,11 @@ internal static partial class NativeMethods
 
     [LibraryImport("user32.dll")]
     public static partial int GetSystemMetrics(int nIndex);
+
+    [LibraryImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static partial bool SetCursorPos(int X, int Y);
+
+    [LibraryImport("user32.dll")]
+    public static partial int ShowCursor([MarshalAs(UnmanagedType.Bool)] bool bShow);
 }

@@ -96,6 +96,19 @@ public sealed record PeerGoodbyeEvent : InputEvent
     public string? Reason { get; init; }
 }
 
+/// <summary>
+/// Sent when the local cursor has just crossed a screen edge into the
+/// neighbour's matrix cell — the receiving peer should warp its cursor to
+/// (<see cref="EntryX"/>, <see cref="EntryY"/>) in normalized 0..65535
+/// coordinates and take ownership of input. Native-only; Legacy MWB
+/// peers switch implicitly via out-of-bounds <see cref="MouseMoveEvent"/>s.
+/// </summary>
+public sealed record MachineFocusEvent : InputEvent
+{
+    public required int EntryX { get; init; }
+    public required int EntryY { get; init; }
+}
+
 public sealed record MatrixUpdateEvent : InputEvent
 {
     public required IReadOnlyDictionary<(int X, int Y), MachineId> Slots { get; init; }

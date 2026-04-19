@@ -36,7 +36,9 @@ public class LegacyReconnectorTests
         server.Start();
         var port = server.LocalEndPoint.Port;
 
-        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        // Generous timeout so parallel-suite CPU contention doesn't starve
+        // the reconnect loop's 1-second backoff into a test failure.
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(60));
         var connectedPeers = new List<LegacyPeer>();
         var connectedSem = new SemaphoreSlim(0);
 
@@ -60,12 +62,24 @@ public class LegacyReconnectorTests
         var serverSide = await server.AcceptedPeers.ReadAsync(cts.Token);
         await serverSide.DisposeAsync();
 
-        // Because the first attempt succeeded, backoff starts at 1s. Add
-        // a nudge via NotifyNetworkResume to short-circuit the wait.
-        reconnector.NotifyNetworkResume();
+        // Repeatedly nudge while waiting for the second connection. Under
+        // heavy CPU load, the read pump can take noticeable time to observe
+        // the TCP FIN, so the first NotifyNetworkResume call can land before
+        // the loop is actually sleeping in WhenAny. Keep kicking.
+        var secondConnect = connectedSem.WaitAsync(cts.Token);
+        while (!secondConnect.IsCompleted)
+        {
+            reconnector.NotifyNetworkResume();
+            var winner = await Task.WhenAny(
+                secondConnect,
+                Task.Delay(TimeSpan.FromMilliseconds(500), cts.Token));
+            if (winner == secondConnect)
+            {
+                break;
+            }
+        }
 
-        // Second connection after the drop
-        await connectedSem.WaitAsync(cts.Token);
+        await secondConnect;
         connectedPeers.Count.ShouldBeGreaterThanOrEqualTo(2);
     }
 

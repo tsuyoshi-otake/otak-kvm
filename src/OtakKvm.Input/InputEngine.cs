@@ -3,9 +3,11 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using OtakKvm.Core;
 using OtakKvm.Input.Hooks;
+using OtakKvm.Input.Hotkeys;
 using OtakKvm.Input.Injection;
 using OtakKvm.Input.Interop;
 using OtakKvm.Input.State;
+using OtakKvm.Input.Switching;
 
 namespace OtakKvm.Input;
 
@@ -26,10 +28,13 @@ public sealed class InputEngine : IDisposable
     private readonly ILogger _logger;
     private readonly InputInjector _injector = new();
     private readonly Channel<InputEvent> _captured;
+    private readonly HotkeyProcessor _hotkeys = new();
+    private readonly EdgeDetector _edgeDetector = new();
     private HookMessageThread? _pump;
     private LowLevelMouseHook? _mouseHook;
     private LowLevelKeyboardHook? _keyboardHook;
     private MachineId _selfId = MachineId.None;
+    private MachineSwitcher? _switcher;
     private bool _started;
     private bool _disposed;
 
@@ -41,6 +46,31 @@ public sealed class InputEngine : IDisposable
             SingleReader = false,
             SingleWriter = true,   // hook pump is the only writer
         });
+
+        _hotkeys.HotkeyFired += action => HotkeyFired?.Invoke(action);
+        _edgeDetector.EdgeHit += hit => _switcher?.OnEdgeHit(hit);
+    }
+
+    /// <summary>
+    /// Raised on the hook thread when a recognized hotkey combo is
+    /// pressed. Callers should marshal to their own sync context before
+    /// touching UI.
+    /// </summary>
+    public event Action<HotkeyAction>? HotkeyFired;
+
+    /// <summary>Modifier / edge / switcher knobs exposed for wiring.</summary>
+    public EdgeDetector EdgeDetector => _edgeDetector;
+
+    /// <summary>Live modifier state from the keyboard hook.</summary>
+    public OtakKvm.Input.Hotkeys.ModifierState Modifiers => _hotkeys.Modifiers;
+
+    /// <summary>
+    /// Wire the switcher. Optional — without one, edge hits are observed
+    /// but do nothing. Call <b>before</b> <see cref="Start"/>.
+    /// </summary>
+    public void AttachSwitcher(MachineSwitcher switcher)
+    {
+        _switcher = switcher ?? throw new ArgumentNullException(nameof(switcher));
     }
 
     /// <summary>
@@ -97,6 +127,13 @@ public sealed class InputEngine : IDisposable
             return;
         }
 
+        // Feed the edge detector regardless of active owner — edge hits
+        // on a REMOTE-owning machine bring the cursor back home.
+        if (raw.WindowMessage == NativeMethods.WM_MOUSEMOVE)
+        {
+            _edgeDetector.Observe(raw.X, raw.Y);
+        }
+
         var ts = NanosNow();
         InputEvent? evt = raw.WindowMessage switch
         {
@@ -122,24 +159,36 @@ public sealed class InputEngine : IDisposable
         _ = _captured.Writer.TryWrite(evt);
     }
 
-    private void OnKeyboardCaptured(LowLevelKeyboardEvent raw)
+    private bool OnKeyboardCaptured(LowLevelKeyboardEvent raw)
     {
         if ((raw.Flags & NativeMethods.LLKHF_INJECTED) != 0)
         {
-            return;
+            return false;
         }
 
-        var evt = new KeyEvent
+        // Hotkey processor runs first so Ctrl+Alt+F1 is absorbed before
+        // it reaches the foreground window.
+        var absorbed = _hotkeys.HandleKey(raw);
+
+        // Still emit the key for transport even if it was a modifier,
+        // but DON'T emit if the combo was absorbed as a hotkey — we
+        // don't want the remote seeing Ctrl+Alt+F1 either.
+        if (!absorbed)
         {
-            Origin = _selfId,
-            Target = MachineId.None,
-            TimestampUnixNs = NanosNow(),
-            VirtualKey = raw.VirtualKey,
-            ScanCode = raw.ScanCode,
-            State = raw.IsKeyUp ? KeyState.Up : KeyState.Down,
-            Extended = raw.IsExtended,
-        };
-        _ = _captured.Writer.TryWrite(evt);
+            var evt = new KeyEvent
+            {
+                Origin = _selfId,
+                Target = MachineId.None,
+                TimestampUnixNs = NanosNow(),
+                VirtualKey = raw.VirtualKey,
+                ScanCode = raw.ScanCode,
+                State = raw.IsKeyUp ? KeyState.Up : KeyState.Down,
+                Extended = raw.IsExtended,
+            };
+            _ = _captured.Writer.TryWrite(evt);
+        }
+
+        return absorbed;
     }
 
     private MouseMoveEvent BuildMouseMove(LowLevelMouseEvent raw, long ts)

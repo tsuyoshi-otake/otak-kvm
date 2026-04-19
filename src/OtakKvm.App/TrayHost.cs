@@ -1,5 +1,6 @@
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 using H.NotifyIcon;
 using OtakKvm.Ipc;
@@ -12,6 +13,14 @@ namespace OtakKvm.App;
 /// tooltip to reflect service state, polls the Service over IPC on a
 /// 5-second cadence, and invokes the <see cref="MainWindow"/> on click.
 /// </summary>
+internal enum TrayState
+{
+    Disconnected,
+    Connecting,
+    Connected,
+    Error,
+}
+
 internal sealed class TrayHost : IDisposable
 {
     private readonly App _app;
@@ -19,6 +28,7 @@ internal sealed class TrayHost : IDisposable
     private readonly TaskbarIcon _icon;
     private readonly DispatcherTimer _poll;
     private int _lastPeerCount = -1;
+    private TrayState _lastState = TrayState.Disconnected;
     private bool _disposed;
 
     public TrayHost(App app, MainWindow mainWindow)
@@ -31,10 +41,11 @@ internal sealed class TrayHost : IDisposable
             ToolTipText = "otak-kvm (接続確認中…)",
             NoLeftClickDelay = true,
             ContextMenu = BuildMenu(),
+            IconSource = new BitmapImage(new Uri(
+                "pack://application:,,,/Assets/app.ico", UriKind.Absolute)),
         };
         _icon.TrayLeftMouseUp += (_, _) => _app.ShowMainWindow();
 
-        // TODO: set _icon.IconSource from branded .ico once design assets land.
         _icon.ForceCreate();
 
         _poll = new DispatcherTimer(DispatcherPriority.Background)
@@ -58,14 +69,19 @@ internal sealed class TrayHost : IDisposable
             await using var client = await OtakKvmServiceClient.ConnectAsync(
                 connectTimeout: TimeSpan.FromSeconds(1));
             var state = await client.GetStateAsync();
+            var newState = state.Peers.Count > 0 ? TrayState.Connected : TrayState.Connecting;
+            var activeLabel = state.ActiveProfile is not null
+                ? $" [{state.ActiveProfile}]"
+                : string.Empty;
             var tip = state.Peers.Count > 0
-                ? $"otak-kvm — {state.SelfName}: {state.Peers.Count} peer(s)"
-                : $"otak-kvm — {state.SelfName}: listening";
+                ? $"otak-kvm — {state.SelfName}{activeLabel}: {state.Peers.Count} peer(s)"
+                : $"otak-kvm — {state.SelfName}{activeLabel}: listening";
             _icon.ToolTipText = tip;
 
             if (_lastPeerCount != state.Peers.Count && _lastPeerCount >= 0)
             {
                 ShowNotification(
+                    NotificationCategory.PeerState,
                     "otak-kvm",
                     state.Peers.Count > _lastPeerCount
                         ? $"ピア接続: {state.Peers.Count} 台接続中"
@@ -73,16 +89,52 @@ internal sealed class TrayHost : IDisposable
             }
 
             _lastPeerCount = state.Peers.Count;
+            UpdateTrayState(newState);
         }
         catch
         {
             _icon.ToolTipText = "otak-kvm (サービス未起動)";
             _lastPeerCount = -1;
+            UpdateTrayState(TrayState.Error);
         }
     }
 
-    private void ShowNotification(string title, string message)
+    private void UpdateTrayState(TrayState state)
     {
+        if (_lastState == state)
+        {
+            return;
+        }
+
+        _lastState = state;
+        // Icon swapping (4 variants) is Phase C polish. For now reflect
+        // state in the tooltip and emit a one-shot notification on the
+        // disconnect → connect transition.
+    }
+
+    internal enum NotificationCategory
+    {
+        PeerState,
+        PairingSuccess,
+        ClipboardReceived,
+        ClipboardSent,
+        Error,
+    }
+
+    /// <summary>
+    /// Master switch set from GeneralView. When false, only Error
+    /// notifications fire (matches MWB's "Show clipboard/network status
+    /// messages" option).
+    /// </summary>
+    public bool ShowStatusNotifications { get; set; } = true;
+
+    public void ShowNotification(NotificationCategory category, string title, string message)
+    {
+        if (!ShowStatusNotifications && category != NotificationCategory.Error)
+        {
+            return;
+        }
+
         try
         {
             _icon.ShowNotification(title, message);
