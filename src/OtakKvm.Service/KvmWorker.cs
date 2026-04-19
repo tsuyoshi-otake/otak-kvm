@@ -66,6 +66,11 @@ internal sealed class KvmWorker(
 
         var pairing = new PairingService();
 
+        Func<System.Net.IPAddress, bool>? inboundValidator =
+            opts.SameSubnetOnly
+                ? OtakKvm.Transport.Native.Validation.SubnetValidator.IsSameSubnet
+                : null;
+
         X509Certificate2? nativeCert = null;
         NativeQuicServer? nativeServer = null;
         try
@@ -76,7 +81,8 @@ internal sealed class KvmWorker(
                 new IPEndPoint(IPAddress.IPv6Any, opts.NativeListenPort),
                 logger,
                 pinnedPeers: pinnedPeers,
-                pairing: pairing);
+                pairing: pairing,
+                inboundValidator: inboundValidator);
             await nativeServer.StartAsync(stoppingToken).ConfigureAwait(false);
             _ = PumpAcceptedAsync(nativeServer.AcceptedPeers, bridge, "native", stoppingToken);
             logger.LogInformation(
@@ -97,10 +103,6 @@ internal sealed class KvmWorker(
         }
 
         LegacyTcpServer? legacyServer = null;
-        Func<System.Net.IPAddress, bool>? inboundValidator =
-            opts.SameSubnetOnly
-                ? OtakKvm.Transport.Native.Validation.SubnetValidator.IsSameSubnet
-                : null;
 
         if (!string.IsNullOrWhiteSpace(opts.LegacySecurityCode))
         {
@@ -127,6 +129,28 @@ internal sealed class KvmWorker(
         {
             logger.LogInformation(
                 "OtakKvm:LegacySecurityCode not set — legacy MWB listener disabled.");
+        }
+
+        OtakKvm.Transport.Legacy.Clipboard.LegacyClipboardChannelServer? clipboardServer = null;
+        if (!string.IsNullOrWhiteSpace(opts.LegacySecurityCode))
+        {
+            try
+            {
+                var clipCtx = new OtakKvm.Transport.Legacy.Clipboard.LegacyPeerLite(
+                    router.SelfId, selfName, opts.LegacySecurityCode!, opts.LegacyCompat);
+                clipboardServer = new OtakKvm.Transport.Legacy.Clipboard.LegacyClipboardChannelServer(
+                    clipCtx, new IPEndPoint(IPAddress.Any, opts.LegacyClipboardPort), logger);
+                clipboardServer.Start();
+                _ = RunClipboardAcceptLoopAsync(clipboardServer, stoppingToken);
+                logger.LogInformation(
+                    "Legacy clipboard/file listener up on {Endpoint}",
+                    clipboardServer.LocalEndPoint);
+            }
+            catch (Exception ex)
+            {
+                logger.LogError(ex, "Failed to start legacy clipboard listener");
+                clipboardServer = null;
+            }
         }
 
         MdnsAdvertiser? mdns = null;
@@ -371,6 +395,36 @@ internal sealed class KvmWorker(
             logger.LogInformation("switchActiveMachine requested → 0x{Id:X8}", id);
             return Task.FromResult(true);
         });
+        ipcServer.RegisterMethod<bool>("uploadFile", async (p, innerCt) =>
+        {
+            if (p is null || string.IsNullOrWhiteSpace(opts.LegacySecurityCode))
+            {
+                return false;
+            }
+
+            var host = p.Value.GetProperty("host").GetString()
+                ?? throw new ArgumentException("host");
+            var port = p.Value.TryGetProperty("port", out var portProp)
+                ? portProp.GetInt32()
+                : opts.LegacyClipboardPort;
+            var path = p.Value.GetProperty("path").GetString()
+                ?? throw new ArgumentException("path");
+
+            var bytes = await File.ReadAllBytesAsync(path, innerCt).ConfigureAwait(false);
+            var name = Path.GetFileName(path);
+            var header = new OtakKvm.Transport.Legacy.Clipboard.LegacyClipboardHeader(
+                bytes.Length, $"file:{name}");
+
+            var ctx = new OtakKvm.Transport.Legacy.Clipboard.LegacyPeerLite(
+                router.SelfId, selfName, opts.LegacySecurityCode!, opts.LegacyCompat);
+            var client = new OtakKvm.Transport.Legacy.Clipboard.LegacyClipboardChannelClient(ctx, logger);
+
+            var endpoint = new IPEndPoint(await ResolveHostAsync(host).ConfigureAwait(false), port);
+            await client.SendAsync(endpoint, header, bytes, push: false, innerCt).ConfigureAwait(false);
+            logger.LogInformation(
+                "Uploaded {Bytes} bytes to {Endpoint} as '{Name}'", bytes.Length, endpoint, name);
+            return true;
+        });
 
         ipcServer.Start();
         logger.LogInformation("IPC server listening on pipe \\\\.\\pipe\\{Pipe}",
@@ -505,10 +559,12 @@ internal sealed class KvmWorker(
                     logger.LogInformation("CAD sequence dispatched to peers");
                     break;
                 case OtakKvm.Input.Hotkeys.HotkeyAction.ScreenCapture:
-                    // Screen capture runs in the user session (App), so the
-                    // Service just logs. App subscribes via an IPC push or
-                    // registers its own hotkey. Future-proofed here.
-                    logger.LogInformation("ScreenCapture hotkey fired (App-side handler required)");
+                    _ = ipcServer.NotifyAsync("hotkeyFired", new { action = action.ToString() });
+                    break;
+                case OtakKvm.Input.Hotkeys.HotkeyAction.ShowSettings:
+                case OtakKvm.Input.Hotkeys.HotkeyAction.ExitApp:
+                    _ = ipcServer.NotifyAsync("hotkeyFired", new { action = action.ToString() });
+                    logger.LogInformation("Hotkey {Action} pushed to App", action);
                     break;
                 default:
                     logger.LogInformation("Hotkey fired: {Action}", action);
@@ -557,6 +613,11 @@ internal sealed class KvmWorker(
             await legacyServer.DisposeAsync().ConfigureAwait(false);
         }
 
+        if (clipboardServer is not null)
+        {
+            await clipboardServer.DisposeAsync().ConfigureAwait(false);
+        }
+
         if (nativeServer is not null)
         {
             await nativeServer.DisposeAsync().ConfigureAwait(false);
@@ -574,6 +635,69 @@ internal sealed class KvmWorker(
         }
 
         nativeCert?.Dispose();
+    }
+
+    private static async Task<IPAddress> ResolveHostAsync(string host)
+    {
+        if (IPAddress.TryParse(host, out var ip))
+        {
+            return ip;
+        }
+
+        var addresses = await System.Net.Dns.GetHostAddressesAsync(host).ConfigureAwait(false);
+        return addresses.FirstOrDefault(a => a.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork)
+            ?? addresses.First();
+    }
+
+    private async Task RunClipboardAcceptLoopAsync(
+        OtakKvm.Transport.Legacy.Clipboard.LegacyClipboardChannelServer server,
+        CancellationToken ct)
+    {
+        var downloadsDir = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+            "Downloads", "otak-kvm");
+
+        while (!ct.IsCancellationRequested)
+        {
+            try
+            {
+                var transfer = await server.AcceptOneAsync(ct).ConfigureAwait(false);
+                var label = transfer.Header.Label ?? string.Empty;
+
+                if (label.StartsWith("file:", StringComparison.Ordinal))
+                {
+                    var fileName = Path.GetFileName(label.Substring(5));
+                    if (string.IsNullOrWhiteSpace(fileName))
+                    {
+                        logger.LogWarning(
+                            "Clipboard file transfer from {Peer} had empty name; dropped",
+                            transfer.PeerName);
+                        continue;
+                    }
+
+                    Directory.CreateDirectory(downloadsDir);
+                    var path = Path.Combine(downloadsDir, fileName);
+                    await File.WriteAllBytesAsync(path, transfer.Payload, ct).ConfigureAwait(false);
+                    logger.LogInformation(
+                        "Received file from {Peer}: {Path} ({Bytes} bytes)",
+                        transfer.PeerName, path, transfer.Payload.Length);
+                }
+                else
+                {
+                    logger.LogInformation(
+                        "Received clipboard from {Peer}: label='{Label}' {Bytes} bytes (system-clipboard wiring pending)",
+                        transfer.PeerName, label, transfer.Payload.Length);
+                }
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                return;
+            }
+            catch (Exception ex)
+            {
+                logger.LogWarning(ex, "Clipboard accept loop: one transfer failed");
+            }
+        }
     }
 
     private async Task PumpAcceptedAsync<TPeer>(

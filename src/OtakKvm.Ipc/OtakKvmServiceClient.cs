@@ -15,6 +15,31 @@ public sealed class OtakKvmServiceClient : IAsyncDisposable
     private OtakKvmServiceClient(NdjsonRpcClient rpc)
     {
         _rpc = rpc;
+        _rpc.NotificationReceived += OnNotificationReceived;
+    }
+
+    /// <summary>
+    /// Raised when the service pushes a hotkey action (e.g. Ctrl+Alt+M
+    /// to show settings, Ctrl+Alt+Shift+Q to exit the App). The payload
+    /// is the HotkeyAction enum name as a string.
+    /// </summary>
+    public event EventHandler<HotkeyFiredEventArgs>? HotkeyFired;
+
+    private void OnNotificationReceived(object? sender, RpcNotificationEventArgs e)
+    {
+        if (e.Method != "hotkeyFired" || e.Params is not { } p)
+        {
+            return;
+        }
+
+        try
+        {
+            if (p.TryGetProperty("action", out var act) && act.GetString() is { } action)
+            {
+                HotkeyFired?.Invoke(this, new HotkeyFiredEventArgs(action));
+            }
+        }
+        catch { }
     }
 
     public static async Task<OtakKvmServiceClient> ConnectAsync(
@@ -118,5 +143,35 @@ public sealed class OtakKvmServiceClient : IAsyncDisposable
     public Task<bool> SwitchActiveMachineAsync(uint machineId, CancellationToken ct = default) =>
         _rpc.CallAsync<bool>("switchActiveMachine", new { machineId }, ct);
 
-    public ValueTask DisposeAsync() => _rpc.DisposeAsync();
+    /// <summary>
+    /// Ask the Service to push <paramref name="path"/> to the peer at
+    /// <paramref name="host"/>:<paramref name="port"/> (default 15100) over
+    /// the MWB clipboard subconnection with label <c>file:{name}</c>.
+    /// Receiver writes it under %USERPROFILE%\Downloads\otak-kvm\.
+    /// </summary>
+    public Task<bool> UploadFileAsync(
+        string host, string path, int? port = null,
+        CancellationToken ct = default)
+    {
+        var args = port is { } p
+            ? (object)new { host, port = p, path }
+            : new { host, path };
+        return _rpc.CallAsync<bool>("uploadFile", args, ct);
+    }
+
+    public ValueTask DisposeAsync()
+    {
+        _rpc.NotificationReceived -= OnNotificationReceived;
+        return _rpc.DisposeAsync();
+    }
+}
+
+public sealed class HotkeyFiredEventArgs : EventArgs
+{
+    public HotkeyFiredEventArgs(string action)
+    {
+        Action = action;
+    }
+
+    public string Action { get; }
 }

@@ -17,7 +17,42 @@ public sealed partial class PeersViewModel : ObservableObject
 
     [ObservableProperty] private bool _isBusy;
 
+    [ObservableProperty] private string _fileTargetHost = string.Empty;
+    [ObservableProperty] private string _fileDropStatus = "ファイルをここへドロップ";
+
     public ObservableCollection<PeerRow> Peers { get; } = new();
+
+    public async Task UploadFilesAsync(string[] paths)
+    {
+        if (paths.Length == 0)
+        {
+            return;
+        }
+
+        if (string.IsNullOrWhiteSpace(FileTargetHost))
+        {
+            FileDropStatus = "宛先ホストを入力してください";
+            return;
+        }
+
+        FileDropStatus = $"送信中: 0/{paths.Length}";
+        try
+        {
+            await using var client = await OtakKvmServiceClient.ConnectAsync(
+                connectTimeout: TimeSpan.FromSeconds(2));
+            var host = FileTargetHost;
+            for (int i = 0; i < paths.Length; i++)
+            {
+                FileDropStatus = $"送信中 ({i + 1}/{paths.Length}): {System.IO.Path.GetFileName(paths[i])}";
+                await client.UploadFileAsync(host, paths[i]);
+            }
+            FileDropStatus = $"{paths.Length} 件送信完了 → {host}";
+        }
+        catch (Exception ex)
+        {
+            FileDropStatus = $"送信失敗: {ex.Message}";
+        }
+    }
 
     public PeersViewModel()
     {

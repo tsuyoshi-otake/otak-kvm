@@ -85,6 +85,34 @@
 
             <ui:Card Margin="0,0,0,12">
                 <StackPanel>
+                    <ui:TextBlock FontTypography="BodyStrong" Margin="0,0,0,8" Text="ファイル転送 (D&amp;D)" />
+                    <StackPanel Orientation="Horizontal" Margin="0,0,0,8">
+                        <ui:TextBlock Width="60" VerticalAlignment="Center" Text="宛先" />
+                        <ui:TextBox
+                            Width="220"
+                            PlaceholderText="host / IP"
+                            Text="{Binding FileTargetHost, UpdateSourceTrigger=PropertyChanged}" />
+                    </StackPanel>
+                    <Border
+                        x:Name="FileDropZone"
+                        Height="80"
+                        AllowDrop="True"
+                        BorderBrush="{DynamicResource ControlStrokeColorDefaultBrush}"
+                        BorderThickness="1"
+                        CornerRadius="4"
+                        Background="{DynamicResource ControlFillColorDefaultBrush}"
+                        DragOver="FileDropZone_DragOver"
+                        Drop="FileDropZone_Drop">
+                        <ui:TextBlock
+                            HorizontalAlignment="Center"
+                            VerticalAlignment="Center"
+                            Text="{Binding FileDropStatus, FallbackValue='ファイルをここへドロップ'}" />
+                    </Border>
+                </StackPanel>
+            </ui:Card>
+
+            <ui:Card Margin="0,0,0,12">
+                <StackPanel>
                     <StackPanel Orientation="Horizontal" Margin="0,0,0,8">
                         <ui:TextBlock FontTypography="BodyStrong" Text="ペア済みピア" />
                         <ui:Button
