@@ -1,89 +1,68 @@
-using System.Text;
+using System.Collections.ObjectModel;
+using System.Windows.Media;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using OtakKvm.Ipc;
 
 namespace OtakKvm.App.ViewModels;
 
-public sealed partial class GeneralViewModel : ObservableObject
+public sealed partial class GeneralViewModel : ObservableObject, IAutoRefreshable
 {
-    [ObservableProperty]
-    private string _statusHeader = "未接続";
+    private static readonly SolidColorBrush BrushOnline =
+        Freeze(new SolidColorBrush(Color.FromRgb(0x5A, 0xC8, 0x6A)));   // green
+    private static readonly SolidColorBrush BrushOffline =
+        Freeze(new SolidColorBrush(Color.FromRgb(0x80, 0x80, 0x80)));   // gray
+    private static readonly SolidColorBrush BrushWarning =
+        Freeze(new SolidColorBrush(Color.FromRgb(0xF2, 0xB6, 0x3C)));   // amber
+    private static readonly SolidColorBrush BrushCritical =
+        Freeze(new SolidColorBrush(Color.FromRgb(0xE8, 0x4A, 0x4A)));   // red
 
-    [ObservableProperty]
-    private string _statusDetail = "Service に接続されていません。『状態を取得』を押してください。";
+    private static SolidColorBrush Freeze(SolidColorBrush b) { b.Freeze(); return b; }
 
-    [ObservableProperty]
-    private bool _isBusy;
+    private readonly PollingDriver _driver;
 
-    [ObservableProperty]
-    private string _legacyCompatLabel = "互換モード: (未接続)";
+    [ObservableProperty] private string _selfName = "(未取得)";
+    [ObservableProperty] private string _selfIdHex = "0x????????";
 
-    [ObservableProperty]
-    private string _legacyStatus = "SecurityCode: ?";
+    [ObservableProperty] private string _statusLine = "Service に接続確認中…";
+    [ObservableProperty] private Brush _statusBrush = BrushOffline;
+    [ObservableProperty] private bool _isConnected;
+    [ObservableProperty] private bool _isBusy;
 
-    [ObservableProperty]
-    private string _restartStatus = string.Empty;
+    [ObservableProperty] private string _nativeEndpoint = "(未取得)";
+    [ObservableProperty] private Brush _nativeBrush = BrushOffline;
 
-    [RelayCommand]
-    private async Task RestartServiceAsync()
+    [ObservableProperty] private string _legacyEndpoint = "(未取得)";
+    [ObservableProperty] private string _legacyCompat = "Garage";
+    [ObservableProperty] private string _legacySecurityStatus = "未設定";
+    [ObservableProperty] private Brush _legacyBrush = BrushOffline;
+
+    [ObservableProperty] private string _mdnsInstance = "(未取得)";
+    [ObservableProperty] private Brush _mdnsBrush = BrushOffline;
+
+    [ObservableProperty] private bool _captureEnabled;
+    [ObservableProperty] private string _captureText = "未取得";
+    [ObservableProperty] private Brush _captureBrush = BrushOffline;
+
+    [ObservableProperty] private string _activeProfileText = "(appsettings のみ)";
+
+    [ObservableProperty] private string _restartStatus = string.Empty;
+    [ObservableProperty] private bool _hasRestartInfo;
+
+    [ObservableProperty] private string _lastUpdatedText = string.Empty;
+
+    [ObservableProperty] private bool _noPeersVisible = true;
+
+    public ObservableCollection<PeerStatusRow> Peers { get; } = [];
+
+    public GeneralViewModel()
     {
-        if (IsBusy)
-        {
-            return;
-        }
-
-        IsBusy = true;
-        RestartStatus = "Service に再起動リクエストを送信中...";
-        try
-        {
-            await using (var client = await OtakKvmServiceClient.ConnectAsync(
-                connectTimeout: TimeSpan.FromSeconds(2)))
-            {
-                await client.RestartServiceAsync();
-            }
-
-            RestartStatus = "再起動を要求しました。復帰を待機中…";
-            // Wait for the old process to exit, then poll until ping returns.
-            await Task.Delay(TimeSpan.FromSeconds(1));
-
-            var sw = System.Diagnostics.Stopwatch.StartNew();
-            var timeout = TimeSpan.FromSeconds(30);
-            while (sw.Elapsed < timeout)
-            {
-                try
-                {
-                    await using var probe = await OtakKvmServiceClient.ConnectAsync(
-                        connectTimeout: TimeSpan.FromSeconds(1));
-                    var pong = await probe.PingAsync();
-                    if (pong == "pong")
-                    {
-                        RestartStatus =
-                            $"Service 復帰を確認 ({sw.Elapsed.TotalSeconds:F1}s)。";
-                        await RefreshAsync();
-                        return;
-                    }
-                }
-                catch
-                {
-                    // still down — keep polling
-                }
-
-                await Task.Delay(TimeSpan.FromMilliseconds(500));
-            }
-
-            RestartStatus =
-                $"タイムアウト ({timeout.TotalSeconds:F0}s)。Service が自動復帰しない場合は手動で起動してください。";
-        }
-        catch (Exception ex)
-        {
-            RestartStatus = $"再起動要求失敗: {ex.GetType().Name}: {ex.Message}";
-        }
-        finally
-        {
-            IsBusy = false;
-        }
+        _driver = new PollingDriver(TimeSpan.FromSeconds(2), RefreshAsync);
     }
+
+    public void StartAutoRefresh() => _driver.Start();
+
+    public void StopAutoRefresh() => _driver.Stop();
 
     [RelayCommand]
     private async Task RefreshAsync()
@@ -99,20 +78,19 @@ public sealed partial class GeneralViewModel : ObservableObject
             await using var client = await OtakKvmServiceClient.ConnectAsync(
                 connectTimeout: TimeSpan.FromSeconds(2));
             var status = await client.GetStateAsync();
-            StatusHeader = $"接続済 ({status.SelfName})";
-            StatusDetail = FormatStatus(status);
-            LegacyCompatLabel = $"互換モード: {status.LegacyCompat}";
-            LegacyStatus = status.LegacySecurityCodeConfigured
-                ? $"SecurityCode: 設定済 — Service が TCP {status.LegacyEndpoint ?? "(port 未割当)"} で稼働"
-                : "SecurityCode: 未設定 — MWB listener は停止中";
+            ApplyStatus(status);
+            IsConnected = true;
+            StatusBrush = BrushOnline;
+            StatusLine = $"Service 稼働中 — {status.Peers.Count} ピア";
+            LastUpdatedText = $"最終更新: {DateTime.Now:HH:mm:ss}";
         }
         catch (Exception ex)
         {
-            StatusHeader = "接続失敗";
-            StatusDetail =
-                $"Service IPC (\\\\.\\pipe\\{OtakKvmIpcConstants.PipeName}) に接続できませんでした。\n\n"
-                + $"Service が起動していますか?\n\n"
-                + $"{ex.GetType().Name}: {ex.Message}";
+            IsConnected = false;
+            StatusBrush = BrushCritical;
+            StatusLine = $"Service に接続できません ({ex.GetType().Name})";
+            LastUpdatedText = $"最終更新: {DateTime.Now:HH:mm:ss} (失敗)";
+            ResetFields();
         }
         finally
         {
@@ -120,29 +98,190 @@ public sealed partial class GeneralViewModel : ObservableObject
         }
     }
 
-    private static string FormatStatus(ServiceStatusSnapshot status)
+    private void ApplyStatus(ServiceStatusSnapshot status)
     {
-        var sb = new StringBuilder();
-        sb.AppendLine($"Self ID    : 0x{status.SelfId:X8}");
-        sb.AppendLine($"Self Name  : {status.SelfName}");
-        sb.AppendLine($"Native     : {status.NativeEndpoint ?? "(disabled)"}");
-        sb.AppendLine($"Legacy MWB : {status.LegacyEndpoint ?? "(disabled)"}");
-        sb.AppendLine($"mDNS       : {status.MdnsInstance ?? "(disabled)"}");
-        sb.AppendLine($"Capture    : {(status.CaptureEnabled ? "enabled" : "disabled")}");
-        sb.AppendLine();
-        sb.AppendLine($"Peers ({status.Peers.Count}):");
-        if (status.Peers.Count == 0)
+        SelfName = status.SelfName;
+        SelfIdHex = $"0x{status.SelfId:X8}";
+
+        if (status.NativeEndpoint is null)
         {
-            sb.AppendLine("  (none attached)");
+            NativeEndpoint = "無効 (listen しない)";
+            NativeBrush = BrushOffline;
         }
         else
         {
-            foreach (var p in status.Peers)
+            NativeEndpoint = status.NativeEndpoint;
+            NativeBrush = BrushOnline;
+        }
+
+        LegacyCompat = status.LegacyCompat;
+        if (status.LegacyEndpoint is null)
+        {
+            LegacyEndpoint = "無効 (listen しない)";
+            LegacyBrush = BrushOffline;
+        }
+        else if (!status.LegacySecurityCodeConfigured)
+        {
+            LegacyEndpoint = status.LegacyEndpoint;
+            LegacyBrush = BrushWarning;
+        }
+        else
+        {
+            LegacyEndpoint = status.LegacyEndpoint;
+            LegacyBrush = BrushOnline;
+        }
+
+        LegacySecurityStatus = status.LegacySecurityCodeConfigured
+            ? "設定済"
+            : "未設定 (MWB listener 停止中)";
+
+        if (status.MdnsInstance is null)
+        {
+            MdnsInstance = "無効";
+            MdnsBrush = BrushOffline;
+        }
+        else
+        {
+            MdnsInstance = status.MdnsInstance;
+            MdnsBrush = BrushOnline;
+        }
+
+        CaptureEnabled = status.CaptureEnabled;
+        CaptureText = status.CaptureEnabled ? "有効" : "無効";
+        CaptureBrush = status.CaptureEnabled ? BrushOnline : BrushOffline;
+
+        ActiveProfileText = status.ActiveProfile ?? "(appsettings のみ)";
+
+        // Reconcile peer list in place so existing rows preserve identity.
+        var incoming = status.Peers.ToDictionary(p => p.Id);
+        for (var i = Peers.Count - 1; i >= 0; i--)
+        {
+            if (!incoming.ContainsKey(Peers[i].Id))
             {
-                sb.AppendLine($"  0x{p.Id:X8} {p.Kind,-7} {p.State,-10} {p.Name}");
+                Peers.RemoveAt(i);
             }
         }
 
-        return sb.ToString();
+        foreach (var p in status.Peers)
+        {
+            var existing = Peers.FirstOrDefault(r => r.Id == p.Id);
+            if (existing is null)
+            {
+                Peers.Add(PeerStatusRow.From(p));
+            }
+            else
+            {
+                existing.Update(p);
+            }
+        }
+
+        NoPeersVisible = Peers.Count == 0;
+    }
+
+    private void ResetFields()
+    {
+        NativeEndpoint = "(接続失敗)";
+        LegacyEndpoint = "(接続失敗)";
+        MdnsInstance = "(接続失敗)";
+        CaptureText = "(接続失敗)";
+        ActiveProfileText = "(接続失敗)";
+        NativeBrush = BrushCritical;
+        LegacyBrush = BrushCritical;
+        MdnsBrush = BrushCritical;
+        CaptureBrush = BrushCritical;
+        Peers.Clear();
+    }
+
+    [RelayCommand]
+    private async Task RestartServiceAsync()
+    {
+        if (IsBusy)
+        {
+            return;
+        }
+
+        IsBusy = true;
+        HasRestartInfo = true;
+        RestartStatus = "Service に再起動リクエストを送信中…";
+        try
+        {
+            await using (var client = await OtakKvmServiceClient.ConnectAsync(
+                connectTimeout: TimeSpan.FromSeconds(2)))
+            {
+                await client.RestartServiceAsync();
+            }
+
+            RestartStatus = "再起動を要求しました。復帰を待機中…";
+            await Task.Delay(TimeSpan.FromSeconds(1));
+
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            var timeout = TimeSpan.FromSeconds(30);
+            while (sw.Elapsed < timeout)
+            {
+                try
+                {
+                    await using var probe = await OtakKvmServiceClient.ConnectAsync(
+                        connectTimeout: TimeSpan.FromSeconds(1));
+                    var pong = await probe.PingAsync();
+                    if (pong == "pong")
+                    {
+                        RestartStatus =
+                            $"Service 復帰を確認 ({sw.Elapsed.TotalSeconds:F1}s)。";
+                        return;
+                    }
+                }
+                catch
+                {
+                    // still down
+                }
+
+                await Task.Delay(TimeSpan.FromMilliseconds(500));
+            }
+
+            RestartStatus = $"タイムアウト ({timeout.TotalSeconds:F0}s)。Service が自動復帰しない場合は手動で起動してください。";
+        }
+        catch (Exception ex)
+        {
+            RestartStatus = $"再起動要求失敗: {ex.GetType().Name}: {ex.Message}";
+        }
+        finally
+        {
+            IsBusy = false;
+        }
+    }
+}
+
+public sealed partial class PeerStatusRow : ObservableObject
+{
+    public uint Id { get; init; }
+
+    [ObservableProperty] private string _idHex = string.Empty;
+    [ObservableProperty] private string _name = string.Empty;
+    [ObservableProperty] private string _kind = string.Empty;
+    [ObservableProperty] private string _state = string.Empty;
+    [ObservableProperty] private Brush _stateBrush =
+        new SolidColorBrush(Color.FromRgb(0x80, 0x80, 0x80));
+
+    public static PeerStatusRow From(PeerSnapshot p)
+    {
+        var row = new PeerStatusRow { Id = p.Id, IdHex = $"0x{p.Id:X8}" };
+        row.Update(p);
+        return row;
+    }
+
+    public void Update(PeerSnapshot p)
+    {
+        Name = p.Name;
+        Kind = p.Kind;
+        State = p.State;
+        StateBrush = p.State.Equals("Ready", StringComparison.OrdinalIgnoreCase)
+            || p.State.Equals("Running", StringComparison.OrdinalIgnoreCase)
+            || p.State.Equals("Connected", StringComparison.OrdinalIgnoreCase)
+                ? new SolidColorBrush(Color.FromRgb(0x5A, 0xC8, 0x6A))
+                : p.State.Equals("Handshaking", StringComparison.OrdinalIgnoreCase)
+                    || p.State.Equals("Connecting", StringComparison.OrdinalIgnoreCase)
+                    ? new SolidColorBrush(Color.FromRgb(0xF2, 0xB6, 0x3C))
+                    : new SolidColorBrush(Color.FromRgb(0x80, 0x80, 0x80));
+        StateBrush.Freeze();
     }
 }

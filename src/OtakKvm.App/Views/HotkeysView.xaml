@@ -4,11 +4,12 @@
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
     xmlns:ui="http://schemas.lepo.co/wpfui/2022/xaml"
     xmlns:vm="clr-namespace:OtakKvm.App.ViewModels"
-    Title="ホットキー">
+    Title="ホットキー"
+    Loaded="OnLoaded">
     <Page.DataContext>
         <vm:HotkeysViewModel />
     </Page.DataContext>
-    <ScrollViewer Padding="24">
+    <ScrollViewer Padding="24" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
         <StackPanel>
             <ui:TextBlock
                 FontTypography="TitleLarge"

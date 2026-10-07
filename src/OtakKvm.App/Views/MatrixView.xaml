@@ -4,108 +4,110 @@
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
     xmlns:ui="http://schemas.lepo.co/wpfui/2022/xaml"
     xmlns:vm="clr-namespace:OtakKvm.App.ViewModels"
-    Title="Matrix">
+    Title="Matrix"
+    Loaded="OnLoaded"
+    Unloaded="OnUnloaded">
     <Page.DataContext>
         <vm:MatrixViewModel />
     </Page.DataContext>
-    <Grid Margin="24">
-        <Grid.RowDefinitions>
-            <RowDefinition Height="Auto" />
-            <RowDefinition Height="Auto" />
-            <RowDefinition Height="*" />
-        </Grid.RowDefinitions>
+    <ScrollViewer Padding="24" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+        <StackPanel>
 
-        <StackPanel Grid.Row="0" Margin="0,0,0,16">
-            <ui:TextBlock
-                FontTypography="TitleLarge"
-                Foreground="{DynamicResource TextFillColorPrimaryBrush}"
-                Text="Machine Matrix" />
-            <ui:TextBlock
-                Margin="0,4,0,0"
-                Appearance="Secondary"
-                Text="セルをクリックしてパレットから選択したマシンを配置します。Legacy ピアには自動的に 2x2 に投影されます。" />
-            <ui:TextBlock
-                Margin="0,8,0,0"
-                Text="{Binding Status}"
-                Appearance="Secondary"
-                FontFamily="Consolas" />
-        </StackPanel>
+            <StackPanel Margin="0,0,0,16">
+                <ui:TextBlock
+                    FontTypography="TitleLarge"
+                    Foreground="{DynamicResource TextFillColorPrimaryBrush}"
+                    Text="Machine Matrix" />
+                <ui:TextBlock
+                    Margin="0,4,0,0"
+                    Appearance="Secondary"
+                    Text="セルをクリックしてパレットから選択したマシンを配置します。Legacy ピアには自動的に 2x2 に投影されます。" />
+                <ui:TextBlock
+                    Margin="0,8,0,0"
+                    Text="{Binding Status}"
+                    Appearance="Secondary"
+                    FontFamily="Consolas" />
+            </StackPanel>
 
-        <StackPanel Grid.Row="1" Orientation="Horizontal" Margin="0,0,0,12">
-            <ui:Button
-                Command="{Binding RefreshCommand}"
-                Content="再読込"
-                Icon="{ui:SymbolIcon ArrowSync24}" />
-            <ui:Button
-                Margin="8,0,0,0"
-                Command="{Binding SaveCommand}"
-                Content="保存"
-                Appearance="Primary"
-                Icon="{ui:SymbolIcon Save24}" />
-        </StackPanel>
+            <StackPanel Orientation="Horizontal" Margin="0,0,0,12">
+                <ui:Button
+                    Command="{Binding RefreshCommand}"
+                    Content="再読込"
+                    Icon="{ui:SymbolIcon ArrowSync24}" />
+                <ui:Button
+                    Margin="8,0,0,0"
+                    Command="{Binding SaveCommand}"
+                    Content="保存"
+                    Appearance="Primary"
+                    Icon="{ui:SymbolIcon Save24}" />
+            </StackPanel>
 
-        <Grid Grid.Row="2">
-            <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="260" />
-                <ColumnDefinition Width="*" />
-            </Grid.ColumnDefinitions>
+            <Grid MinHeight="420">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="260" />
+                    <ColumnDefinition Width="*" />
+                </Grid.ColumnDefinitions>
 
-            <ui:Card Grid.Column="0" Margin="0,0,12,0">
-                <StackPanel>
-                    <ui:TextBlock FontTypography="BodyStrong" Margin="0,0,0,8" Text="パレット" />
-                    <ui:TextBlock
-                        Margin="0,0,0,8"
-                        Appearance="Secondary"
-                        FontSize="12"
-                        Text="選択したマシンがクリック先のセルに割り当てられます。" />
-                    <ListBox
-                        ItemsSource="{Binding Palette}"
-                        SelectedItem="{Binding SelectedPaletteItem, Mode=TwoWay}"
-                        BorderThickness="0">
-                        <ListBox.ItemTemplate>
-                            <DataTemplate>
-                                <StackPanel Orientation="Horizontal">
-                                    <ui:TextBlock Text="{Binding DisplayName}" />
-                                </StackPanel>
-                            </DataTemplate>
-                        </ListBox.ItemTemplate>
-                    </ListBox>
-                </StackPanel>
-            </ui:Card>
-
-            <ui:Card Grid.Column="1">
-                <ItemsControl ItemsSource="{Binding Cells}">
-                    <ItemsControl.ItemsPanel>
-                        <ItemsPanelTemplate>
-                            <UniformGrid Rows="4" Columns="4" />
-                        </ItemsPanelTemplate>
-                    </ItemsControl.ItemsPanel>
-                    <ItemsControl.ItemTemplate>
-                        <DataTemplate>
-                            <Button
-                                Margin="4"
-                                MinWidth="120"
-                                MinHeight="80"
-                                Command="{Binding DataContext.AssignSelectedCommand, RelativeSource={RelativeSource AncestorType=ItemsControl}}"
-                                CommandParameter="{Binding}">
-                                <StackPanel>
-                                    <ui:TextBlock
-                                        FontTypography="BodyStrong"
-                                        HorizontalAlignment="Center"
-                                        Text="{Binding DisplayName, FallbackValue='(empty)'}" />
-                                    <StackPanel Orientation="Horizontal" HorizontalAlignment="Center">
-                                        <ui:TextBlock Appearance="Secondary" FontSize="10" Text="(" />
-                                        <ui:TextBlock Appearance="Secondary" FontSize="10" Text="{Binding X}" />
-                                        <ui:TextBlock Appearance="Secondary" FontSize="10" Text="," />
-                                        <ui:TextBlock Appearance="Secondary" FontSize="10" Text="{Binding Y}" />
-                                        <ui:TextBlock Appearance="Secondary" FontSize="10" Text=")" />
+                <ui:Card Grid.Column="0" Margin="0,0,12,0">
+                    <StackPanel>
+                        <ui:TextBlock FontTypography="BodyStrong" Margin="0,0,0,8" Text="パレット" />
+                        <ui:TextBlock
+                            Margin="0,0,0,8"
+                            Appearance="Secondary"
+                            FontSize="12"
+                            Text="選択したマシンがクリック先のセルに割り当てられます。" />
+                        <ListBox
+                            MaxHeight="360"
+                            ItemsSource="{Binding Palette}"
+                            SelectedItem="{Binding SelectedPaletteItem, Mode=TwoWay}"
+                            BorderThickness="0"
+                            ScrollViewer.VerticalScrollBarVisibility="Auto">
+                            <ListBox.ItemTemplate>
+                                <DataTemplate>
+                                    <StackPanel Orientation="Horizontal">
+                                        <ui:TextBlock Text="{Binding DisplayName}" />
                                     </StackPanel>
-                                </StackPanel>
-                            </Button>
-                        </DataTemplate>
-                    </ItemsControl.ItemTemplate>
-                </ItemsControl>
-            </ui:Card>
-        </Grid>
-    </Grid>
+                                </DataTemplate>
+                            </ListBox.ItemTemplate>
+                        </ListBox>
+                    </StackPanel>
+                </ui:Card>
+
+                <ui:Card Grid.Column="1">
+                    <ItemsControl ItemsSource="{Binding Cells}">
+                        <ItemsControl.ItemsPanel>
+                            <ItemsPanelTemplate>
+                                <UniformGrid Rows="4" Columns="4" />
+                            </ItemsPanelTemplate>
+                        </ItemsControl.ItemsPanel>
+                        <ItemsControl.ItemTemplate>
+                            <DataTemplate>
+                                <Button
+                                    Margin="4"
+                                    MinWidth="120"
+                                    MinHeight="80"
+                                    Command="{Binding DataContext.AssignSelectedCommand, RelativeSource={RelativeSource AncestorType=ItemsControl}}"
+                                    CommandParameter="{Binding}">
+                                    <StackPanel>
+                                        <ui:TextBlock
+                                            FontTypography="BodyStrong"
+                                            HorizontalAlignment="Center"
+                                            Text="{Binding DisplayName, FallbackValue='(empty)'}" />
+                                        <StackPanel Orientation="Horizontal" HorizontalAlignment="Center">
+                                            <ui:TextBlock Appearance="Secondary" FontSize="10" Text="(" />
+                                            <ui:TextBlock Appearance="Secondary" FontSize="10" Text="{Binding X}" />
+                                            <ui:TextBlock Appearance="Secondary" FontSize="10" Text="," />
+                                            <ui:TextBlock Appearance="Secondary" FontSize="10" Text="{Binding Y}" />
+                                            <ui:TextBlock Appearance="Secondary" FontSize="10" Text=")" />
+                                        </StackPanel>
+                                    </StackPanel>
+                                </Button>
+                            </DataTemplate>
+                        </ItemsControl.ItemTemplate>
+                    </ItemsControl>
+                </ui:Card>
+            </Grid>
+
+        </StackPanel>
+    </ScrollViewer>
 </Page>

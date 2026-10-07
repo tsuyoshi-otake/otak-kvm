@@ -5,19 +5,43 @@ using OtakKvm.Ipc;
 
 namespace OtakKvm.App.ViewModels;
 
-public sealed partial class ProfilesViewModel : ObservableObject
+/// <summary>
+/// Single-profile settings editor. Everything is persisted under the
+/// fixed profile name <see cref="DefaultProfileName"/>; the multi-profile
+/// concept that used to live here was dropped because it added UI
+/// complexity for no real workflow win.
+/// </summary>
+public sealed partial class ProfilesViewModel : ObservableObject, IAutoRefreshable
 {
-    [ObservableProperty]
-    private ObservableCollection<ProfileRow> _profiles = [];
+    private const string FallbackProfileName = "default";
 
-    [ObservableProperty]
-    private ProfileRow? _selected;
+    private readonly PollingDriver _driver;
+    private bool _loadedOnce;
 
-    [ObservableProperty]
-    private string _status = "プロファイル一覧を取得してください。";
+    /// <summary>
+    /// Name of the profile we edit. Normally mirrors the Service's
+    /// currently-active profile so that the UI round-trips through
+    /// whatever the user already picked (e.g. "home"); only falls
+    /// back to <see cref="FallbackProfileName"/> on fresh installs
+    /// where no profile is active yet.
+    /// </summary>
+    private string _targetProfileName = FallbackProfileName;
 
-    // Edit form fields — bound two-way to the right-side panel.
-    [ObservableProperty] private string _editName = string.Empty;
+    [ObservableProperty] private string _selfName = Environment.MachineName;
+    [ObservableProperty] private string _status = string.Empty;
+    [ObservableProperty] private string _statusSeverity = "Informational";
+    [ObservableProperty] private bool _statusVisible;
+    [ObservableProperty] private bool _needsRestart;
+
+    /// <summary>
+    /// Becomes <c>true</c> once the first <see cref="LoadFromServiceAsync"/>
+    /// has populated the edit fields from disk. The Save command stays
+    /// disabled until this flips so an impatient click on an un-hydrated
+    /// form can't blank out the user's real profile.
+    /// </summary>
+    [ObservableProperty]
+    private bool _isLoaded;
+
     [ObservableProperty] private string _editLegacyCompat = "Garage";
     [ObservableProperty] private string _editSecurityCode = string.Empty;
     [ObservableProperty] private string _editSelfNameOverride = string.Empty;
@@ -30,85 +54,102 @@ public sealed partial class ProfilesViewModel : ObservableObject
 
     public string[] CompatOptions { get; } = ["Garage", "PowerToys"];
 
-    [RelayCommand]
-    private async Task RefreshAsync()
+    public ProfilesViewModel()
+    {
+        _driver = new PollingDriver(TimeSpan.FromSeconds(5), PollAsync);
+    }
+
+    public void StartAutoRefresh() => _driver.Start();
+
+    public void StopAutoRefresh() => _driver.Stop();
+
+    private async Task PollAsync()
     {
         try
         {
             await using var client = await OtakKvmServiceClient.ConnectAsync(
                 connectTimeout: TimeSpan.FromSeconds(2));
-            var list = await client.ListProfilesAsync();
             var state = await client.GetStateAsync();
-            Profiles.Clear();
-            foreach (var p in list)
+            SelfName = state.SelfName;
+
+            // Service is running the profile we're editing → clear the nag.
+            if (state.ActiveProfile == _targetProfileName && NeedsRestart)
             {
-                Profiles.Add(new ProfileRow(p.Name, p.IsActive, p.OutboundPeerCount, p.LegacyCompat));
+                NeedsRestart = false;
             }
 
-            Status = state.ActiveProfile is null
-                ? $"プロファイル数: {list.Count} / アクティブ: (なし — appsettings のみ)"
-                : $"プロファイル数: {list.Count} / アクティブ: {state.ActiveProfile}";
+            if (!_loadedOnce)
+            {
+                // Bind to whatever the Service considers active so we edit
+                // the user's real config instead of an empty "default".
+                if (!string.IsNullOrWhiteSpace(state.ActiveProfile))
+                {
+                    _targetProfileName = state.ActiveProfile!;
+                }
+
+                await LoadFromServiceAsync(client);
+                _loadedOnce = true;
+                IsLoaded = true;
+            }
         }
-        catch (Exception ex)
+        catch
         {
-            Status = $"取得失敗: {ex.GetType().Name}: {ex.Message}";
+            // Silent — UI keeps the last-known values while Service is down.
+        }
+    }
+
+    private async Task LoadFromServiceAsync(OtakKvmServiceClient client)
+    {
+        var body = await client.GetProfileAsync(_targetProfileName);
+        if (body is null)
+        {
+            return;   // Fresh install, leave fields at their defaults.
+        }
+
+        EditLegacyCompat = body.LegacyCompat;
+        EditSecurityCode = body.LegacySecurityCode ?? string.Empty;
+        EditSelfNameOverride = body.SelfNameOverride ?? string.Empty;
+        EditLegacyListenPort = body.LegacyListenPort;
+        EditNativeListenPort = body.NativeListenPort;
+        EditCaptureInput = body.CaptureInput;
+        EditAdvertiseMdns = body.AdvertiseMdns;
+
+        EditPeers.Clear();
+        foreach (var p in body.OutboundLegacyPeers)
+        {
+            EditPeers.Add(new OutboundPeerRow
+            {
+                Host = p.Host,
+                Port = p.Port,
+                Compat = p.Compat ?? string.Empty,
+                SecurityCode = p.SecurityCode ?? string.Empty,
+                DisplayName = p.DisplayName ?? string.Empty,
+            });
+        }
+
+        EditIpMappings.Clear();
+        if (body.IpMappings is not null)
+        {
+            foreach (var (name, ip) in body.IpMappings)
+            {
+                EditIpMappings.Add(new IpMappingRow { MachineName = name, IpAddress = ip });
+            }
         }
     }
 
     [RelayCommand]
-    private async Task LoadSelectedAsync()
+    private async Task ReloadAsync()
     {
-        if (Selected is null)
-        {
-            return;
-        }
-
         try
         {
             await using var client = await OtakKvmServiceClient.ConnectAsync(
                 connectTimeout: TimeSpan.FromSeconds(2));
-            var body = await client.GetProfileAsync(Selected.Name);
-            if (body is null)
-            {
-                Status = $"プロファイル '{Selected.Name}' が見つかりません。";
-                return;
-            }
-
-            EditName = Selected.Name;
-            EditLegacyCompat = body.LegacyCompat;
-            EditSecurityCode = body.LegacySecurityCode ?? string.Empty;
-            EditSelfNameOverride = body.SelfNameOverride ?? string.Empty;
-            EditLegacyListenPort = body.LegacyListenPort;
-            EditNativeListenPort = body.NativeListenPort;
-            EditCaptureInput = body.CaptureInput;
-            EditAdvertiseMdns = body.AdvertiseMdns;
-            EditPeers.Clear();
-            foreach (var p in body.OutboundLegacyPeers)
-            {
-                EditPeers.Add(new OutboundPeerRow
-                {
-                    Host = p.Host,
-                    Port = p.Port,
-                    Compat = p.Compat ?? string.Empty,
-                    SecurityCode = p.SecurityCode ?? string.Empty,
-                    DisplayName = p.DisplayName ?? string.Empty,
-                });
-            }
-
-            EditIpMappings.Clear();
-            if (body.IpMappings is not null)
-            {
-                foreach (var (name, ip) in body.IpMappings)
-                {
-                    EditIpMappings.Add(new IpMappingRow { MachineName = name, IpAddress = ip });
-                }
-            }
-
-            Status = $"'{Selected.Name}' を読み込みました。";
+            await LoadFromServiceAsync(client);
+            SetStatus("保存済みの設定を再読込しました。", "Informational");
         }
         catch (Exception ex)
         {
-            Status = $"読み込み失敗: {ex.GetType().Name}: {ex.Message}";
+            SetStatus($"再読込失敗: {ex.GetType().Name}: {ex.Message}", "Error");
         }
     }
 
@@ -141,9 +182,11 @@ public sealed partial class ProfilesViewModel : ObservableObject
     [RelayCommand]
     private async Task SaveAsync()
     {
-        if (string.IsNullOrWhiteSpace(EditName))
+        if (!IsLoaded)
         {
-            Status = "プロファイル名を入力してください。";
+            SetStatus(
+                "保存済み設定の読み込みが完了していません。数秒お待ちください。",
+                "Warning");
             return;
         }
 
@@ -172,79 +215,49 @@ public sealed partial class ProfilesViewModel : ObservableObject
 
             await using var client = await OtakKvmServiceClient.ConnectAsync(
                 connectTimeout: TimeSpan.FromSeconds(2));
-            await client.SaveProfileAsync(EditName, body);
-            Status = $"'{EditName}' を保存しました。";
-            await RefreshAsync();
+            await client.SaveProfileAsync(_targetProfileName, body);
+
+            // Make sure the profile we just saved becomes the one the Service
+            // activates on next start. Idempotent when already active.
+            var state = await client.GetStateAsync();
+            if (state.ActiveProfile != _targetProfileName)
+            {
+                await client.SetActiveProfileAsync(_targetProfileName);
+            }
+
+            NeedsRestart = true;
+            SetStatus("設定を保存しました。反映には Service 再起動が必要です。", "Success");
         }
         catch (Exception ex)
         {
-            Status = $"保存失敗: {ex.GetType().Name}: {ex.Message}";
+            SetStatus($"保存失敗: {ex.GetType().Name}: {ex.Message}", "Error");
         }
     }
 
     [RelayCommand]
-    private async Task ActivateSelectedAsync()
-    {
-        if (Selected is null)
-        {
-            return;
-        }
-
-        try
-        {
-            await using var client = await OtakKvmServiceClient.ConnectAsync(
-                connectTimeout: TimeSpan.FromSeconds(2));
-            await client.SetActiveProfileAsync(Selected.Name);
-            Status = $"'{Selected.Name}' をアクティブに設定。Service 再起動で反映します。";
-            await RefreshAsync();
-        }
-        catch (Exception ex)
-        {
-            Status = $"アクティブ化失敗: {ex.GetType().Name}: {ex.Message}";
-        }
-    }
-
-    [RelayCommand]
-    private async Task ClearActiveAsync()
+    private async Task RestartServiceAsync()
     {
         try
         {
             await using var client = await OtakKvmServiceClient.ConnectAsync(
                 connectTimeout: TimeSpan.FromSeconds(2));
-            await client.SetActiveProfileAsync(null);
-            Status = "アクティブプロファイルをクリア。再起動で appsettings のみに戻ります。";
-            await RefreshAsync();
+            await client.RestartServiceAsync();
+            NeedsRestart = false;
+            SetStatus("Service に再起動リクエストを送信しました。", "Informational");
         }
         catch (Exception ex)
         {
-            Status = $"クリア失敗: {ex.GetType().Name}: {ex.Message}";
+            SetStatus($"再起動失敗: {ex.GetType().Name}: {ex.Message}", "Error");
         }
     }
 
-    [RelayCommand]
-    private async Task DeleteSelectedAsync()
+    private void SetStatus(string text, string severity)
     {
-        if (Selected is null)
-        {
-            return;
-        }
-
-        try
-        {
-            await using var client = await OtakKvmServiceClient.ConnectAsync(
-                connectTimeout: TimeSpan.FromSeconds(2));
-            var removed = await client.DeleteProfileAsync(Selected.Name);
-            Status = removed ? $"'{Selected.Name}' を削除。" : $"'{Selected.Name}' は存在しません。";
-            await RefreshAsync();
-        }
-        catch (Exception ex)
-        {
-            Status = $"削除失敗: {ex.GetType().Name}: {ex.Message}";
-        }
+        Status = text;
+        StatusSeverity = severity;
+        StatusVisible = true;
     }
 }
-
-public sealed record ProfileRow(string Name, bool IsActive, int PeerCount, string Compat);
 
 public sealed partial class OutboundPeerRow : ObservableObject
 {
