@@ -28,20 +28,39 @@ public sealed class LowLevelMouseHook : IDisposable
     private NativeMethods.HookProc? _callback;
     private IntPtr _hook;
     private Action<LowLevelMouseEvent>? _sink;
+    private Func<LowLevelMouseEvent, bool>? _absorbingSink;
 
     /// <summary>
-    /// Install the hook. <paramref name="sink"/> is invoked on the pump
-    /// thread for every mouse event until <see cref="Dispose"/>.
+    /// Install a non-absorbing hook. <paramref name="sink"/> is invoked on
+    /// the pump thread for every mouse event; the OS always sees the event.
     /// </summary>
     public void Install(Action<LowLevelMouseEvent> sink)
     {
         ArgumentNullException.ThrowIfNull(sink);
+        InstallCore();
+        _sink = sink;
+    }
+
+    /// <summary>
+    /// Install an absorbing hook. <paramref name="sink"/> returns
+    /// <see langword="true"/> to swallow the event (hook returns 1 to the
+    /// OS — it never reaches the foreground window) or <see langword="false"/>
+    /// to pass it on via <c>CallNextHookEx</c>.
+    /// </summary>
+    public void Install(Func<LowLevelMouseEvent, bool> sink)
+    {
+        ArgumentNullException.ThrowIfNull(sink);
+        InstallCore();
+        _absorbingSink = sink;
+    }
+
+    private void InstallCore()
+    {
         if (_hook != IntPtr.Zero)
         {
             throw new InvalidOperationException("Hook is already installed.");
         }
 
-        _sink = sink;
         _callback = HookProc;   // keep the delegate alive; GC would otherwise eat it.
 
         var moduleHandle = NativeMethods.GetModuleHandleW(null);
@@ -55,7 +74,7 @@ public sealed class LowLevelMouseHook : IDisposable
 
     private IntPtr HookProc(int nCode, IntPtr wParam, IntPtr lParam)
     {
-        if (nCode != NativeMethods.HC_ACTION || _sink is null)
+        if (nCode != NativeMethods.HC_ACTION)
         {
             return NativeMethods.CallNextHookEx(_hook, nCode, wParam, lParam);
         }
@@ -65,14 +84,26 @@ public sealed class LowLevelMouseHook : IDisposable
         var wheelDelta = (short)((data.MouseData >> 16) & 0xFFFF);
         var xButton = (data.MouseData >> 16) & 0xFFFF;
 
-        _sink(new LowLevelMouseEvent(
+        var evt = new LowLevelMouseEvent(
             WindowMessage: msg,
             X: data.X,
             Y: data.Y,
             WheelDelta: wheelDelta,
             XButton: xButton,
             Flags: data.Flags,
-            TimestampMs: data.Time));
+            TimestampMs: data.Time);
+
+        if (_absorbingSink is { } absorbing)
+        {
+            if (absorbing(evt))
+            {
+                return new IntPtr(1);
+            }
+        }
+        else
+        {
+            _sink?.Invoke(evt);
+        }
 
         return NativeMethods.CallNextHookEx(_hook, nCode, wParam, lParam);
     }

@@ -8,9 +8,11 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using OtakKvm.Bridge;
 using OtakKvm.Core;
+using OtakKvm.Core.Diagnostics;
 using OtakKvm.Input;
 using OtakKvm.Ipc;
 using OtakKvm.Ipc.JsonRpc;
+using OtakKvm.Transport.Legacy.Crypto;
 using OtakKvm.Transport.Legacy.Server;
 using OtakKvm.Transport.Legacy.Session;
 using OtakKvm.Transport.Native.Crypto;
@@ -42,6 +44,7 @@ internal sealed class KvmWorker(
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         var opts = options.Value;
+        var uptime = System.Diagnostics.Stopwatch.StartNew();
         router.SelfId = ResolveSelfId();
         var selfName = !string.IsNullOrWhiteSpace(opts.SelfNameOverride)
             ? opts.SelfNameOverride
@@ -49,6 +52,7 @@ internal sealed class KvmWorker(
         logger.LogInformation(
             "otak-kvm starting: self={SelfId} name='{Name}' nativePort={NativePort} legacyPort={LegacyPort}",
             router.SelfId, selfName, opts.NativeListenPort, opts.LegacyListenPort);
+        LogDiagnosticsSettings(opts.Diagnostics);
 
         await using var bridge = new BridgeService(router, logger);
 
@@ -181,7 +185,7 @@ internal sealed class KvmWorker(
         {
             var name = p?.GetProperty("displayName").GetString() ?? selfName;
             var inv = localPairing.CreateInvitation(name);
-            logger.LogInformation("Pairing invitation created (PIN expires {Expiry:u})", inv.ExpiresAtUtc);
+            logger.LogInformation("Pairing invitation created (expires {Expiry:u})", inv.ExpiresAtUtc);
             return Task.FromResult(new InvitationSnapshot(inv.Pin, inv.ExpiresAtUtc));
         });
         ipcServer.RegisterMethod<bool>("cancelInvite", (p, _) =>
@@ -354,6 +358,7 @@ internal sealed class KvmWorker(
                     var displayName = isSelf
                         ? selfName
                         : router.Peers.FirstOrDefault(p => p.Id == id)?.DisplayName
+                            ?? matrixStore.NameOf(id)
                             ?? $"0x{id.Value:X8}";
                     return new MatrixSlot(kvp.Key.X, kvp.Key.Y, id.Value, displayName, isSelf);
                 })
@@ -392,7 +397,10 @@ internal sealed class KvmWorker(
             // Phase A: no live switcher yet (wired when CaptureInput=true in
             // a follow-up). Accept the request but treat as informational.
             var id = p?.GetProperty("machineId").GetUInt32() ?? 0;
-            logger.LogInformation("switchActiveMachine requested → 0x{Id:X8}", id);
+            logger.LogInformation(
+                KvmLogEvents.IpcSwitchRequested,
+                "switchActiveMachine requested for {Target}; accepted but not acted on (no switcher is bound to IPC)",
+                new MachineId(id));
             return Task.FromResult(true);
         });
         ipcServer.RegisterMethod<bool>("uploadFile", async (p, innerCt) =>
@@ -452,17 +460,22 @@ internal sealed class KvmWorker(
                     continue;
                 }
 
-                var peerCompat = entry.Compat ?? opts.LegacyCompat;
-                var legacyCtx = new LegacyPeerContext(
-                    router.SelfId, selfName, peerCode, clock,
-                    peerCompat, SendKeepAlive: true);
+                var candidates = BuildLegacyCandidates(entry, opts.LegacyCompat);
+                var peerCodeLocal = peerCode!;   // capture non-null for the closure
+                LegacyPeerContext BuildContext(MwbCompat compat) =>
+                    new(router.SelfId, selfName, peerCodeLocal, clock,
+                        compat, SendKeepAlive: true);
+
                 var reconnector = new LegacyReconnector(
-                    entry.Host, entry.Port, legacyCtx,
+                    entry.Host, candidates, BuildContext,
                     async (peer, _) =>
                     {
                         try
                         {
+                            // Owned by the reconnector, which disposes it
+                            // after the drop.
                             bridge.AttachPeer(peer);
+                            EnsurePeerInMatrix(peer);
                         }
                         catch (Exception ex)
                         {
@@ -474,7 +487,8 @@ internal sealed class KvmWorker(
                 reconnector.Start();
                 reconnectors.Add(reconnector);
                 logger.LogInformation(
-                    "Legacy reconnector started for {Host}:{Port}", entry.Host, entry.Port);
+                    "Legacy reconnector started for {Host} ({Count} candidate(s))",
+                    entry.Host, candidates.Count);
             }
         }
 
@@ -512,9 +526,19 @@ internal sealed class KvmWorker(
             sendRemote: evt => _ = router.DispatchLocalAsync(evt, stoppingToken),
             parkLocalCursor: pos => OtakKvm.Input.Switching.CursorParker.SetCursorPosPx(pos.x, pos.y),
             logger: logger,
-            easyMouse: easyMouse);
+            easyMouse: easyMouse,
+            isReachable: router.HasPeer);
         switcher.HideCursorWhenRemote = opts.HideCursorWhenRemote;
         engine.AttachSwitcher(switcher);
+        engine.AttachOwnership(ownership);
+
+        var sessionLoss = new SessionLossHandler(
+            id => switcher.ReturnLocalIfUnreachable(id, OtakKvm.Input.Switching.SwitchTrigger.SessionLoss),
+            () => router.Peers,
+            EnsurePeerInMatrix,
+            logger);
+        bridge.PeerDetached += sessionLoss.OnPeerDetached;
+        router.DeliverLocal = (_, evt) => RemoteInputDelivery.Deliver(evt, router.SelfId, engine.Inject);
 
         OtakKvm.Input.Switching.ScreenSaverGuard? screenSaverGuard = null;
         if (opts.BlockScreenSaverOnOtherMachines)
@@ -528,6 +552,8 @@ internal sealed class KvmWorker(
         }
         engine.HotkeyFired += action =>
         {
+            // Action is an enum name; the key combination itself is never logged.
+            logger.LogInformation(KvmLogEvents.HotkeyFired, "Hotkey fired: {Action}", action);
             switch (action)
             {
                 case OtakKvm.Input.Hotkeys.HotkeyAction.SwitchToMachine1:
@@ -567,10 +593,33 @@ internal sealed class KvmWorker(
                     logger.LogInformation("Hotkey {Action} pushed to App", action);
                     break;
                 default:
-                    logger.LogInformation("Hotkey fired: {Action}", action);
                     break;
             }
         };
+
+        // Periodic health snapshot (EventId 9001) plus the duplicate-session
+        // warning (9004). Observes only; started after every piece it reads exists.
+        HealthReporter? healthReporter = null;
+        if (opts.Diagnostics.HealthInterval is { } healthInterval)
+        {
+            healthReporter = new HealthReporter(
+                () => HealthSnapshot.Collect(
+                    router,
+                    ownership.ActiveMachine,
+                    matrixStore.Current,
+                    matrixStore.NameOf,
+                    switcher.CommittedSwitches,
+                    switcher.RefusedAttempts,
+                    uptime.Elapsed),
+                logger,
+                healthInterval,
+                beforeSnapshot: () =>
+                {
+                    router.FlushSuppressedLogs();
+                    switcher.FlushSuppressedLogs();
+                });
+            healthReporter.Start();
+        }
 
         if (opts.CaptureInput)
         {
@@ -596,6 +645,16 @@ internal sealed class KvmWorker(
         }
 
         logger.LogInformation("otak-kvm shutting down");
+
+        if (healthReporter is not null)
+        {
+            await healthReporter.DisposeAsync().ConfigureAwait(false);
+        }
+
+        // Stop injecting and reacting to drops before the engine and the
+        // sessions are torn down underneath these callbacks.
+        router.DeliverLocal = null;
+        bridge.PeerDetached -= sessionLoss.OnPeerDetached;
 
         if (reconnectors.Count > 0)
         {
@@ -635,6 +694,61 @@ internal sealed class KvmWorker(
         }
 
         nativeCert?.Dispose();
+    }
+
+    /// <summary>
+    /// Build the list of (port, compat) pairs to probe for a given outbound
+    /// peer. The first entry is the user's declared port + compat; if the
+    /// user left compat blank, the opposite variant is tried at the same
+    /// port too. When the port is one of MWB's two well-known defaults we
+    /// also probe the other default — covers the common case where a user
+    /// types in a host and expects us to figure the rest out.
+    /// </summary>
+    private static IReadOnlyList<LegacyConnectionCandidate> BuildLegacyCandidates(
+        LegacyOutboundPeer entry, MwbCompat defaultCompat)
+    {
+        const int GarageDefaultPort = 15101;
+        const int PowerToysDefaultPort = 15100;
+
+        var preferredCompat = entry.Compat ?? defaultCompat;
+        var oppositeCompat = preferredCompat == MwbCompat.Garage
+            ? MwbCompat.PowerToys
+            : MwbCompat.Garage;
+
+        var ports = new List<int> { entry.Port };
+        var wellKnown = new[] { GarageDefaultPort, PowerToysDefaultPort };
+        if (wellKnown.Contains(entry.Port))
+        {
+            foreach (var alt in wellKnown)
+            {
+                if (alt != entry.Port)
+                {
+                    ports.Add(alt);
+                }
+            }
+        }
+
+        var compatsToTry = entry.Compat is null
+            ? new[] { preferredCompat, oppositeCompat }
+            : new[] { preferredCompat };
+
+        // Dedup (port, compat) pairs while preserving insertion order so
+        // the user-declared combo stays first.
+        var seen = new HashSet<LegacyConnectionCandidate>();
+        var list = new List<LegacyConnectionCandidate>();
+        foreach (var port in ports)
+        {
+            foreach (var compat in compatsToTry)
+            {
+                var cand = new LegacyConnectionCandidate(port, compat);
+                if (seen.Add(cand))
+                {
+                    list.Add(cand);
+                }
+            }
+        }
+
+        return list;
     }
 
     private static async Task<IPAddress> ResolveHostAsync(string host)
@@ -713,7 +827,10 @@ internal sealed class KvmWorker(
             {
                 try
                 {
-                    bridge.AttachPeer(peer);
+                    // Inbound sessions have no other owner: the bridge
+                    // disposes them once they leave the router.
+                    bridge.AttachPeer(peer, disposeOnDetach: true);
+                    EnsurePeerInMatrix(peer);
                 }
                 catch (Exception ex)
                 {
@@ -723,6 +840,54 @@ internal sealed class KvmWorker(
             }
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+    }
+
+    /// <summary>
+    /// Auto-populate the machine matrix so edge-cross works out of the box.
+    /// Placement rules live in <see cref="MatrixStore.EnsurePeer"/>; MWB
+    /// peers get a fresh MachineId every handshake, so the store matches
+    /// them by display name and recycles slots of dead, nameless ids
+    /// instead of piling up ghosts.
+    /// </summary>
+    private void EnsurePeerInMatrix(IPeer peer)
+    {
+        var placement = matrixStore.EnsurePeer(router.SelfId, peer.Id, peer.DisplayName, router.HasPeer);
+        var level = placement.Kind switch
+        {
+            PeerPlacementKind.Ignored or PeerPlacementKind.AlreadyPresent => LogLevel.Debug,
+            PeerPlacementKind.NoRoom => LogLevel.Warning,
+            _ => LogLevel.Information,
+        };
+        logger.Log(
+            level,
+            KvmLogEvents.MatrixPlacement,
+            "Matrix placement for {PeerId} '{Name}': {Placement} slot=({SlotX},{SlotY}) replaced={Replaced}",
+            peer.Id,
+            peer.DisplayName,
+            placement.Kind,
+            placement.X,
+            placement.Y,
+            placement.Replaced);
+    }
+
+    /// <summary>
+    /// One line at startup stating what the diagnostics settings resolved to,
+    /// so a log reader knows whether a missing file is configuration.
+    /// </summary>
+    private void LogDiagnosticsSettings(DiagnosticsOptions diagnostics)
+    {
+        logger.Log(
+            diagnostics.MinimumLevelIsValid ? LogLevel.Information : LogLevel.Warning,
+            KvmLogEvents.DiagnosticsConfigured,
+            "Diagnostics: enabled={Enabled} directory={Directory} minimumLevel={MinimumLevel} minimumLevelValid={MinimumLevelValid} "
+            + "healthIntervalSeconds={HealthIntervalSeconds} retainedFileCount={RetainedFileCount} maxFileSizeMegabytes={MaxFileSizeMegabytes}",
+            diagnostics.Enabled,
+            DiagnosticsLogging.DefaultLogDirectory,
+            diagnostics.EffectiveMinimumLevel,
+            diagnostics.MinimumLevelIsValid,
+            diagnostics.HealthIntervalSeconds,
+            diagnostics.RetainedFileCount,
+            diagnostics.MaxFileSizeMegabytes);
     }
 
     private async Task DrainCapturedAsync(InputEngine engine, CancellationToken ct)

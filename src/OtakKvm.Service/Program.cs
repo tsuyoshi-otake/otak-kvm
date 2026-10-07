@@ -5,10 +5,7 @@ using OtakKvm.Core;
 using OtakKvm.Service;
 using Serilog;
 
-var logDir = Path.Combine(
-    Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
-    "otak-kvm",
-    "logs");
+var logDir = DiagnosticsLogging.DefaultLogDirectory;
 Directory.CreateDirectory(logDir);
 
 Log.Logger = new LoggerConfiguration()
@@ -28,6 +25,19 @@ try
     {
         options.ServiceName = "otak-kvm";
     });
+
+    // Diagnostics settings come from appsettings / environment only (read before
+    // the active profile is layered on). The bootstrap logger above is replaced
+    // by the full pipeline (console, service-*.log and, when enabled, diag-*.jsonl)
+    // before anything else logs. AddSerilog() routes MEL through Log.Logger and
+    // bypasses the "Logging:LogLevel" filters, so only the Serilog levels matter.
+    var diagnostics = builder.Configuration
+        .GetSection(DiagnosticsOptions.SectionPath)
+        .Get<DiagnosticsOptions>() ?? new DiagnosticsOptions();
+    await Log.CloseAndFlushAsync();
+    Log.Logger = DiagnosticsLogging
+        .Configure(new LoggerConfiguration(), logDir, diagnostics)
+        .CreateLogger();
 
     builder.Logging.ClearProviders();
     builder.Services.AddSerilog();

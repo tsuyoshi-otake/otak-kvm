@@ -3,6 +3,7 @@ using System.Threading.Channels;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using OtakKvm.Core;
+using OtakKvm.Core.Diagnostics;
 using OtakKvm.Transport.Legacy.Bridge;
 using OtakKvm.Transport.Legacy.Clipboard;
 using OtakKvm.Transport.Legacy.Crypto;
@@ -55,6 +56,9 @@ public sealed class LegacyPeer : IPeer
     private PeerState _state = PeerState.Discovered;
     private int _outgoingSeq;
     private readonly SemaphoreSlim _writeGate = new(1, 1);
+    private Task? _disposeTask;
+
+    private static readonly TimeSpan PumpShutdownTimeout = TimeSpan.FromSeconds(2);
 
     /// <summary>
     /// Send a Heartbeat every <see cref="KeepAliveInterval"/> so MWB does
@@ -72,12 +76,15 @@ public sealed class LegacyPeer : IPeer
         MachineId remoteId,
         string remoteName,
         LegacyPeerContext context,
+        PeerDirection direction,
         ILogger? logger)
     {
         _tcp = tcp;
         _cipher = cipher;
         _context = context;
         _logger = logger ?? NullLogger.Instance;
+        Direction = direction;
+        RemoteEndpoint = TryFormatRemoteEndpoint(tcp);
 
         // CryptoStream state from the handshake must be preserved — CBC
         // chaining depends on it. Do not create fresh wrappers here.
@@ -107,6 +114,10 @@ public sealed class LegacyPeer : IPeer
 
     public string DisplayName { get; }
 
+    public string? RemoteEndpoint { get; }
+
+    public PeerDirection Direction { get; }
+
     public PeerKind Kind => PeerKind.Legacy;
 
     public PeerState State
@@ -119,7 +130,11 @@ public sealed class LegacyPeer : IPeer
                 return;
             }
 
+            var previous = _state;
             _state = value;
+            _logger.LogDebug(
+                KvmLogEvents.PeerStateChanged,
+                "Peer {PeerId} ({Kind}) state {From} -> {To}", Id, PeerKind.Legacy, previous, value);
             StateChanged?.Invoke(this, value);
 
             // Terminal state — let anything awaiting Incoming.Completion
@@ -231,7 +246,7 @@ public sealed class LegacyPeer : IPeer
 
             var peer = new LegacyPeer(
                 tcp, cipher, encStream, decStream, magic,
-                result.RemoteId, result.RemoteName ?? host, context, logger);
+                result.RemoteId, result.RemoteName ?? host, context, PeerDirection.Outbound, logger);
             peer.Start();
             return peer;
         }
@@ -264,9 +279,22 @@ public sealed class LegacyPeer : IPeer
         ArgumentNullException.ThrowIfNull(context);
 
         var peer = new LegacyPeer(
-            tcp, cipher, encryptStream, decryptStream, magic, remoteId, remoteName, context, logger);
+            tcp, cipher, encryptStream, decryptStream, magic, remoteId, remoteName, context, PeerDirection.Inbound, logger);
         peer.Start();
         return peer;
+    }
+
+    private static string? TryFormatRemoteEndpoint(TcpClient tcp)
+    {
+        try
+        {
+            return EndpointText.Format(tcp.Client?.RemoteEndPoint);
+        }
+        catch (Exception ex) when (ex is ObjectDisposedException or System.Net.Sockets.SocketException)
+        {
+            // Diagnostics only: a socket that died before the first read has no endpoint.
+            return null;
+        }
     }
 
     private void Start()
@@ -299,7 +327,10 @@ public sealed class LegacyPeer : IPeer
         }
         catch (Exception ex)
         {
-            _logger.LogDebug(ex, "Legacy keep-alive pump for peer {Id} stopped", Id);
+            _logger.LogWarning(
+                KvmLogEvents.PumpFailed,
+                ex, "Peer {PeerId} ({Kind}) {Pump} pump failed ({Reason})",
+                Id, PeerKind.Legacy, "KeepAlive", "Exception");
         }
     }
 
@@ -333,7 +364,10 @@ public sealed class LegacyPeer : IPeer
         }
         catch (Exception ex)
         {
-            _logger.LogDebug(ex, "Legacy peer {Id} failed to send {Type}", Id, type);
+            _logger.LogDebug(
+                KvmLogEvents.ControlPacketSendFailed,
+                ex, "Peer {PeerId} ({Kind}) failed to send control packet {PacketType}",
+                Id, PeerKind.Legacy, type);
         }
     }
 
@@ -351,14 +385,19 @@ public sealed class LegacyPeer : IPeer
                 {
                     case FrameReadOutcome.EndOfStream:
                     case FrameReadOutcome.TruncatedFrame:
-                        _logger.LogInformation("Legacy peer {Id} stream ended", Id);
+                        _logger.LogInformation(
+                            KvmLogEvents.PumpEnded,
+                            "Peer {PeerId} ({Kind}) {Pump} pump ended: {Reason}",
+                            Id, PeerKind.Legacy, "Read", "StreamEnded");
                         return;
                     case FrameReadOutcome.InvalidMagic:
                     case FrameReadOutcome.InvalidChecksum:
                         if (errors.MarkInvalidPacket())
                         {
                             _logger.LogWarning(
-                                "Legacy peer {Id} hit invalid-packet threshold; closing", Id);
+                                KvmLogEvents.PumpFailed,
+                                "Peer {PeerId} ({Kind}) {Pump} pump gave up ({Reason}); closing",
+                                Id, PeerKind.Legacy, "Read", "InvalidPacketThreshold");
                             return;
                         }
 
@@ -386,8 +425,13 @@ public sealed class LegacyPeer : IPeer
                 var evt = LegacyEventConverter.ToInputEvent(frame.Packet, ts);
                 if (evt is null)
                 {
-                    _logger.LogTrace(
-                        "Legacy peer {Id} dropped unsupported packet type {Type}", Id, frame.Packet.Type);
+                    if (_logger.IsEnabled(LogLevel.Trace))
+                    {
+                        _logger.LogTrace(
+                            "Legacy peer {PeerId} dropped unsupported packet type {PacketType}",
+                            Id, frame.Packet.Type);
+                    }
+
                     continue;
                 }
 
@@ -400,7 +444,10 @@ public sealed class LegacyPeer : IPeer
         }
         catch (Exception ex)
         {
-            _logger.LogWarning(ex, "Legacy read pump for peer {Id} failed", Id);
+            _logger.LogWarning(
+                KvmLogEvents.PumpFailed,
+                ex, "Peer {PeerId} ({Kind}) {Pump} pump failed ({Reason})",
+                Id, PeerKind.Legacy, "Read", "Exception");
         }
         finally
         {
@@ -455,61 +502,115 @@ public sealed class LegacyPeer : IPeer
         }
         catch (Exception ex)
         {
-            _logger.LogWarning(ex, "Legacy write pump for peer {Id} failed", Id);
+            _logger.LogWarning(
+                KvmLogEvents.PumpFailed,
+                ex, "Peer {PeerId} ({Kind}) {Pump} pump failed ({Reason})",
+                Id, PeerKind.Legacy, "Write", "Exception");
             State = PeerState.Lost;
         }
     }
 
-    public async ValueTask DisposeAsync()
+    /// <summary>
+    /// Idempotent, best-effort teardown. Safe to call concurrently (the
+    /// reconnector's drop detector and its <c>finally</c> can race) and
+    /// safe to call on a socket that was reset by the remote end: every
+    /// step swallows its own failure so callers always regain control.
+    /// </summary>
+    public ValueTask DisposeAsync()
     {
-        if (!_cts.IsCancellationRequested)
+        var mine = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var existing = Interlocked.CompareExchange(ref _disposeTask, mine.Task, null);
+        if (existing is not null)
         {
-            _cts.Cancel();
+            return new ValueTask(existing);
         }
 
-        _outgoing.Writer.TryComplete();
+        _ = DisposeCoreAsync(mine);
+        return new ValueTask(mine.Task);
+    }
 
-        if (_readPump is not null)
+    private async Task DisposeCoreAsync(TaskCompletionSource done)
+    {
+        try
         {
-            try
-            {
-                await _readPump.ConfigureAwait(false);
-            }
-            catch
-            {
-                // already logged
-            }
-        }
+            BestEffort("CancelPumps", () => _cts.Cancel());
+            _outgoing.Writer.TryComplete();
 
-        if (_writePump is not null)
+            // A pump wedged in a kernel read/write on a dead socket must not
+            // hold teardown hostage: give the pumps a bounded window, then
+            // close the socket to unblock them.
+            if (!await AwaitPumpsAsync(PumpShutdownTimeout).ConfigureAwait(false))
+            {
+                BestEffort("CloseSocketToUnblockPumps", () => _tcp.Dispose());
+                await AwaitPumpsAsync(PumpShutdownTimeout).ConfigureAwait(false);
+            }
+
+            // Flushing the final CBC block writes to the socket, which throws
+            // when the remote reset the connection — nothing to deliver then.
+            await BestEffortAsync("DisposeEncryptStream", () => _encryptStream.DisposeAsync()).ConfigureAwait(false);
+            await BestEffortAsync("DisposeDecryptStream", () => _decryptStream.DisposeAsync()).ConfigureAwait(false);
+            BestEffort("DisposeCipher", () => _cipher.Dispose());
+            BestEffort("DisposeSocket", () => _tcp.Dispose());
+            BestEffort("DisposeWriteGate", () => _writeGate.Dispose());
+            BestEffort("DisposeCancellation", () => _cts.Dispose());
+        }
+        finally
         {
-            try
-            {
-                await _writePump.ConfigureAwait(false);
-            }
-            catch
-            {
-                // already logged
-            }
+            done.TrySetResult();
         }
+    }
 
-        if (_keepAlivePump is not null)
+    private async Task<bool> AwaitPumpsAsync(TimeSpan timeout)
+    {
+        var pumps = new[] { _readPump, _writePump, _keepAlivePump }
+            .Where(t => t is not null)
+            .Select(t => t!)
+            .ToArray();
+        try
         {
-            try
-            {
-                await _keepAlivePump.ConfigureAwait(false);
-            }
-            catch
-            {
-                // already logged
-            }
+            await Task.WhenAll(pumps).WaitAsync(timeout).ConfigureAwait(false);
+            return true;
         }
+        catch (TimeoutException)
+        {
+            _logger.LogDebug(
+                KvmLogEvents.PeerTeardownStepFailed,
+                "Peer {PeerId} ({Kind}) teardown step {Step} timed out after {TimeoutMs} ms",
+                Id, PeerKind.Legacy, "AwaitPumps", (long)timeout.TotalMilliseconds);
+            return false;
+        }
+        catch
+        {
+            // Pump faults are already logged by the pumps themselves.
+            return true;
+        }
+    }
 
-        _writeGate.Dispose();
-        await _encryptStream.DisposeAsync().ConfigureAwait(false);
-        await _decryptStream.DisposeAsync().ConfigureAwait(false);
-        _cipher.Dispose();
-        _tcp.Dispose();
-        _cts.Dispose();
+    private void BestEffort(string stepName, Action step)
+    {
+        try
+        {
+            step();
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(
+                KvmLogEvents.PeerTeardownStepFailed,
+                ex, "Peer {PeerId} ({Kind}) teardown step {Step} failed", Id, PeerKind.Legacy, stepName);
+        }
+    }
+
+    private async Task BestEffortAsync(string stepName, Func<ValueTask> step)
+    {
+        try
+        {
+            await step().ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(
+                KvmLogEvents.PeerTeardownStepFailed,
+                ex, "Peer {PeerId} ({Kind}) teardown step {Step} failed", Id, PeerKind.Legacy, stepName);
+        }
     }
 }

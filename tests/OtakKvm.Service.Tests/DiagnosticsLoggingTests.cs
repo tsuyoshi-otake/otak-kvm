@@ -1,0 +1,249 @@
+using System.Text.Json;
+using Microsoft.Extensions.Logging;
+using OtakKvm.Core;
+using OtakKvm.Core.Diagnostics;
+using Serilog;
+using Serilog.Extensions.Logging;
+
+namespace OtakKvm.Service.Tests;
+
+/// <summary>
+/// The real Serilog pipeline end to end: which level reaches which file, and
+/// the JSON shape <c>tools/Analyze-KvmDiag.ps1</c> reads. Driven through
+/// <see cref="SerilogLoggerFactory"/> (what <c>AddSerilog()</c> registers), so
+/// Microsoft.Extensions.Logging's own level filters do not interfere.
+/// </summary>
+public sealed class DiagnosticsLoggingTests : IDisposable
+{
+    private static readonly MachineId PeerId = new(0x0000000Au);
+    private readonly string _dir = Path.Combine(Path.GetTempPath(), "otak-kvm-tests-" + Guid.NewGuid().ToString("N"));
+
+    public DiagnosticsLoggingTests() => Directory.CreateDirectory(_dir);
+
+    public void Dispose()
+    {
+        try
+        {
+            Directory.Delete(_dir, recursive: true);
+        }
+        catch
+        {
+            // best-effort cleanup
+        }
+    }
+
+    private void Run(DiagnosticsOptions options, Action<ILoggerFactory> write)
+    {
+        var serilog = DiagnosticsLogging.Configure(new LoggerConfiguration(), _dir, options).CreateLogger();
+        try
+        {
+            using var factory = new SerilogLoggerFactory(serilog);
+            write(factory);
+        }
+        finally
+        {
+            serilog.Dispose();
+        }
+    }
+
+    private string[] DiagFiles() => [.. Directory.EnumerateFiles(_dir, "diag-*.jsonl")];
+
+    private List<JsonElement> DiagEvents() =>
+    [
+        .. DiagFiles()
+            .SelectMany(f => File.ReadAllLines(f))
+            .Where(l => l.Length > 0)
+            .Select(ParseLine),
+    ];
+
+    private string MainLog() =>
+        string.Concat(Directory.EnumerateFiles(_dir, "service-*.log").Select(f => File.ReadAllText(f)));
+
+    private static JsonElement ParseLine(string line)
+    {
+        using var doc = JsonDocument.Parse(line);
+        return doc.RootElement.Clone();
+    }
+
+    // The analyzer reads "Level" from every line, so a missing one must fail the test.
+    private static string LevelOf(JsonElement e) => e.GetProperty("Level").GetString()!;
+
+    private static int IdOf(JsonElement e) =>
+        e.GetProperty("Properties").TryGetProperty("EventId", out var id) ? id.GetProperty("Id").GetInt32() : 0;
+
+    private static JsonElement Props(JsonElement e) => e.GetProperty("Properties");
+
+    [Fact]
+    public void DebugLine_ReachesTheDiagFileButNeitherTheMainLogNorTheConsoleFloor()
+    {
+        Run(new DiagnosticsOptions(), factory =>
+            factory.CreateLogger("OtakKvm.Test").LogDebug(KvmLogEvents.PeerAttached, "Marker-debug {PeerId}", PeerId));
+
+        var evt = DiagEvents().ShouldHaveSingleItem();
+        LevelOf(evt).ShouldBe("Debug");
+        evt.GetProperty("RenderedMessage").GetString().ShouldBe("Marker-debug \"0x0000000A\"");
+        IdOf(evt).ShouldBe(KvmLogEvents.PeerAttached.Id);
+        Props(evt).GetProperty("EventId").GetProperty("Name").GetString().ShouldBe(nameof(KvmLogEvents.PeerAttached));
+        Props(evt).GetProperty("PeerId").GetString().ShouldBe("0x0000000A");
+        MainLog().ShouldNotContain("Marker-debug");
+    }
+
+    [Fact]
+    public void InformationLine_GoesToBothFiles()
+    {
+        Run(new DiagnosticsOptions(), factory =>
+            factory.CreateLogger("OtakKvm.Test").LogInformation(KvmLogEvents.PeerRegistered, "Marker-info {PeerId}", PeerId));
+
+        DiagEvents().ShouldHaveSingleItem();
+        MainLog().ShouldContain("Marker-info 0x0000000A");
+    }
+
+    [Fact]
+    public void WarningWithException_CarriesTheExceptionTextInTheJson()
+    {
+        Run(new DiagnosticsOptions(), factory =>
+            factory.CreateLogger("OtakKvm.Test").LogWarning(
+                KvmLogEvents.SendFailed, new IOException("pipe broken"), "Marker-warn {PeerId}", PeerId));
+
+        var evt = DiagEvents().ShouldHaveSingleItem();
+        LevelOf(evt).ShouldBe("Warning");
+        evt.GetProperty("Exception").GetString()!.ShouldContain("pipe broken");
+        MainLog().ShouldContain("Marker-warn");
+    }
+
+    [Fact]
+    public void FrameworkCategories_AreHeldAtInformationEvenWhenTheFloorIsDebug()
+    {
+        Run(new DiagnosticsOptions(), factory =>
+        {
+            var framework = factory.CreateLogger("Microsoft.Hosting.Lifetime");
+            framework.LogDebug("Framework-debug");
+            framework.LogInformation("Framework-info");
+            var system = factory.CreateLogger("System.Net.Http.HttpClient");
+            system.LogDebug("System-debug");
+        });
+
+        var messages = DiagEvents().Select(e => e.GetProperty("RenderedMessage").GetString()).ToArray();
+        messages.ShouldBe(["Framework-info"]);
+    }
+
+    [Fact]
+    public void Disabled_WritesNoDiagFileAndKeepsTheMainLogAtInformation()
+    {
+        Run(new DiagnosticsOptions { Enabled = false }, factory =>
+        {
+            var log = factory.CreateLogger("OtakKvm.Test");
+            log.LogDebug("Marker-debug");
+            log.LogInformation("Marker-info");
+        });
+
+        DiagFiles().ShouldBeEmpty();
+        var main = MainLog();
+        main.ShouldContain("Marker-info");
+        main.ShouldNotContain("Marker-debug");
+    }
+
+    [Fact]
+    public void RaisedMinimumLevel_IsHonouredByTheDiagFileOnly()
+    {
+        Run(new DiagnosticsOptions { MinimumLevel = "Warning" }, factory =>
+        {
+            var log = factory.CreateLogger("OtakKvm.Test");
+            log.LogDebug("Marker-debug");
+            log.LogInformation("Marker-info");
+            log.LogWarning("Marker-warn");
+        });
+
+        DiagEvents().Select(e => e.GetProperty("RenderedMessage").GetString()).ShouldBe(["Marker-warn"]);
+        var main = MainLog();
+        main.ShouldContain("Marker-info");
+        main.ShouldContain("Marker-warn");
+        main.ShouldNotContain("Marker-debug");
+    }
+
+    [Fact]
+    public void VerboseMinimumLevel_AddsTraceLinesToTheDiagFileOnly()
+    {
+        Run(new DiagnosticsOptions { MinimumLevel = "Verbose" }, factory =>
+        {
+            var log = factory.CreateLogger("OtakKvm.Test");
+            log.LogTrace("Marker-trace");
+            log.LogDebug("Marker-debug");
+        });
+
+        DiagEvents().Select(e => LevelOf(e)).ShouldBe(["Verbose", "Debug"]);
+        MainLog().ShouldNotContain("Marker-trace");
+    }
+
+    [Fact]
+    public void UnknownMinimumLevel_BehavesLikeDebug()
+    {
+        Run(new DiagnosticsOptions { MinimumLevel = "chatty" }, factory =>
+            factory.CreateLogger("OtakKvm.Test").LogDebug("Marker-debug"));
+
+        DiagEvents().ShouldHaveSingleItem();
+    }
+
+    [Fact]
+    public void HealthLines_AreStructuredSoScriptsCanReadPeersMatrixAndSessions()
+    {
+        Run(new DiagnosticsOptions(), factory =>
+        {
+            var snapshot = new HealthSnapshot(
+                new MachineId(0xA0000001u),
+                new MachineId(0xA0000001u),
+                TimeSpan.FromSeconds(61),
+                [
+                    new PeerHealth("0x0000000A", "pc-b", PeerKind.Legacy, PeerState.Connected, PeerDirection.Inbound, "10.0.0.2:51234"),
+                    new PeerHealth("0x0000000B", "pc-b", PeerKind.Legacy, PeerState.Degraded, PeerDirection.Outbound, null),
+                ],
+                [new MatrixSlotHealth(1, 0, "0x0000000A", "pc-b")],
+                new RouterCounters(1, 2, 3, 4, 5, 6, 7, 8),
+                CommittedSwitches: 9,
+                RefusedSwitchAttempts: 10);
+            new HealthReporter(() => snapshot, factory.CreateLogger<HealthReporter>(), TimeSpan.FromHours(1)).Report();
+        });
+
+        var events = DiagEvents();
+        var health = events.Single(e => IdOf(e) == KvmLogEvents.HealthSnapshot.Id);
+        LevelOf(health).ShouldBe("Information");
+        var p = Props(health);
+        p.GetProperty("UptimeSeconds").GetInt64().ShouldBe(61);
+        p.GetProperty("SelfId").GetString().ShouldBe("0xA0000001");
+        p.GetProperty("PeerCount").GetInt32().ShouldBe(2);
+        p.GetProperty("RoutedOut").GetInt64().ShouldBe(3);
+        p.GetProperty("SendFailures").GetInt64().ShouldBe(8);
+        p.GetProperty("CommittedSwitches").GetInt64().ShouldBe(9);
+        var peers = p.GetProperty("Peers");
+        peers.GetArrayLength().ShouldBe(2);
+        peers[0].GetProperty("Id").GetString().ShouldBe("0x0000000A");
+        peers[0].GetProperty("Name").GetString().ShouldBe("pc-b");
+        peers[0].GetProperty("State").GetString().ShouldBe("Connected");
+        peers[0].GetProperty("Direction").GetString().ShouldBe("Inbound");
+        peers[0].GetProperty("Endpoint").GetString().ShouldBe("10.0.0.2:51234");
+        p.GetProperty("Matrix")[0].GetProperty("Name").GetString().ShouldBe("pc-b");
+
+        var duplicate = events.Single(e => IdOf(e) == KvmLogEvents.DuplicatePeerSessions.Id);
+        LevelOf(duplicate).ShouldBe("Warning");
+        Props(duplicate).GetProperty("Name").GetString().ShouldBe("pc-b");
+        Props(duplicate).GetProperty("SessionCount").GetInt32().ShouldBe(2);
+        Props(duplicate).GetProperty("Sessions").GetArrayLength().ShouldBe(2);
+        Props(duplicate).GetProperty("Sessions")[1].GetProperty("State").GetString().ShouldBe("Degraded");
+    }
+
+    [Fact]
+    public void EveryDiagLine_IsOneSelfContainedJsonObject()
+    {
+        Run(new DiagnosticsOptions(), factory =>
+        {
+            var log = factory.CreateLogger("OtakKvm.Test");
+            log.LogDebug("first {A}", 1);
+            log.LogWarning(new InvalidOperationException("multi\nline"), "second {B}", "x\ny");
+        });
+
+        var lines = DiagFiles().SelectMany(f => File.ReadAllLines(f)).Where(l => l.Length > 0).ToArray();
+        lines.Length.ShouldBe(2);
+        lines.ShouldAllBe(l => l.StartsWith('{') && l.EndsWith('}'));
+        lines.Select(l => ParseLine(l).GetProperty("Timestamp").GetString()).ShouldAllBe(t => !string.IsNullOrEmpty(t));
+    }
+}

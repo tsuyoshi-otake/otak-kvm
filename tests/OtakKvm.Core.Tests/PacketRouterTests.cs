@@ -80,6 +80,92 @@ public class PacketRouterTests
         DeltaY = 2,
     };
 
+    [Fact]
+    public void RemovePeer_ByInstance_DoesNotEvictNewerPeerWithSameId()
+    {
+        using var router = new PacketRouter();
+        var old = new FakePeer(new MachineId(0x10u));
+        var fresh = new FakePeer(new MachineId(0x10u));
+        router.AddPeer(old);
+        router.RemovePeer(old).ShouldBeTrue();
+        router.AddPeer(fresh);
+
+        router.RemovePeer(old).ShouldBeFalse();
+        router.HasPeer(fresh.Id).ShouldBeTrue();
+        router.Peers.ShouldHaveSingleItem().ShouldBeSameAs(fresh);
+    }
+
+    [Fact]
+    public async Task DispatchRemote_AddressedToSelf_IsDeliveredLocallyAndNotForwarded()
+    {
+        using var router = new PacketRouter();
+        router.SelfId = new MachineId(1);
+        var a = new FakePeer(new MachineId(2));
+        var b = new FakePeer(new MachineId(3));
+        router.AddPeer(a);
+        router.AddPeer(b);
+        var delivered = new List<(IPeer Source, InputEvent Evt)>();
+        router.DeliverLocal = (source, evt) => delivered.Add((source, evt));
+
+        var evt = MakeMove(a.Id, router.SelfId, 7);
+        await router.DispatchRemoteAsync(a, evt, CancellationToken.None);
+
+        delivered.ShouldHaveSingleItem().ShouldBe((a, (InputEvent)evt));
+        b.Sent.ShouldBeEmpty();
+    }
+
+    [Fact]
+    public async Task DispatchRemote_Broadcast_IsDeliveredLocallyAndForwarded()
+    {
+        using var router = new PacketRouter();
+        router.SelfId = new MachineId(1);
+        var a = new FakePeer(new MachineId(2));
+        var b = new FakePeer(new MachineId(3));
+        router.AddPeer(a);
+        router.AddPeer(b);
+        var delivered = 0;
+        router.DeliverLocal = (_, _) => delivered++;
+
+        await router.DispatchRemoteAsync(a, MakeMove(a.Id, MachineId.None, 8), CancellationToken.None);
+
+        delivered.ShouldBe(1);
+        b.Sent.Count.ShouldBe(1);
+    }
+
+    [Fact]
+    public async Task DispatchRemote_ForAnotherPeer_IsNotDeliveredLocally()
+    {
+        using var router = new PacketRouter();
+        router.SelfId = new MachineId(1);
+        var a = new FakePeer(new MachineId(2));
+        var b = new FakePeer(new MachineId(3));
+        router.AddPeer(a);
+        router.AddPeer(b);
+        var delivered = 0;
+        router.DeliverLocal = (_, _) => delivered++;
+
+        await router.DispatchRemoteAsync(a, MakeMove(a.Id, b.Id, 9), CancellationToken.None);
+
+        delivered.ShouldBe(0);
+        b.Sent.Count.ShouldBe(1);
+    }
+
+    [Fact]
+    public async Task DispatchRemote_ThrowingLocalSink_StillForwardsAndDoesNotThrow()
+    {
+        using var router = new PacketRouter();
+        router.SelfId = new MachineId(1);
+        var a = new FakePeer(new MachineId(2));
+        var b = new FakePeer(new MachineId(3));
+        router.AddPeer(a);
+        router.AddPeer(b);
+        router.DeliverLocal = (_, _) => throw new InvalidOperationException("injector down");
+
+        await Should.NotThrowAsync(async () =>
+            await router.DispatchRemoteAsync(a, MakeMove(a.Id, MachineId.None, 10), CancellationToken.None));
+        b.Sent.Count.ShouldBe(1);
+    }
+
     private sealed class FakePeer : IPeer
     {
         private readonly Channel<InputEvent> _in = Channel.CreateUnbounded<InputEvent>();

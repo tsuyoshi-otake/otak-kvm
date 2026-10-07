@@ -1,0 +1,171 @@
+using Microsoft.Extensions.Logging;
+
+namespace OtakKvm.Core.Diagnostics;
+
+/// <summary>
+/// Stable <see cref="EventId"/> catalogue for every diagnostic log point.
+/// Ids are an external contract: the diagnostics file (<c>diag-*.jsonl</c>)
+/// is analysed by id (see <c>tools/Analyze-KvmDiag.ps1</c> and
+/// <c>docs/LOGGING.md</c>), so an id is never renumbered or reused - retire
+/// it instead. A reflection test keeps ids unique, inside their range and
+/// documented.
+/// </summary>
+/// <remarks>
+/// <para>Ranges: 1xxx session lifecycle and transport, 2xxx routing,
+/// 3xxx switching / ownership / edge, 4xxx matrix, 5xxx IPC, 9xxx health.</para>
+/// <para>Log through <c>logger.LogXxx(KvmLogEvents.Foo, "template {Prop}", value)</c>
+/// with named template properties - never string interpolation - so the JSON
+/// sink carries each value as a property. The comment on every field names
+/// its level and properties; <c>docs/LOGGING.md</c> carries the same table.</para>
+/// <para>Privacy: no id may carry key codes, typed text, clipboard content,
+/// file content, security codes, PINs, keys, certificates or tokens.</para>
+/// </remarks>
+public static class KvmLogEvents
+{
+    // ---- 1xxx: session lifecycle / transport -------------------------------
+
+    /// <summary>Information. Peer registered with the bridge. PeerId, Kind, Name, Direction (Inbound | Outbound | Unknown), Endpoint (address:port, or null when unknown), DisposeOnDetach (true when the bridge owns the session).</summary>
+    public static readonly EventId PeerAttached = new(1001, nameof(PeerAttached));
+
+    /// <summary>Information. Peer left the bridge. PeerId, Reason (PumpCompleted | Explicit | Replaced | Shutdown).</summary>
+    public static readonly EventId PeerDetached = new(1003, nameof(PeerDetached));
+
+    /// <summary>Debug. Disposing a detached peer threw. PeerId, Exception.</summary>
+    public static readonly EventId PeerDisposeFailed = new(1004, nameof(PeerDisposeFailed));
+
+    /// <summary>Warning. A PeerDetached subscriber threw. PeerId, Exception.</summary>
+    public static readonly EventId PeerDetachedHandlerFailed = new(1005, nameof(PeerDetachedHandlerFailed));
+
+    /// <summary>Debug. A peer's incoming channel completed with an error. PeerId, Exception.</summary>
+    public static readonly EventId PumpEndedWithError = new(1006, nameof(PumpEndedWithError));
+
+    /// <summary>Information. Reconnect round starting. Host, Attempt (1-based round number), Candidates.</summary>
+    public static readonly EventId ReconnectAttemptStarted = new(1010, nameof(ReconnectAttemptStarted));
+
+    /// <summary>Debug. Probing one candidate. Host, Port, Compat.</summary>
+    public static readonly EventId ReconnectCandidateProbing = new(1011, nameof(ReconnectCandidateProbing));
+
+    /// <summary>Debug. One candidate did not accept. Host, Port, Compat, Exception.</summary>
+    public static readonly EventId ReconnectCandidateRejected = new(1012, nameof(ReconnectCandidateRejected));
+
+    /// <summary>Information. Connect succeeded. Host, Attempt (1-based round it connected on; 1 = first try), PeerId, Name.</summary>
+    public static readonly EventId ReconnectConnected = new(1013, nameof(ReconnectConnected));
+
+    /// <summary>Information. A connected session dropped and the loop will redial. PeerId.</summary>
+    public static readonly EventId ReconnectPeerDropped = new(1014, nameof(ReconnectPeerDropped));
+
+    /// <summary>Warning. A reconnect round failed on every candidate. Host, Attempt (failed rounds so far, this one included), Error, Exception.</summary>
+    public static readonly EventId ReconnectAttemptFailed = new(1015, nameof(ReconnectAttemptFailed));
+
+    /// <summary>Information. Sleeping before the next round. Host, Attempt (failed rounds so far; 0 after a clean session end), DelayMs.</summary>
+    public static readonly EventId ReconnectBackoff = new(1016, nameof(ReconnectBackoff));
+
+    /// <summary>Information. Backoff cut short by a network-resume notification. Host.</summary>
+    public static readonly EventId ReconnectWoken = new(1017, nameof(ReconnectWoken));
+
+    /// <summary>Information (Error when faulted). The reconnect loop ended. Host, Reason (Cancelled | Faulted).</summary>
+    public static readonly EventId ReconnectLoopStopped = new(1018, nameof(ReconnectLoopStopped));
+
+    /// <summary>Debug. Disposing the dropped peer threw. Host, PeerId, Exception.</summary>
+    public static readonly EventId ReconnectDisposeFailed = new(1019, nameof(ReconnectDisposeFailed));
+
+    /// <summary>Debug. Peer state transition. PeerId, Kind, From, To.</summary>
+    public static readonly EventId PeerStateChanged = new(1020, nameof(PeerStateChanged));
+
+    /// <summary>Information. A transport read pump ended because the remote closed the stream. PeerId, Kind, Pump (Read), Reason (StreamEnded).</summary>
+    public static readonly EventId PumpEnded = new(1021, nameof(PumpEnded));
+
+    /// <summary>Warning. A transport pump failed or gave up. PeerId, Kind, Pump (Read | Write | KeepAlive), Reason (Exception | InvalidPacketThreshold), Exception when Reason is Exception.</summary>
+    public static readonly EventId PumpFailed = new(1022, nameof(PumpFailed));
+
+    /// <summary>Debug. A best-effort teardown step failed or timed out. PeerId, Kind, Step, Exception when it threw.</summary>
+    public static readonly EventId PeerTeardownStepFailed = new(1023, nameof(PeerTeardownStepFailed));
+
+    /// <summary>Debug. A keep-alive or hello control packet could not be sent. PeerId, Kind, PacketType, Exception.</summary>
+    public static readonly EventId ControlPacketSendFailed = new(1024, nameof(ControlPacketSendFailed));
+
+    /// <summary>Warning (rate-limited per peer). Sending to a peer failed. PeerId, Type, Suppressed (failures since the last report), Exception.</summary>
+    public static readonly EventId SendFailed = new(1030, nameof(SendFailed));
+
+    /// <summary>Warning. Send failures after the last <see cref="SendFailed"/> that were never reported individually. PeerId, Suppressed, WindowSeconds.</summary>
+    public static readonly EventId SendFailuresSuppressed = new(1031, nameof(SendFailuresSuppressed));
+
+    // ---- 2xxx: routing -----------------------------------------------------
+
+    /// <summary>Information. Peer added to the router. PeerId, Kind.</summary>
+    public static readonly EventId PeerRegistered = new(2001, nameof(PeerRegistered));
+
+    /// <summary>Debug (rate-limited per Reason). Event dropped by the router. Reason (EchoGuard | UnknownTarget), Type, Origin, Target, Suppressed.</summary>
+    public static readonly EventId RoutingDrop = new(2002, nameof(RoutingDrop));
+
+    /// <summary>Debug. Routing drops after the last <see cref="RoutingDrop"/> that were never reported individually. Reason, Suppressed, WindowSeconds.</summary>
+    public static readonly EventId RoutingDropsSuppressed = new(2003, nameof(RoutingDropsSuppressed));
+
+    /// <summary>Warning (rate-limited per peer). The bridge failed to route one event from a peer. PeerId, Type, Suppressed, Exception.</summary>
+    public static readonly EventId RouteFailed = new(2004, nameof(RouteFailed));
+
+    /// <summary>Warning (rate-limited per peer). Applying a remote event locally failed. PeerId, Type, Suppressed, Exception.</summary>
+    public static readonly EventId LocalDeliveryFailed = new(2005, nameof(LocalDeliveryFailed));
+
+    /// <summary>Trace (per event, guarded by IsEnabled). Event dropped by the router. Reason, Type, Origin, Target.</summary>
+    public static readonly EventId RoutingDropTrace = new(2009, nameof(RoutingDropTrace));
+
+    // ---- 3xxx: switching / ownership / edge --------------------------------
+
+    /// <summary>Information (Warning when reverted). A switch finished. Target, Previous, Trigger (Edge | RemoteEdge | Hotkey | Api | SessionLoss | Revert | Unspecified), Result (Committed | RevertedSessionDropped).</summary>
+    public static readonly EventId SwitchDecision = new(3001, nameof(SwitchDecision));
+
+    /// <summary>Information for NoLiveSession, Debug for the other reasons (first of a streak, then at most once per window). A switch attempt did not happen. Target, Trigger, Reason (NoLiveSession | EasyMouseBlocked | NoNeighbour | NoMatrixSlot), Suppressed (refusals since the last report).</summary>
+    public static readonly EventId SwitchRefused = new(3002, nameof(SwitchRefused));
+
+    /// <summary>Same level as the matching <see cref="SwitchRefused"/>. Refusals counted but not logged before the streak ended (a switch committed, or the window elapsed). Target, Reason, Suppressed.</summary>
+    public static readonly EventId SwitchRefusalsSuppressed = new(3003, nameof(SwitchRefusalsSuppressed));
+
+    /// <summary>Information. Cursor ownership changed. From, To, Cause (the switch trigger).</summary>
+    public static readonly EventId OwnershipChanged = new(3004, nameof(OwnershipChanged));
+
+    /// <summary>Trace (guarded by IsEnabled). A switch to the already-active machine was a no-op. Target, Trigger.</summary>
+    public static readonly EventId SwitchNoChange = new(3005, nameof(SwitchNoChange));
+
+    /// <summary>Debug. A push past the remote screen's edge led to a switch. Active, Direction, Neighbour, Action (ReturnLocal | MoveOn).</summary>
+    public static readonly EventId RemoteEdgePush = new(3010, nameof(RemoteEdgePush));
+
+    /// <summary>Warning. The input owner dropped while owning input; control is returned. PeerId, Name.</summary>
+    public static readonly EventId SessionLossReturn = new(3020, nameof(SessionLossReturn));
+
+    /// <summary>Information. A global hotkey fired. Action (an enum name - never a key code).</summary>
+    public static readonly EventId HotkeyFired = new(3030, nameof(HotkeyFired));
+
+    // ---- 4xxx: matrix ------------------------------------------------------
+
+    /// <summary>Debug for Ignored and AlreadyPresent, Information for placements, Warning for NoRoom. A peer was placed in (or found in) the matrix. PeerId, Name, Placement (PeerPlacementKind name), SlotX, SlotY (-1 when not placed), Replaced (previous occupant, 0x00000000 when none).</summary>
+    public static readonly EventId MatrixPlacement = new(4001, nameof(MatrixPlacement));
+
+    /// <summary>Warning. The stored matrix file could not be read, so the service starts with an empty layout. Path, Exception.</summary>
+    public static readonly EventId MatrixFailed = new(4002, nameof(MatrixFailed));
+
+    // ---- 5xxx: IPC ---------------------------------------------------------
+
+    /// <summary>Debug. An IPC client connected. (no properties)</summary>
+    public static readonly EventId IpcClientConnected = new(5001, nameof(IpcClientConnected));
+
+    /// <summary>Debug. An IPC client disconnected. Reason (Closed | Cancelled | Failed), RemainingClients; Exception when Failed.</summary>
+    public static readonly EventId IpcClientDisconnected = new(5002, nameof(IpcClientDisconnected));
+
+    /// <summary>Information. An IPC client sent switchActiveMachine. Target. The request is accepted but not acted on (no switcher is bound to IPC), so no switch follows.</summary>
+    public static readonly EventId IpcSwitchRequested = new(5003, nameof(IpcSwitchRequested));
+
+    // ---- 9xxx: health ------------------------------------------------------
+
+    /// <summary>Information. Periodic health snapshot; counters are cumulative since start. UptimeSeconds, SelfId, ActiveMachine, PeerCount, OccupiedSlots, RoutedIn, RoutedLocal, RoutedOut, EchoDropped, UnknownTargetDropped, DeliveredLocal, DeliveryFailures, SendFailures, CommittedSwitches, RefusedSwitchAttempts, Peers[] (Id, Name, Kind, State, Direction, Endpoint), Matrix[] (X, Y, Id, Name).</summary>
+    public static readonly EventId HealthSnapshot = new(9001, nameof(HealthSnapshot));
+
+    /// <summary>Warning. Producing a health snapshot failed. Exception.</summary>
+    public static readonly EventId HealthSnapshotFailed = new(9002, nameof(HealthSnapshotFailed));
+
+    /// <summary>Information (Warning when MinimumLevel is not a known level name). Diagnostics settings in effect, logged once at startup. Enabled, Directory, MinimumLevel, MinimumLevelValid, HealthIntervalSeconds, RetainedFileCount, MaxFileSizeMegabytes.</summary>
+    public static readonly EventId DiagnosticsConfigured = new(9003, nameof(DiagnosticsConfigured));
+
+    /// <summary>Warning (once per health snapshot while it holds). Two or more live (not Lost) sessions share one display name, compared case-insensitively - typically one machine connected both inbound and outbound under different MWB ids, so broadcast input can arrive twice. Name, SessionCount, Sessions[] (Id, Name, Kind, State, Direction, Endpoint).</summary>
+    public static readonly EventId DuplicatePeerSessions = new(9004, nameof(DuplicatePeerSessions));
+}

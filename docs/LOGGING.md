@@ -1,0 +1,293 @@
+# otak-kvm logging and diagnostics
+
+Three outputs, one pipeline (Serilog, configured in
+`src/OtakKvm.Service/DiagnosticsLogging.cs`):
+
+| Output | Level | Format | For |
+|---|---|---|---|
+| Console | Information | text | running the service in a terminal |
+| `service-*.log` | Information | text | reading by eye |
+| `diag-*.jsonl` | Debug (configurable) | one JSON object per line | scripts and "why did the cursor get stuck" analysis |
+
+Every diagnostic log point carries a stable numeric **EventId** and **named
+properties** (never string interpolation), so the JSON file can be analysed by
+id without parsing prose.
+
+## Where the files are
+
+`%ProgramData%\otak-kvm\logs\` (the service runs as LocalSystem, so this is
+`C:\ProgramData\otak-kvm\logs\` on a normal install).
+
+| File | Rolls | Kept |
+|---|---|---|
+| `service-YYYYMMDD.log` | daily | 7 files |
+| `diag-YYYYMMDD.jsonl`, `diag-YYYYMMDD_001.jsonl`, ... | daily and at `MaxFileSizeMegabytes` | `RetainedFileCount` files |
+
+The files are opened shared, so they can be read while the service runs.
+
+## Turning it on, off and up
+
+Settings live under `OtakKvm:Diagnostics` in
+`src/OtakKvm.Service/appsettings.json` (next to the service executable once
+installed). They are read once at startup, from `appsettings.json` and
+environment variables only (not from named profiles), so **restart the
+service** after a change.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `Enabled` | `true` | Write `diag-*.jsonl`. `false` leaves console and `service-*.log` exactly as before (the health snapshot is still logged at Information). |
+| `MinimumLevel` | `Debug` | Lowest level written to `diag-*.jsonl`: `Verbose`, `Debug`, `Information`, `Warning`, `Error` (case-insensitive). An unknown name falls back to `Debug` and 9003 is logged as a Warning. `Verbose` adds the guarded per-event Trace lines (2009, 3005): a lot of output, use it for a short capture only. |
+| `HealthIntervalSeconds` | `60` | Seconds between health snapshots (9001). `0` or less turns them off. |
+| `RetainedFileCount` | `7` | Diagnostics files kept. |
+| `MaxFileSizeMegabytes` | `20` | Size at which a diagnostics file rolls to a new part. |
+
+Environment variables use the double-underscore form and win over the file,
+for example `OtakKvm__Diagnostics__MinimumLevel=Verbose`. For the Windows
+Service set them machine-wide and restart the service.
+
+`MinimumLevel` only affects `diag-*.jsonl`. The console and `service-*.log`
+stay at Information. Categories starting with `Microsoft` and `System` are held
+at Information everywhere so the Debug floor only exposes otak-kvm's own code.
+
+The settings in effect are logged once at startup as event 9003.
+
+## Reading one line
+
+```json
+{"Timestamp":"2026-10-07T22:54:02.3011841+09:00","Level":"Information",
+ "RenderedMessage":"Cursor ownership \"0xA0000001\" -> \"0xBBBB0001\" (Hotkey)",
+ "Properties":{"From":"0xA0000001","To":"0xBBBB0001","Cause":"Hotkey",
+  "EventId":{"Id":3004,"Name":"OwnershipChanged"},
+  "SourceContext":"OtakKvm.Input.Switching.MachineSwitcher"}}
+```
+
+(wrapped here; the file has one object per line)
+
+* `Properties.EventId.Id` is the key to filter on; `Name` is the same id in words.
+* Machine ids are hex strings (`0xA0000001`), enums are names, `Exception` (when
+  present) is one top-level string with the stack trace.
+* `RenderedMessage` is the human sentence. Serilog quotes string values in it;
+  use `Properties.*` for exact values.
+* Structured collections (`Peers`, `Matrix`, `Sessions` in 9001 / 9004) are
+  arrays of objects.
+* Timestamps carry the local UTC offset. Compare them as instants, not as text.
+
+## Rate limiting: what "suppressed" means
+
+Failures that can repeat per input event (send failures, routing failures,
+routing drops, switch refusals) are logged by a small per-key limiter
+(`LogRateLimiter`, window `PacketRouter.DefaultLogWindow` = 30 s):
+
+1. The first occurrence of a key is logged immediately with `Suppressed = 0`.
+2. Further occurrences inside the window are only counted.
+3. The first occurrence after the window is logged with `Suppressed` = the
+   count swallowed since the previous report.
+4. Where a summary event exists, a count that never gets a next occurrence is
+   reported by it: at the latest at the next health snapshot after the window
+   elapsed, immediately when the peer detaches or the switch streak ends.
+
+So the **true number of occurrences** is
+`count(main event) + sum(main event.Suppressed) + sum(summary event.Suppressed)`
+for the same key. The analyzer does exactly this.
+
+| Main event | Summary event | Key |
+|---|---|---|
+| 1030 SendFailed | 1031 SendFailuresSuppressed | PeerId |
+| 2002 RoutingDrop | 2003 RoutingDropsSuppressed | Reason |
+| 3002 SwitchRefused | 3003 SwitchRefusalsSuppressed | Target + Reason |
+| 2004 RouteFailed | none | PeerId |
+| 2005 LocalDeliveryFailed | none | PeerId |
+
+2004 and 2005 have no summary event: failures after the last logged line are
+not reported individually. For 2005 the cumulative `DeliveryFailures` counter
+in every 9001 snapshot is the exact total; 2004 has no counter, so treat its
+`Suppressed` values as a lower bound.
+
+## Health snapshot (9001) and duplicate sessions (9004)
+
+Every `HealthIntervalSeconds` (and once at start) event 9001 records, at
+Information: uptime, self id, active (cursor-owning) machine, peer count,
+occupied matrix slots, cumulative counters (`RoutedIn`, `RoutedLocal`,
+`RoutedOut`, `EchoDropped`, `UnknownTargetDropped`, `DeliveredLocal`,
+`DeliveryFailures`, `SendFailures`, `CommittedSwitches`, `RefusedSwitchAttempts`),
+the peer list (`Peers[]`: Id, Name, Kind, State, Direction, Endpoint) and the
+matrix (`Matrix[]`: X, Y, Id, Name). Counters are cumulative since service
+start, so look at differences between snapshots.
+
+MWB peers present a new MachineId on every handshake, so one physical machine
+can hold two live sessions (for example one accepted inbound and one dialled
+outbound) under different ids, and broadcast input can then be delivered twice.
+When two or more sessions that are not `Lost` share a display name
+(case-insensitive), the snapshot also logs **9004 DuplicatePeerSessions** at
+Warning, once per snapshot while it holds, listing both sessions with their
+Direction and Endpoint. The attach event (1001) carries the same Direction and
+Endpoint, so the two sessions can be traced back to their origin.
+
+## EventId table
+
+Ids are an external contract: never renumbered, never reused (retire instead).
+`tests/OtakKvm.Core.Tests/KvmLogEventsTests.cs` keeps this table, the code
+(`src/OtakKvm.Core/Diagnostics/KvmLogEvents.cs`) and the ranges in sync.
+Ranges: 1xxx session and transport, 2xxx routing, 3xxx switching / ownership /
+edge, 4xxx matrix, 5xxx IPC, 9xxx health.
+
+The Exception property, when listed, is the top-level `Exception` string.
+
+### 1xxx session lifecycle and transport
+
+| Id | Name | Level | Meaning | Properties |
+|---|---|---|---|---|
+| 1001 | PeerAttached | Information | Peer registered with the bridge. | PeerId, Kind, Name, Direction (Inbound / Outbound / Unknown), Endpoint (address:port or null), DisposeOnDetach (true when the bridge owns the session) |
+| 1003 | PeerDetached | Information | Peer left the bridge. | PeerId, Reason (PumpCompleted / Explicit / Replaced / Shutdown) |
+| 1004 | PeerDisposeFailed | Debug | Disposing a detached peer threw. | PeerId, Exception |
+| 1005 | PeerDetachedHandlerFailed | Warning | A PeerDetached subscriber threw. | PeerId, Exception |
+| 1006 | PumpEndedWithError | Debug | A peer's incoming channel completed with an error. | PeerId, Exception |
+| 1010 | ReconnectAttemptStarted | Information | Reconnect round starting. | Host, Attempt (1-based round number), Candidates |
+| 1011 | ReconnectCandidateProbing | Debug | Probing one candidate endpoint. | Host, Port, Compat |
+| 1012 | ReconnectCandidateRejected | Debug | One candidate did not accept. | Host, Port, Compat, Exception |
+| 1013 | ReconnectConnected | Information | Reconnect connect succeeded. | Host, Attempt (1-based round it connected on; 1 = first try), PeerId, Name |
+| 1014 | ReconnectPeerDropped | Information | A connected session dropped and the loop will redial. | PeerId |
+| 1015 | ReconnectAttemptFailed | Warning | A reconnect round failed on every candidate (about every 30 s per offline peer once the backoff is at its ceiling). | Host, Attempt (failed rounds so far, this one included), Error, Exception (first failed round of a streak only) |
+| 1016 | ReconnectBackoff | Information | Sleeping before the next round. | Host, Attempt (failed rounds so far; 0 after a clean session end), DelayMs |
+| 1017 | ReconnectWoken | Information | Backoff cut short by a network-resume notification. | Host |
+| 1018 | ReconnectLoopStopped | Information (Error when faulted) | The reconnect loop ended. | Host, Reason (Cancelled / Faulted), Exception when Faulted |
+| 1019 | ReconnectDisposeFailed | Debug | Disposing the dropped peer threw. | Host, PeerId, Exception |
+| 1020 | PeerStateChanged | Debug | Peer state transition. | PeerId, Kind, From, To |
+| 1021 | PumpEnded | Information | A transport read pump ended because the remote closed the stream. | PeerId, Kind, Pump (Read), Reason (StreamEnded) |
+| 1022 | PumpFailed | Warning | A transport pump failed or gave up. | PeerId, Kind, Pump (Read / Write / KeepAlive), Reason (Exception / InvalidPacketThreshold), Exception when Reason is Exception |
+| 1023 | PeerTeardownStepFailed | Debug | A best-effort teardown step failed or timed out. | PeerId, Kind, Step, Exception when it threw |
+| 1024 | ControlPacketSendFailed | Debug | A keep-alive or hello control packet could not be sent. | PeerId, Kind, PacketType, Exception |
+| 1030 | SendFailed | Warning (rate-limited per peer) | Sending one event to a peer failed; that event is lost for that peer (reconnecting is the transport's job). | PeerId, Type (event type name), Suppressed, Exception |
+| 1031 | SendFailuresSuppressed | Warning | Send failures after the last 1030 that were never reported individually. | PeerId, Suppressed, WindowSeconds |
+
+### 2xxx routing
+
+| Id | Name | Level | Meaning | Properties |
+|---|---|---|---|---|
+| 2001 | PeerRegistered | Information | Peer added to the router. | PeerId, Kind |
+| 2002 | RoutingDrop | Debug (rate-limited per Reason) | Event dropped by the router. | Reason (EchoGuard / UnknownTarget), Type, Origin, Target, Suppressed |
+| 2003 | RoutingDropsSuppressed | Debug | Routing drops after the last 2002 that were never reported individually. | Reason, Suppressed, WindowSeconds |
+| 2004 | RouteFailed | Warning (rate-limited per peer) | The bridge failed to route one event from a peer. | PeerId, Type, Suppressed, Exception |
+| 2005 | LocalDeliveryFailed | Warning (rate-limited per peer) | Applying a remote event locally failed. | PeerId, Type, Suppressed, Exception |
+| 2009 | RoutingDropTrace | Trace (per event, only when the level is enabled) | Event dropped by the router. | Reason, Type, Origin, Target |
+
+### 3xxx switching, ownership and edge
+
+| Id | Name | Level | Meaning | Properties |
+|---|---|---|---|---|
+| 3001 | SwitchDecision | Information (Warning when reverted) | A switch finished. | Target, Previous, Trigger (Edge / RemoteEdge / Hotkey / Api / SessionLoss / Revert / Unspecified), Result (Committed / RevertedSessionDropped) |
+| 3002 | SwitchRefused | Information for NoLiveSession, Debug for the other reasons (first of a streak, then at most once per window) | A switch attempt did not happen. | Target (0x00000000 when the edge had no target), Trigger, Reason (NoLiveSession / EasyMouseBlocked / NoNeighbour / NoMatrixSlot), Suppressed |
+| 3003 | SwitchRefusalsSuppressed | Same level as the matching 3002 | Refusals counted but not logged before the streak ended (a switch committed, or the window elapsed). | Target, Reason, Suppressed |
+| 3004 | OwnershipChanged | Information | Cursor ownership changed. | From, To, Cause (the switch trigger) |
+| 3005 | SwitchNoChange | Trace (only when the level is enabled) | A switch to the already-active machine was a no-op. | Target, Trigger |
+| 3010 | RemoteEdgePush | Debug | A push past the remote screen's edge led to a switch. | Active, Direction, Neighbour, Action (ReturnLocal / MoveOn) |
+| 3020 | SessionLossReturn | Warning | The input owner dropped while owning input and no live session with its id remains; control was returned to the local machine. Not logged when a replacement session with the same id already owns input. | PeerId, Name |
+| 3030 | HotkeyFired | Information | A global hotkey fired. | Action (an enum name, never a key code) |
+
+### 4xxx matrix
+
+| Id | Name | Level | Meaning | Properties |
+|---|---|---|---|---|
+| 4001 | MatrixPlacement | Debug for Ignored and AlreadyPresent, Information for placements, Warning for NoRoom | A peer was placed in (or found in) the matrix. | PeerId, Name, Placement (placement kind name), SlotX, SlotY (-1 when not placed), Replaced (previous occupant, 0x00000000 when none) |
+| 4002 | MatrixFailed | Warning | The stored matrix file could not be read, so the service starts with an empty layout. | Path, Exception |
+
+### 5xxx IPC
+
+| Id | Name | Level | Meaning | Properties |
+|---|---|---|---|---|
+| 5001 | IpcClientConnected | Debug | An IPC client connected. | (none) |
+| 5002 | IpcClientDisconnected | Debug | An IPC client disconnected. | Reason (Closed / Cancelled / Failed), RemainingClients, Exception when Failed |
+| 5003 | IpcSwitchRequested | Information | An IPC client sent switchActiveMachine. The request is accepted but not acted on (no switcher is bound to IPC), so no switch follows. | Target |
+
+### 9xxx health
+
+| Id | Name | Level | Meaning | Properties |
+|---|---|---|---|---|
+| 9001 | HealthSnapshot | Information | Periodic health snapshot; counters are cumulative since start. | UptimeSeconds, SelfId, ActiveMachine, PeerCount, OccupiedSlots, RoutedIn, RoutedLocal, RoutedOut, EchoDropped, UnknownTargetDropped, DeliveredLocal, DeliveryFailures, SendFailures, CommittedSwitches, RefusedSwitchAttempts, Peers[] (Id, Name, Kind, State, Direction, Endpoint), Matrix[] (X, Y, Id, Name) |
+| 9002 | HealthSnapshotFailed | Warning | Producing a health snapshot failed (the loop keeps running). | Exception |
+| 9003 | DiagnosticsConfigured | Information (Warning when MinimumLevel is not a known level name) | Diagnostics settings in effect, logged once at startup. | Enabled, Directory, MinimumLevel, MinimumLevelValid, HealthIntervalSeconds, RetainedFileCount, MaxFileSizeMegabytes |
+| 9004 | DuplicatePeerSessions | Warning (once per health snapshot while it holds) | Two or more live (not Lost) sessions share one display name, compared case-insensitively. Typically one machine connected both inbound and outbound under different MWB ids, so broadcast input can arrive twice. | Name, SessionCount, Sessions[] (Id, Name, Kind, State, Direction, Endpoint) |
+
+## Privacy rules
+
+The diagnostics file is meant to be attached to bug reports, so what it may
+contain is fixed:
+
+* **Never logged**: key codes (virtual key or scan code), typed text, clipboard
+  text or image bytes, file contents or transferred file names, security codes,
+  pre-shared keys, PINs, private keys, certificates, tokens.
+* **Allowed**: machine display names, machine ids (hex), IP endpoints
+  (address:port), event type names (`MouseMoveEvent`), enum names (a hotkey is
+  logged as its action name, for example `SwitchToMachine2`), counters,
+  durations.
+* Exceptions are logged as text. Their messages and stack traces can contain
+  local build paths and, for socket errors, endpoint addresses; review a file
+  before sharing it outside the team.
+* Per-event logging (mouse move at about 1 kHz, every routed packet) is never at
+  Information or Debug; it exists only at Trace (2009, 3005), guarded by an
+  `IsEnabled` check, and only runs when `MinimumLevel` is `Verbose`.
+
+When adding a log point: pick an unused id in the right range, add it to
+`KvmLogEvents.cs` and to the table above in the same change, use a template with
+named properties, and keep key codes, text and secrets out of its properties.
+
+## Analysing a diagnostics file
+
+`tools/Analyze-KvmDiag.ps1` (PowerShell 7) reads the file line by line (it never
+loads a whole file) and prints a report.
+
+```powershell
+# whole log directory, oldest file first (default: %ProgramData%\otak-kvm\logs)
+pwsh -NoProfile -File tools/Analyze-KvmDiag.ps1
+
+# one file, only the last two hours
+pwsh -NoProfile -File tools/Analyze-KvmDiag.ps1 -Path C:\ProgramData\otak-kvm\logs\diag-20261007.jsonl -Since 2h
+
+# usage
+pwsh -NoProfile -File tools/Analyze-KvmDiag.ps1 -Help
+```
+
+| Parameter | Meaning |
+|---|---|
+| `-Path` | A `diag-*.jsonl` file or a directory containing them. |
+| `-Since` | Ignore lines before this point: a date-time (`2026-10-07 22:00`) or an age (`90s`, `30m`, `2h`, `1d`). |
+| `-OwnerDropWindowSeconds` | How long after the owner's session drops the cursor must be back on the local machine (default 2). |
+| `-RefusalThreshold` | Refusals of one switch (same target and reason) that count as "repeated" (default 5). |
+| `-Help` | Print the usage block. |
+
+Report sections: per-peer session timeline (attach, detach, pump end, reconnect
+rounds with reasons), switch decisions and refusal counts, ownership change
+timeline, send failures per peer, health trend, and an **Anomalies** list:
+
+| Flag | Raised when |
+|---|---|
+| OwnerDroppedWithoutReturn | The machine that owned the cursor detached (not Replaced) and no 3004 back to the local machine, 3020 or 3010 ReturnLocal followed within `-OwnerDropWindowSeconds`. |
+| ReconnectLoopFaulted | A 1018 with Reason Faulted. |
+| ReconnectLoopStoppedEarly | A 1018 with Reason Cancelled although the log continues for more than 10 s afterwards. |
+| ReconnectLoopStalled | The last event of a host is a backoff (1016) and the log ran on well past that delay without the next round (1010) or a stop (1018). |
+| RepeatedRefusals | At least `-RefusalThreshold` refusals of the same switch (true count including suppressed ones). |
+| DuplicateLiveSessions | Event 9004 was logged, or two sessions with the same name were attached at the same time per the 1001 / 1003 events. |
+
+Ad-hoc questions without the script:
+
+```powershell
+# every ownership change, one per line
+Get-Content diag-20261007.jsonl | Where-Object { $_ -like '*"Id":3004,*' } | ForEach-Object { ($_ | ConvertFrom-Json).RenderedMessage }
+
+# all warnings and errors
+Get-Content diag-20261007.jsonl | ConvertFrom-Json | Where-Object Level -in 'Warning','Error' | Select-Object Timestamp, RenderedMessage
+```
+
+(`Get-Content` and `ConvertFrom-Json` are fine for a few thousand lines; use the
+script for a full day.)
+
+### Triage by symptom
+
+| Symptom | Look at |
+|---|---|
+| Cursor stuck on a remote machine | 3004 timeline, then 1003 / 1021 / 1022 of that machine, then 3020 (did control return?) |
+| Switching does nothing | 3002 Reason: NoLiveSession (session is down), EasyMouseBlocked, NoNeighbour (no machine on that edge), NoMatrixSlot |
+| Input arrives twice on a remote machine | 9004 and the two 1001 lines (Direction, Endpoint) |
+| A peer keeps reconnecting | 1015 Error text, 1016 DelayMs, 1021 / 1022 for the previous session |
+| Input is slow or lost to one peer | 1030 / 1031 counts per peer, 1022 Pump |
+| Is the service alive and routing | 9001: `RoutedIn` / `RoutedOut` rising between snapshots |

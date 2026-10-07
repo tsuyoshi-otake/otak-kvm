@@ -170,7 +170,7 @@ public sealed class NativeQuicServer : IAsyncDisposable
                     await stream.FlushAsync(ct).ConfigureAwait(false);
 
                     var peer = QuicPeer.FromEstablishedConnection(
-                        connection, stream, peerHello.Origin, peerHello.DisplayName, _logger);
+                        connection, stream, peerHello.Origin, peerHello.DisplayName, _logger, PeerDirection.Inbound);
                     await _peers.Writer.WriteAsync(peer, ct).ConfigureAwait(false);
                     return;
 

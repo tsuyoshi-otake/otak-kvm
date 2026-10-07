@@ -88,6 +88,115 @@ public class BridgeServiceTests
         Should.Throw<InvalidOperationException>(() => bridge.AttachPeer(peer));
     }
 
+    [Fact]
+    public async Task PeerWhoseIncomingCompletes_IsAutoDetachedFromRouter()
+    {
+        using var router = new PacketRouter();
+        await using var bridge = new BridgeService(router);
+        var detached = new TaskCompletionSource<IPeer>(TaskCreationOptions.RunContinuationsAsynchronously);
+        bridge.PeerDetached += p => detached.TrySetResult(p);
+
+        var peer = new FakePeer(new MachineId(0x7u), "X", PeerKind.Legacy);
+        bridge.AttachPeer(peer);
+
+        peer.Drop();
+
+        (await detached.Task.WaitAsync(TimeSpan.FromSeconds(5))).ShouldBeSameAs(peer);
+        router.Peers.Count.ShouldBe(0);
+        router.HasPeer(peer.Id).ShouldBeFalse();
+    }
+
+    [Fact]
+    public async Task AfterAutoDetach_SameIdCanReattach()
+    {
+        using var router = new PacketRouter();
+        await using var bridge = new BridgeService(router);
+        var detached = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        bridge.PeerDetached += _ => detached.TrySetResult();
+
+        var first = new FakePeer(new MachineId(0x7u), "X", PeerKind.Legacy);
+        bridge.AttachPeer(first);
+        first.Drop();
+        await detached.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        var second = new FakePeer(new MachineId(0x7u), "X", PeerKind.Legacy);
+        bridge.AttachPeer(second);
+        router.Peers.ShouldHaveSingleItem().ShouldBeSameAs(second);
+    }
+
+    [Fact]
+    public async Task AttachPeer_ReplacesStalePeerWithSameId()
+    {
+        // Reconnect race: the transport already marked the old session Lost
+        // but its pump has not observed channel completion yet.
+        using var router = new PacketRouter();
+        await using var bridge = new BridgeService(router);
+
+        var stale = new FakePeer(new MachineId(0x7u), "X", PeerKind.Legacy);
+        bridge.AttachPeer(stale);
+        stale.MarkLost();
+
+        var fresh = new FakePeer(new MachineId(0x7u), "X", PeerKind.Legacy);
+        bridge.AttachPeer(fresh);
+
+        router.Peers.ShouldHaveSingleItem().ShouldBeSameAs(fresh);
+
+        // The stale session's late completion must not evict the fresh one.
+        stale.Drop();
+        await Task.Delay(250);
+        router.Peers.ShouldHaveSingleItem().ShouldBeSameAs(fresh);
+    }
+
+    [Fact]
+    public async Task AttachPeer_LiveSessionWithSameId_IsNotReplaced()
+    {
+        // Only a Lost session may be replaced; a second live session under
+        // the same id is refused and the first keeps routing (C_BR_3).
+        using var router = new PacketRouter();
+        await using var bridge = new BridgeService(router);
+
+        var live = new FakePeer(new MachineId(0x7u), "X", PeerKind.Legacy);
+        bridge.AttachPeer(live);
+
+        var duplicate = new FakePeer(new MachineId(0x7u), "X", PeerKind.Legacy);
+        Should.Throw<InvalidOperationException>(() => bridge.AttachPeer(duplicate));
+
+        router.Peers.ShouldHaveSingleItem().ShouldBeSameAs(live);
+        live.Disposed.IsCompleted.ShouldBeFalse();
+    }
+
+    [Fact]
+    public async Task OwnedPeer_IsDisposedOnAutoDetach()
+    {
+        using var router = new PacketRouter();
+        await using var bridge = new BridgeService(router);
+        var detached = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        bridge.PeerDetached += _ => detached.TrySetResult();
+
+        var owned = new FakePeer(new MachineId(0x8u), "Y", PeerKind.Legacy);
+        bridge.AttachPeer(owned, disposeOnDetach: true);
+        owned.Drop();
+        await detached.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        await owned.Disposed.WaitAsync(TimeSpan.FromSeconds(5));
+    }
+
+    [Fact]
+    public async Task UnownedPeer_IsNotDisposedOnAutoDetach()
+    {
+        using var router = new PacketRouter();
+        await using var bridge = new BridgeService(router);
+        var detached = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        bridge.PeerDetached += _ => detached.TrySetResult();
+
+        var borrowed = new FakePeer(new MachineId(0x9u), "Z", PeerKind.Legacy);
+        bridge.AttachPeer(borrowed);
+        borrowed.Drop();
+        await detached.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        borrowed.Disposed.IsCompleted.ShouldBeFalse();
+    }
+
     private sealed class FakePeer : IPeer
     {
         private readonly Channel<InputEvent> _incoming =
@@ -102,6 +211,8 @@ public class BridgeServiceTests
                 SingleReader = false,
                 SingleWriter = true,
             });
+        private readonly TaskCompletionSource _disposed =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
         private int _sentCount;
 
         public FakePeer(MachineId id, string name, PeerKind kind)
@@ -122,7 +233,23 @@ public class BridgeServiceTests
 
         public int SentCount => _sentCount;
 
+        public Task Disposed => _disposed.Task;
+
         public void PushIncoming(InputEvent evt) => _incoming.Writer.TryWrite(evt);
+
+        /// <summary>Transport noticed the drop but has not closed the channel yet.</summary>
+        public void MarkLost()
+        {
+            State = PeerState.Lost;
+            StateChanged?.Invoke(this, State);
+        }
+
+        /// <summary>Connection lost: what LegacyPeer / QuicPeer do on a dead socket.</summary>
+        public void Drop()
+        {
+            MarkLost();
+            _incoming.Writer.TryComplete();
+        }
 
         public async Task<InputEvent> WaitForSendAsync(TimeSpan timeout)
         {
@@ -145,6 +272,7 @@ public class BridgeServiceTests
             _sent.Writer.TryComplete();
             State = PeerState.Lost;
             StateChanged?.Invoke(this, State);
+            _disposed.TrySetResult();
             return ValueTask.CompletedTask;
         }
     }
