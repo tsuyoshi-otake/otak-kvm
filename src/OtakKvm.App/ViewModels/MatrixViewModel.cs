@@ -10,8 +10,24 @@ namespace OtakKvm.App.ViewModels;
 /// lets the user reassign cells via drag-like click-to-assign (simple
 /// first cut — full D&D can come later), and saves back.
 /// </summary>
-public sealed partial class MatrixViewModel : ObservableObject
+public sealed partial class MatrixViewModel : ObservableObject, IAutoRefreshable
 {
+    private bool _loadedOnce;
+
+    public void StartAutoRefresh()
+    {
+        if (_loadedOnce)
+        {
+            return;
+        }
+
+        _loadedOnce = true;
+        _ = RefreshAsync();
+    }
+
+    public void StopAutoRefresh() { }
+
+
     [ObservableProperty] private int _width = 4;
     [ObservableProperty] private int _height = 4;
 

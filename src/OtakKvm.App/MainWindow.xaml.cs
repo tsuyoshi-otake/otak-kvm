@@ -1,4 +1,5 @@
 using System.ComponentModel;
+using OtakKvm.App.Views;
 using Wpf.Ui.Controls;
 
 namespace OtakKvm.App;
@@ -9,6 +10,11 @@ public partial class MainWindow : FluentWindow
     {
         InitializeComponent();
         RootNavigation.Navigated += (_, _) => { };
+
+        // Land on the 全般 page so the main content area isn't blank on
+        // first open. Deferred until Loaded so the NavigationView has had
+        // a chance to construct its Frame.
+        Loaded += (_, _) => RootNavigation.Navigate(typeof(GeneralView));
     }
 
     public void NavigateTo(string pageName)

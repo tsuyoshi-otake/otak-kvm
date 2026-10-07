@@ -12,9 +12,13 @@ namespace OtakKvm.App.ViewModels;
 /// <see cref="MaxLines"/> lines in memory so the UI stays responsive
 /// even when the Service has been running for days.
 /// </summary>
-public sealed partial class LogViewModel : ObservableObject
+public sealed partial class LogViewModel : ObservableObject, IAutoRefreshable
 {
     public const int MaxLines = 500;
+
+    public void StartAutoRefresh() => _ = RefreshAsync();
+
+    public void StopAutoRefresh() { }
 
     [ObservableProperty]
     private ObservableCollection<string> _lines = [];
