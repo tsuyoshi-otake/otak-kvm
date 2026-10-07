@@ -18,6 +18,15 @@ public interface IPeer : IAsyncDisposable
 
     PeerState State { get; }
 
+    /// <summary>
+    /// Remote IP endpoint (<c>address:port</c>) of the transport connection,
+    /// or null when unknown. Diagnostics only.
+    /// </summary>
+    string? RemoteEndpoint => null;
+
+    /// <summary>Which side opened the connection. Diagnostics only.</summary>
+    PeerDirection Direction => PeerDirection.Unknown;
+
     event Action<IPeer, PeerState>? StateChanged;
 
     /// <summary>

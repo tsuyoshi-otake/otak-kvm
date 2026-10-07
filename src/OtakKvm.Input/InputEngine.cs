@@ -35,6 +35,13 @@ public sealed class InputEngine : IDisposable
     private LowLevelKeyboardHook? _keyboardHook;
     private MachineId _selfId = MachineId.None;
     private MachineSwitcher? _switcher;
+    private OtakKvm.Input.State.CursorOwnership? _ownership;
+    private Action<MachineId, MachineId>? _ownershipSwitchedHandler;
+    private int _calibrateOnNextMove;   // 0/1 flag; 1 = skip the next move
+    private int _parkX;                 // parked-cursor anchor (pixels)
+    private int _parkY;
+    private readonly RemotePointerAccumulator _remotePointer = new();
+    private long _lastRemoteEdgeHitMs = long.MinValue / 2;
     private bool _started;
     private bool _disposed;
 
@@ -71,6 +78,46 @@ public sealed class InputEngine : IDisposable
     public void AttachSwitcher(MachineSwitcher switcher)
     {
         _switcher = switcher ?? throw new ArgumentNullException(nameof(switcher));
+        _switcher.RemoteEntered += OnRemoteEntered;
+    }
+
+    // Ownership just crossed into a remote through an edge: its cursor
+    // starts at the entry point (runs after OnOwnershipSwitched's reset).
+    private void OnRemoteEntered(MachineId target, (int X, int Y) entry) =>
+        _remotePointer.Reset(entry.X, entry.Y);
+
+    /// <summary>
+    /// Wire the cursor-ownership state. When ownership is remote, mouse
+    /// buttons / wheel and keyboard are absorbed locally while mouse
+    /// moves continue to update the local cursor and are also forwarded
+    /// to peers via <see cref="Captured"/>. When ownership is local,
+    /// events pass through to the OS unmodified and <see cref="Captured"/>
+    /// stays quiet — local input never reaches peers. Call <b>before</b>
+    /// <see cref="Start"/>.
+    /// </summary>
+    public void AttachOwnership(OtakKvm.Input.State.CursorOwnership ownership)
+    {
+        _ownership = ownership ?? throw new ArgumentNullException(nameof(ownership));
+        _ownershipSwitchedHandler = OnOwnershipSwitched;
+        _ownership.Switched += _ownershipSwitchedHandler;
+    }
+
+    private void OnOwnershipSwitched(MachineId from, MachineId to)
+    {
+        // MachineSwitcher has just SetCursorPos'd the local cursor to
+        // virtual-desktop center. Anchor the "parked" position there so
+        // each subsequent absorbed WM_MOUSEMOVE's dx = (Pt - center) is
+        // the real per-event physical delta (the LL hook's pt is tied
+        // to the frozen cursor while we absorb — see MWB's InputHook).
+        // Reset the peer-side accumulator to center too. The first hook
+        // event after a switch still carries the pre-switch cursor
+        // position (SetCursorPos has a one-event lag), so mark it for
+        // suppression via _calibrateOnNextMove.
+        var screen = ScreenConfiguration.Snapshot();
+        Volatile.Write(ref _parkX, screen.VirtualLeft + screen.VirtualWidth / 2);
+        Volatile.Write(ref _parkY, screen.VirtualTop + screen.VirtualHeight / 2);
+        _remotePointer.Reset();
+        Volatile.Write(ref _calibrateOnNextMove, 1);
     }
 
     /// <summary>
@@ -102,7 +149,7 @@ public sealed class InputEngine : IDisposable
         _pump.Start(_ =>
         {
             _mouseHook = new LowLevelMouseHook();
-            _mouseHook.Install(OnMouseCaptured);
+            _mouseHook.Install(OnMouseCapturedAbsorbing);
             _keyboardHook = new LowLevelKeyboardHook();
             _keyboardHook.Install(OnKeyboardCaptured);
         });
@@ -119,17 +166,20 @@ public sealed class InputEngine : IDisposable
     /// </summary>
     public void Inject(InputEvent evt) => _injector.Inject(evt);
 
-    private void OnMouseCaptured(LowLevelMouseEvent raw)
+    private bool OnMouseCapturedAbsorbing(LowLevelMouseEvent raw)
     {
         // Don't feed our own injected events back into the capture stream.
         if ((raw.Flags & NativeMethods.LLMHF_INJECTED) != 0)
         {
-            return;
+            return false;
         }
 
-        // Feed the edge detector regardless of active owner — edge hits
-        // on a REMOTE-owning machine bring the cursor back home.
-        if (raw.WindowMessage == NativeMethods.WM_MOUSEMOVE)
+        // Edge detection only makes sense while the local machine owns the
+        // cursor. When a remote owns, absorbed moves drift raw.X/Y toward
+        // the virtual-desktop edge (the OS cursor is frozen), which would
+        // fire a flood of spurious edge hits.
+        if (raw.WindowMessage == NativeMethods.WM_MOUSEMOVE
+            && (_ownership is null || _ownership.IsLocal))
         {
             _edgeDetector.Observe(raw.X, raw.Y);
         }
@@ -153,10 +203,115 @@ public sealed class InputEngine : IDisposable
 
         if (evt is null)
         {
+            return false;
+        }
+
+        // Ownership gate: local owner = pass through to OS, don't forward.
+        // Remote owner = forward to peers and absorb everything except
+        // WM_MOUSEMOVE locally. Unattached = legacy behaviour (forward
+        // everything, don't absorb — matches pre-gating behaviour for
+        // tests and scripted setups).
+        if (_ownership is null)
+        {
+            _ = _captured.Writer.TryWrite(evt);
+            return false;
+        }
+
+        if (_ownership.IsLocal)
+        {
+            return false;
+        }
+
+        // Remote owner: forward + absorb. For WM_MOUSEMOVE, translate
+        // pt→delta→accumulator in MWB's "LastPos stays at park center"
+        // style (see MouseWithoutBorders InputHook.cs MouseHookProc).
+        if (evt is MouseMoveEvent)
+        {
+            ForwardRemoteMouseMove(raw, ts);
+        }
+        else
+        {
+            _ = _captured.Writer.TryWrite(evt);
+        }
+
+        return true;
+    }
+
+    private void ForwardRemoteMouseMove(LowLevelMouseEvent raw, long ts)
+    {
+        // The first hook event after an ownership switch still carries
+        // the pre-switch cursor position (SetCursorPos from the
+        // switcher hasn't propagated to the LL hook yet). Consume it
+        // as a calibration sample and emit nothing.
+        if (Interlocked.Exchange(ref _calibrateOnNextMove, 0) == 1)
+        {
             return;
         }
 
-        _ = _captured.Writer.TryWrite(evt);
+        // We absorb WM_MOUSEMOVE (see caller: return true), so the OS
+        // cursor stays frozen at _parkX/_parkY. Windows sets the LL
+        // hook's pt to (frozen-cursor + this-event's-physical-delta),
+        // so dx = raw.X - _parkX is the real physical delta for this
+        // event, not an ever-drifting cumulative value. Accumulate
+        // into a normalized 0..65535 position — this becomes the wire
+        // value for both Native and Legacy (MWB) transports.
+        var screen = ScreenConfiguration.Snapshot();
+        var parkX = Volatile.Read(ref _parkX);
+        var parkY = Volatile.Read(ref _parkY);
+        var dxPx = raw.X - parkX;
+        var dyPx = raw.Y - parkY;
+
+        if (dxPx == 0 && dyPx == 0)
+        {
+            return;
+        }
+
+        var normDx = (int)((long)dxPx * CoordinateMapper.NormalizedMax
+                           / Math.Max(1, screen.VirtualWidth));
+        var normDy = (int)((long)dyPx * CoordinateMapper.NormalizedMax
+                           / Math.Max(1, screen.VirtualHeight));
+
+        var move = _remotePointer.Apply(normDx, normDy);
+        if (move.EdgePush is { } direction && TryRemoteEdgeHit(direction, move))
+        {
+            // Ownership moved (home or to the next peer); this delta
+            // belongs to nobody.
+            return;
+        }
+
+        _ = _captured.Writer.TryWrite(new MouseMoveEvent
+        {
+            Origin = _selfId,
+            Target = MachineId.None,
+            TimestampUnixNs = ts,
+            DeltaX = 0,
+            DeltaY = 0,
+            Absolute = true,
+            VirtualX = move.X,
+            VirtualY = move.Y,
+        });
+    }
+
+    // Same 100 ms throttle as EdgeDetector, so holding the mouse against a
+    // remote edge with no (reachable) neighbour does not hammer the switcher.
+    private bool TryRemoteEdgeHit(MachineMatrix.Direction direction, RemoteMove move)
+    {
+        if (_switcher is null)
+        {
+            return false;
+        }
+
+        var now = Environment.TickCount64;
+        if (now - _lastRemoteEdgeHitMs < (long)EdgeDetector.MinHitInterval.TotalMilliseconds)
+        {
+            return false;
+        }
+
+        _lastRemoteEdgeHitMs = now;
+        var perpendicular = direction is MachineMatrix.Direction.Left or MachineMatrix.Direction.Right
+            ? move.Y
+            : move.X;
+        return _switcher.OnRemoteEdgeHit(direction, perpendicular);
     }
 
     private bool OnKeyboardCaptured(LowLevelKeyboardEvent raw)
@@ -167,28 +322,36 @@ public sealed class InputEngine : IDisposable
         }
 
         // Hotkey processor runs first so Ctrl+Alt+F1 is absorbed before
-        // it reaches the foreground window.
-        var absorbed = _hotkeys.HandleKey(raw);
-
-        // Still emit the key for transport even if it was a modifier,
-        // but DON'T emit if the combo was absorbed as a hotkey — we
-        // don't want the remote seeing Ctrl+Alt+F1 either.
-        if (!absorbed)
+        // it reaches the foreground window, regardless of ownership.
+        if (_hotkeys.HandleKey(raw))
         {
-            var evt = new KeyEvent
-            {
-                Origin = _selfId,
-                Target = MachineId.None,
-                TimestampUnixNs = NanosNow(),
-                VirtualKey = raw.VirtualKey,
-                ScanCode = raw.ScanCode,
-                State = raw.IsKeyUp ? KeyState.Up : KeyState.Down,
-                Extended = raw.IsExtended,
-            };
-            _ = _captured.Writer.TryWrite(evt);
+            return true;
         }
 
-        return absorbed;
+        var evt = new KeyEvent
+        {
+            Origin = _selfId,
+            Target = MachineId.None,
+            TimestampUnixNs = NanosNow(),
+            VirtualKey = raw.VirtualKey,
+            ScanCode = raw.ScanCode,
+            State = raw.IsKeyUp ? KeyState.Up : KeyState.Down,
+            Extended = raw.IsExtended,
+        };
+
+        if (_ownership is null)
+        {
+            _ = _captured.Writer.TryWrite(evt);
+            return false;
+        }
+
+        if (_ownership.IsLocal)
+        {
+            return false;
+        }
+
+        _ = _captured.Writer.TryWrite(evt);
+        return true;
     }
 
     private MouseMoveEvent BuildMouseMove(LowLevelMouseEvent raw, long ts)
@@ -243,6 +406,15 @@ public sealed class InputEngine : IDisposable
         }
 
         _disposed = true;
+        if (_ownership is not null && _ownershipSwitchedHandler is not null)
+        {
+            _ownership.Switched -= _ownershipSwitchedHandler;
+        }
+
+        if (_switcher is not null)
+        {
+            _switcher.RemoteEntered -= OnRemoteEntered;
+        }
         _mouseHook?.Dispose();
         _keyboardHook?.Dispose();
         _pump?.Dispose();

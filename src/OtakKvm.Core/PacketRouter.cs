@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
+using OtakKvm.Core.Diagnostics;
 
 namespace OtakKvm.Core;
 
@@ -11,22 +12,72 @@ namespace OtakKvm.Core;
 /// cache. Bridging between native and legacy peers is the primary reason this
 /// lives in Core rather than in a transport.
 /// </summary>
+/// <remarks>
+/// Diagnostics: the router never logs per event at Information or Debug.
+/// Drops and failures are counted (<see cref="GetCounters"/>) and logged
+/// through per-key <see cref="LogRateLimiter{TKey}"/>s; call
+/// <see cref="FlushSuppressedLogs"/> periodically (the health reporter does)
+/// so a count is reported even when the problem stops.
+/// </remarks>
 public sealed class PacketRouter : IDisposable
 {
+    /// <summary>Default reporting window of the per-key log rate limiters.</summary>
+    public static readonly TimeSpan DefaultLogWindow = TimeSpan.FromSeconds(30);
+
     private readonly ConcurrentDictionary<MachineId, IPeer> _peers = new();
     private readonly OriginCache _seen;
     private readonly ILogger<PacketRouter> _logger;
+    private readonly LogRateLimiter<MachineId> _sendFailureGate;
+    private readonly LogRateLimiter<MachineId> _deliveryFailureGate;
+    private readonly LogRateLimiter<RoutingDropReason> _dropGate;
     private bool _disposed;
 
-    public PacketRouter(ILogger<PacketRouter>? logger = null, TimeSpan? loopWindow = null)
+    private long _routedIn;
+    private long _routedLocal;
+    private long _routedOut;
+    private long _echoDropped;
+    private long _unknownTargetDropped;
+    private long _deliveredLocal;
+    private long _deliveryFailures;
+    private long _sendFailures;
+
+    public PacketRouter(
+        ILogger<PacketRouter>? logger = null,
+        TimeSpan? loopWindow = null,
+        TimeSpan? logWindow = null,
+        TimeProvider? timeProvider = null)
     {
         _logger = logger ?? NullLogger<PacketRouter>.Instance;
         _seen = new OriginCache(loopWindow ?? TimeSpan.FromSeconds(2));
+        var window = logWindow ?? DefaultLogWindow;
+        _sendFailureGate = new LogRateLimiter<MachineId>(window, timeProvider);
+        _deliveryFailureGate = new LogRateLimiter<MachineId>(window, timeProvider);
+        _dropGate = new LogRateLimiter<RoutingDropReason>(window, timeProvider);
     }
 
     public MachineId SelfId { get; set; } = MachineId.None;
 
+    /// <summary>
+    /// Sink for remote events addressed to this host: <see cref="InputEvent.Target"/>
+    /// equal to <see cref="SelfId"/>, or a broadcast (<see cref="MachineId.None"/>,
+    /// MWB <c>Des = ALL</c>). Invoked on the source peer's pump thread after
+    /// any bridge forwarding; exceptions are logged and swallowed. Null =
+    /// remote input is not applied locally.
+    /// </summary>
+    public Action<IPeer, InputEvent>? DeliverLocal { get; set; }
+
     public IReadOnlyCollection<IPeer> Peers => _peers.Values.ToArray();
+
+    /// <summary>Copy of the monotonic routing counters (see <see cref="RouterCounters"/>).</summary>
+    public RouterCounters GetCounters() => new(
+        Interlocked.Read(ref _routedIn),
+        Interlocked.Read(ref _routedLocal),
+        Interlocked.Read(ref _routedOut),
+        Interlocked.Read(ref _echoDropped),
+        Interlocked.Read(ref _unknownTargetDropped),
+        Interlocked.Read(ref _deliveredLocal),
+        Interlocked.Read(ref _deliveryFailures),
+        Interlocked.Read(ref _sendFailures));
 
     public void AddPeer(IPeer peer)
     {
@@ -36,10 +87,40 @@ public sealed class PacketRouter : IDisposable
             throw new InvalidOperationException($"Peer {peer.Id} is already registered.");
         }
 
-        _logger.LogInformation("Peer registered: {PeerId} ({Kind})", peer.Id, peer.Kind);
+        _logger.LogInformation(
+            KvmLogEvents.PeerRegistered, "Peer registered: {PeerId} ({Kind})", peer.Id, peer.Kind);
     }
 
-    public bool RemovePeer(MachineId id) => _peers.TryRemove(id, out _);
+    public bool RemovePeer(MachineId id)
+    {
+        var removed = _peers.TryRemove(id, out _);
+        if (removed)
+        {
+            ReportAndForgetPeerGates(id);
+        }
+
+        return removed;
+    }
+
+    /// <summary>
+    /// Remove <paramref name="peer"/> only if it is still the instance
+    /// registered under its id — a stale session must never evict a newer
+    /// session that reconnected with the same id.
+    /// </summary>
+    public bool RemovePeer(IPeer peer)
+    {
+        ArgumentNullException.ThrowIfNull(peer);
+        var removed = _peers.TryRemove(KeyValuePair.Create(peer.Id, peer));
+        if (removed)
+        {
+            ReportAndForgetPeerGates(peer.Id);
+        }
+
+        return removed;
+    }
+
+    /// <summary>True while a session for <paramref name="id"/> is registered.</summary>
+    public bool HasPeer(MachineId id) => _peers.ContainsKey(id);
 
     /// <summary>
     /// Route an event originating locally (from the input hook) to every
@@ -50,10 +131,11 @@ public sealed class PacketRouter : IDisposable
         ArgumentNullException.ThrowIfNull(evt);
         if (_seen.ShouldDrop(evt))
         {
-            _logger.LogDebug("Dropping duplicate local event {Type} origin={Origin}", evt.GetType().Name, evt.Origin);
+            RecordDrop(RoutingDropReason.EchoGuard, evt);
             return;
         }
 
+        Interlocked.Increment(ref _routedLocal);
         if (evt.Target == MachineId.None)
         {
             foreach (var peer in _peers.Values)
@@ -64,6 +146,10 @@ public sealed class PacketRouter : IDisposable
         else if (_peers.TryGetValue(evt.Target, out var peer))
         {
             await SendSafeAsync(peer, evt, ct).ConfigureAwait(false);
+        }
+        else
+        {
+            RecordDrop(RoutingDropReason.UnknownTarget, evt);
         }
     }
 
@@ -78,12 +164,22 @@ public sealed class PacketRouter : IDisposable
         ArgumentNullException.ThrowIfNull(evt);
         if (_seen.ShouldDrop(evt))
         {
+            RecordDrop(RoutingDropReason.EchoGuard, evt);
             return;
         }
 
+        Interlocked.Increment(ref _routedIn);
         if (evt.Target != MachineId.None && evt.Target != SelfId)
         {
-            if (_peers.TryGetValue(evt.Target, out var direct) && direct.Id != source.Id)
+            if (!_peers.TryGetValue(evt.Target, out var direct))
+            {
+                RecordDrop(RoutingDropReason.UnknownTarget, evt);
+            }
+            else if (direct.Id == source.Id)
+            {
+                RecordDrop(RoutingDropReason.EchoGuard, evt);
+            }
+            else
             {
                 await SendSafeAsync(direct, evt, ct).ConfigureAwait(false);
             }
@@ -103,6 +199,48 @@ public sealed class PacketRouter : IDisposable
                 await SendSafeAsync(peer, evt, ct).ConfigureAwait(false);
             }
         }
+
+        // Addressed to us (or to everyone): apply locally.
+        var sink = DeliverLocal;
+        if (sink is not null)
+        {
+            try
+            {
+                sink(source, evt);
+                Interlocked.Increment(ref _deliveredLocal);
+            }
+            catch (Exception ex)
+            {
+                Interlocked.Increment(ref _deliveryFailures);
+                var gate = _deliveryFailureGate.Check(source.Id);
+                if (gate.Emit)
+                {
+                    _logger.LogWarning(
+                        KvmLogEvents.LocalDeliveryFailed,
+                        ex,
+                        "Local delivery of {Type} from {PeerId} failed ({Suppressed} similar failure(s) suppressed since last report)",
+                        evt.GetType().Name, source.Id, gate.Suppressed);
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// Report the occurrences the rate limiters swallowed (send failures and
+    /// routing drops). With <paramref name="force"/> false only keys whose
+    /// window has elapsed are reported, so calling this on a timer keeps the
+    /// "at most once per window" guarantee; <see cref="Dispose"/> forces.
+    /// </summary>
+    public void FlushSuppressedLogs(bool force = false)
+    {
+        _sendFailureGate.Drain(
+            r => LogSendFailuresSuppressed(r.Key, r.Suppressed), force);
+        _dropGate.Drain(
+            r => _logger.LogDebug(
+                KvmLogEvents.RoutingDropsSuppressed,
+                "{Suppressed} routing drop(s) ({Reason}) not reported in the last {WindowSeconds}s",
+                r.Suppressed, r.Key, _dropGate.Window.TotalSeconds),
+            force);
     }
 
     private async ValueTask SendSafeAsync(IPeer peer, InputEvent evt, CancellationToken ct)
@@ -110,12 +248,68 @@ public sealed class PacketRouter : IDisposable
         try
         {
             await peer.SendAsync(evt, ct).ConfigureAwait(false);
+            Interlocked.Increment(ref _routedOut);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            _logger.LogWarning(ex, "Send to {PeerId} failed; peer will reconnect", peer.Id);
+            Interlocked.Increment(ref _sendFailures);
+            var gate = _sendFailureGate.Check(peer.Id);
+            if (gate.Emit)
+            {
+                _logger.LogWarning(
+                    KvmLogEvents.SendFailed,
+                    ex,
+                    "Send to {PeerId} failed; peer will reconnect (type {Type}, {Suppressed} similar failure(s) suppressed since last report)",
+                    peer.Id, evt.GetType().Name, gate.Suppressed);
+            }
         }
     }
+
+    private void RecordDrop(RoutingDropReason reason, InputEvent evt)
+    {
+        if (reason == RoutingDropReason.EchoGuard)
+        {
+            Interlocked.Increment(ref _echoDropped);
+        }
+        else
+        {
+            Interlocked.Increment(ref _unknownTargetDropped);
+        }
+
+        if (_logger.IsEnabled(LogLevel.Trace))
+        {
+            _logger.LogTrace(
+                KvmLogEvents.RoutingDropTrace,
+                "Routing drop {Reason}: {Type} origin={Origin} target={Target}",
+                reason, evt.GetType().Name, evt.Origin, evt.Target);
+        }
+
+        var gate = _dropGate.Check(reason);
+        if (gate.Emit)
+        {
+            _logger.LogDebug(
+                KvmLogEvents.RoutingDrop,
+                "Routing drop {Reason}: {Type} origin={Origin} target={Target} ({Suppressed} more since last report)",
+                reason, evt.GetType().Name, evt.Origin, evt.Target, gate.Suppressed);
+        }
+    }
+
+    private void ReportAndForgetPeerGates(MachineId id)
+    {
+        var swallowed = _sendFailureGate.Forget(id);
+        if (swallowed > 0)
+        {
+            LogSendFailuresSuppressed(id, swallowed);
+        }
+
+        _deliveryFailureGate.Forget(id);
+    }
+
+    private void LogSendFailuresSuppressed(MachineId peerId, long suppressed) =>
+        _logger.LogWarning(
+            KvmLogEvents.SendFailuresSuppressed,
+            "{Suppressed} send failure(s) to {PeerId} not reported in the last {WindowSeconds}s",
+            suppressed, peerId, _sendFailureGate.Window.TotalSeconds);
 
     public void Dispose()
     {
@@ -125,7 +319,14 @@ public sealed class PacketRouter : IDisposable
         }
 
         _disposed = true;
+        FlushSuppressedLogs(force: true);
         _seen.Dispose();
+    }
+
+    private enum RoutingDropReason
+    {
+        EchoGuard,
+        UnknownTarget,
     }
 
     private sealed class OriginCache : IDisposable

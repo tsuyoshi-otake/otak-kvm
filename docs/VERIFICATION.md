@@ -1,0 +1,257 @@
+# otak-kvm 検証トレーサビリティ
+
+> 対象: ランタイム不具合修正（2026-10-07、未コミット作業ツリー、基点 `a162327`）
+> 対応する設計: [DESIGN.md](DESIGN.md) / ログ: [LOGGING.md](LOGGING.md) / モデル: [specs/tla/](../specs/tla/)
+
+各契約（Contract ID）について、要求 → 実装 → テスト → 検出証拠（fail-before / ミューテーション）→ モデルを一行で辿れるようにする。
+「未実行」と書かれた項目は検証していない。GREEN として扱わないこと。
+
+## 1. 観測された不具合と根本原因
+
+| # | 症状（実機） | 根本原因 | 契約 |
+|---|---|---|---|
+| D1 | MWB 側の切断後、二度と再接続しない | `LegacyPeer.DisposeAsync` が RST 済みソケットで例外を投げ、`LegacyReconnector` のループが finally で死ぬ | C_REC_1, C_REC_2 |
+| D2 | 切断したピアがルーターに残り続け、入力が死んだセッションへ送られる | `BridgeService` のポンプ終了がルーター登録を外さない | C_BR_1〜C_BR_5 |
+| D3 | matrix.json に到達不能な「幽霊」スロットが溜まり、生きたピアの置き場が無くなる | MWB は接続ごとに MachineId が変わるのに、配置が ID だけで判定していた | C_MAT_1〜C_MAT_5 |
+| D4 | 相手から操作されても、このマシンで何も起きない | ルーターに自マシン宛イベントの配送先が無かった（注入経路が無い） | C_RT_1〜C_RT_3 |
+| D5 | 相手側へ移った後、マウスで戻ってこられない | 相手画面上のポインタ位置を追跡しておらず、端への押し付けを検出できなかった | C_EDGE_1, C_OWN_3 |
+| D6 | 死んだ ID へ切り替わると入力が吸い込まれ、持ち主が切断しても戻らない | 切替時の到達性確認が無く、切断時の所有権回収も無かった | C_OWN_1, C_OWN_2 |
+| D7 | （実機では未観測。TLA+ が発見）① 再接続で置き換わった古いセッションの切断通知で、正常な相手から操作が戻る（F3/G2）② 切替と切断の競合で、ローカルに戻ってもカーソルが消えたまま（F6） | D6 修正後の切断ハンドラーが ID だけを見ており、確認と戻しが別ステップだった。カーソルの表示・非表示が遷移ごとの呼び出しで、所有権の書き込みと原子的でなかった | C_OWN_4, C_OWN_5 |
+
+## 2. 契約一覧（Forward: 契約 → 実装 → テスト）
+
+種別: S = Safety（悪いことが起きない）、L = Liveness（良いことがいずれ起きる）。
+
+| Contract ID | 種別 | 契約 | 実装 | テスト |
+|---|---|---|---|---|
+| C_REC_1 | L | 確立済み Legacy セッションが RST/切断で落ちても、サーバーが再び到達可能なら再接続する。前提: サーバー再起動、公平なスケジューリング、キャンセルされていない | `LegacyReconnector` finally の dispose ガード | `LegacyConnectionResetTests.Reconnector_ReconnectsAfterConnectionReset`, `LegacyReconnectorTests.Reconnector_ReconnectsAfterServerDrop`, `Reconnector_AgainstDeadPort_BacksOffAndRetries` |
+| C_REC_2 | S | `LegacyPeer.DisposeAsync` は冪等・有界（`PumpShutdownTimeout`=2s）で例外を投げない | `LegacyPeer.DisposeAsync`（`_disposeTask` CAS + BestEffort） | `LegacyConnectionResetTests.DisposeAsync_AfterConnectionReset_DoesNotThrow` |
+| C_BR_1 | L | ピアの Incoming が完了したら、そのセッションはブリッジとルーターから外れ、`PeerDetached` が 1 回発火する | `BridgeService.OnPumpCompleted` → `FinishDetachAsync` | `PeerWhoseIncomingCompletes_IsAutoDetachedFromRouter`, `AfterAutoDetach_SameIdCanReattach`, `DetachedPeer_IsRemovedFromRouter` |
+| C_BR_2 | S | 古いセッションの終了処理が、同じ ID の新しいセッションを消さない（インスタンス一致でのみ削除） | `PacketRouter.RemovePeer(IPeer)`, `TryRemove(KeyValuePair)` | `PacketRouterTests.RemovePeer_ByInstance_DoesNotEvictNewerPeerWithSameId` |
+| C_BR_3 | S | 同じ ID のセッションを置き換えるのは既存が Lost のときだけ。生きている重複は拒否 | `BridgeService.AttachPeer` | `AttachPeer_ReplacesStalePeerWithSameId`, `AttachingSamePeerTwice_Throws`, `AttachPeer_LiveSessionWithSameId_IsNotReplaced` |
+| C_BR_4 | S | `disposeOnDetach: true`（受け入れ側）は外した後に dispose、再接続器所有は dispose しない | `FinishDetachAsync` | `OwnedPeer_IsDisposedOnAutoDetach`, `UnownedPeer_IsNotDisposedOnAutoDetach` |
+| C_BR_5 | S | ルーターからの削除は `PeerDetached` 発火より先に起きる（happens-before） | `_membershipGate` 内で削除 → 発火 | （直接のテスト無し。C_OWN_2 の競合解消の前提。TLA+ で検査） |
+| C_RT_1 | L | 自マシン宛 / ブロードキャストのリモートイベントは、ローカルへちょうど 1 回配送される | `PacketRouter.DispatchRemoteAsync` 末尾の `DeliverLocal` | `DispatchRemote_AddressedToSelf_IsDeliveredLocallyAndNotForwarded`, `DispatchRemote_Broadcast_IsDeliveredLocallyAndForwarded` |
+| C_RT_2 | S | 他ピア宛のイベントはローカルへ配送しない | 同上（宛先分岐） | `DispatchRemote_ForAnotherPeer_IsNotDeliveredLocally` |
+| C_RT_3 | S | ローカル配送が例外を投げても転送は止まらず、例外は外へ漏れない | 同上（try/catch） | `DispatchRemote_ThrowingLocalSink_StillForwardsAndDoesNotThrow` |
+| C_RT_4 | S | `MachineFocusEvent` は入口座標への絶対移動として注入される。他の入力はそのまま | `RemoteInputDelivery.Deliver` | `RemoteInputDeliveryTests.*` |
+| C_MAT_1 | S | 自マシンと None は配置しない。自マシンが無ければ (0,0) に置く | `MatrixStore.EnsurePeer` 規則 1–2 | `SelfAndNone_AreIgnored`, `FirstPeer_AnchorsSelfAndTakesFirstEmptySlot` |
+| C_MAT_2 | S | 既に配置済みの ID は動かさない（ユーザー配置を尊重） | 規則 3 | `AlreadyPlacedPeer_IsLeftWhereTheUserPutIt` |
+| C_MAT_3 | L | 新しい ID で再接続した同名ピアは、元のスロットをそのまま引き継ぐ | 規則 4 | `ReconnectWithNewId_ReplacesSameNamedSlotInPlace` |
+| C_MAT_4 | S/L | 名前無し・未接続の幽霊スロットは再利用するが、接続中・名前付きのスロットは奪わない | 規則 5 | `LegacyNamelessGhost_IsReusedBeforeAFartherEmptySlot`, `ConnectedNamelessPeer_IsNotEvicted`, `OfflineNamedPeer_KeepsItsSlot` |
+| C_MAT_5 | S | 空きが無ければ NoRoom を返し、何も上書きしない。名前は保存・再読込で残る | 規則 6, `Save`, `Load` | `FullMatrixOfNamedPeers_ReportsNoRoom`, `Names_SurviveReload`, `UserSave_KeepsNamesOfMachinesStillInTheLayout` |
+| C_OWN_1 | S | 生きたセッションが無いリモートへは切り替えない（自マシンへは常に可） | `MachineSwitcher.SwitchTo` の到達性ゲート | `OnEdgeHit_UnreachableNeighbour_IsRefused`, `SwitchToIndex_UnreachablePeer_IsRefusedButSelfStillWorks`, `OnRemoteEdgeHit_TowardUnreachablePeer_Stays` |
+| C_OWN_2 | S+L | 入力の持ち主のセッションが消え、同じ ID の生きたセッションも無いなら、所有権は自マシンへ戻る。ゲート確認と所有権書き込みの間に切断が挟まっても戻る。前提: 持ち主の ID で再接続が登録されないこと | `SessionLossHandler.OnPeerDetached` → `MachineSwitcher.ReturnLocalIfUnreachable` + `SwitchTo` の確定後再確認 | `SessionLossHandlerTests.OwnerDropping_ReturnsControlToThisMachine`, `NonOwnerDropping_LeavesOwnershipAlone`, `DetachedPeerId_IsWhatTheReturnChecks`, `MachineSwitcherTests.SessionDroppingBetweenCheckAndSwitch_EndsBackOnLocal`, `MachineSwitcherAtomicityTests.ReturnLocalIfUnreachable_OwnerWithoutLiveSession_ReturnsHome` |
+| C_OWN_3 | L | リモート画面の端へ押し付けると、隣が自マシンなら戻り、生きた別ピアならそこへ移る。ローカル操作中・EasyMouse 無効・隣無しでは何もしない | `MachineSwitcher.OnRemoteEdgeHit`, `PlaceLocalCursorAtEntry` | `OnRemoteEdgeHit_TowardSelf_ReturnsLocalOntoFacingEdge`, `OnRemoteEdgeHit_TowardAnotherLivePeer_SwitchesWithEntryOnOppositeEdge`, `OnRemoteEdgeHit_NoNeighbour_Stays`, `OnRemoteEdgeHit_WhileLocal_IsIgnored`, `OnRemoteEdgeHit_EasyMouseDisabled_Stays`, `OnEdgeHit_RaisesRemoteEnteredWithEntryPoint` |
+| C_OWN_4 | S | ローカルのカーソルは「`HideCursorWhenRemote` が true かつ持ち主が自マシン以外」のときだけ隠れる。切替と切断による戻りがどの順で確定しても、ローカルに居るのに隠れたままにならない（TLA+ F6） | `MachineSwitcher._switchGate` + `ApplyCursorVisibility`（所有権から表示を導出し、変化したときだけ適用） | `MachineSwitcherAtomicityTests.CursorVisibility_FollowsOwnership`, `HideCursorWhenRemoteOff_NeverTouchesTheCursor`, `SwitchRevertedByRecheck_LeavesCursorVisible`, `ReturnRacingTheHide_LeavesCursorVisibleWhileLocal` |
+| C_OWN_5 | S | 切断による戻りは、確認した持ち主に対してだけ働く。同じ ID の新セッションが生きている場合（TLA+ F3）や、確認中に別の生きたマシンへ切り替わった場合（G2）は、操作を奪わない | `MachineSwitcher.ReturnLocalIfUnreachable`（`_switchGate` 内で確認と戻しを 1 ステップ） | `MachineSwitcherAtomicityTests.ReturnLocalIfUnreachable_SameIdStillLive_KeepsOwner`, `ReturnLocalIfUnreachable_OtherOwnerOrLocalIds_DoNothing`, `SwitchRacingTheLossCheck_IsNotUndoneByIt`, `SessionLossHandlerTests.LateDetachOfReplacedSession_KeepsHealthyOwner` |
+| C_MAT_6 | L | MWB の再接続で古いセッションが後から外れたとき、同名の生きたセッションで配置をやり直す | `SessionLossHandler.OnPeerDetached` | `LiveSessionWithSameName_IsRePlaced`, `LostOrDifferentlyNamedSessions_AreNotRePlaced` |
+| C_EDGE_1 | S+L | 端イベントは「外向きに動き、かつ境界上で止まった」ときだけ出す。内向き・境界沿いでは出さない | `RemotePointerAccumulator.Apply` | `RemotePointerAccumulatorTests.*` |
+
+## 3. 検出証拠（fail-before / ミューテーション）
+
+### 3.1 fail-before（修正前コードでの再現）
+
+| 契約 | 方法 | 結果 |
+|---|---|---|
+| C_REC_1, C_REC_2 | 修正前の `LegacyPeer` / `LegacyReconnector` で `LegacyConnectionResetTests`（RST を出すプロキシ）を実行 | 修正前 FAIL → 修正後 PASS |
+| その他 | 修正前はテスト自体がコンパイルできない（新 API）ため、コンパイル失敗は検出に数えない。代わりに §3.2 のミューテーションで「元の欠陥を再注入すると落ちる」ことを確認した | §3.2 |
+
+### 3.2 代表ミューテーション（2026-10-07、リポジトリのコピー上で実施）
+
+種別: S = 安全性、L = 進行（Liveness）、O = 観測性（ログ呼び出しのみ）。
+
+#### 第 1 ラウンド（`_switchGate` 導入前の古いツリー）
+
+- 当時の作業ツリーのコピー（193 ファイル）で実施。その後 `MachineSwitcher`（M11, M12, M18, M19）と `SessionLossHandler`（M13）は変更されており、第 1 ラウンドの結果は再実行していない。
+- ベースライン 280/280、終了後の再実行 280/280。復元は 193 ファイルの SHA-256 一致で確認。
+- 25 件中 18 件 KILLED、7 件 SURVIVED、コンパイルエラー 0、タイムアウト 0。
+- 撃墜したテストは、どれもミューテーションを入れたまま単独で再実行し、再現を確認した。
+
+| ID | 種別 | 注入した欠陥 | 結果 | 検出したテスト | 契約 |
+|---|---|---|---|---|---|
+| M1 | L | ポンプ終了を通知しない | KILLED | `PeerWhoseIncomingCompletes_IsAutoDetachedFromRouter` ほか 3 件 | C_BR_1 |
+| M2 | S | `RemovePeer` をインスタンス確認なしの ID 削除にする | KILLED | `RemovePeer_ByInstance_DoesNotEvictNewerPeerWithSameId` | C_BR_2 |
+| M3 | S | 生きている同 ID セッションも置き換える | SURVIVED → テスト追加後の第 2 ラウンドで KILLED | — | C_BR_3 |
+| M4 | L | ポンプ終了時にルーターから外さない | KILLED | `PeerWhoseIncomingCompletes_IsAutoDetachedFromRouter`, `AfterAutoDetach_SameIdCanReattach` | C_BR_1 |
+| M5 | L | `disposeOnDetach` でも dispose しない | KILLED | `OwnedPeer_IsDisposedOnAutoDetach` | C_BR_4 |
+| M6 | L | 再接続器の dispose ガードを外す | SURVIVED（冗長な防御。`DisposeAsync` が例外を投げないことは M7a のテストが保証） | — | C_REC_1 |
+| M7a | L | `DisposeAsync` のベストエフォート捕捉を外す | KILLED | `DisposeAsync_AfterConnectionReset_DoesNotThrow` | C_REC_2 |
+| M7a2 | L | ポンプ待機の catch-all を外す | SURVIVED（ポンプが自分で例外を握る設計のため到達しない） | — | C_REC_2 |
+| M7b | L | `DisposeAsync` の冪等ガード（CAS）を外す | SURVIVED（等価と判断。§3.3） | — | C_REC_2 |
+| M8 | S/L | 同名置き換え規則を削除 | KILLED | `ReconnectWithNewId_ReplacesSameNamedSlotInPlace`, `Names_SurviveReload` | C_MAT_3 |
+| M9 | L | 幽霊スロット再利用を削除 | KILLED | `LegacyNamelessGhost_IsReusedBeforeAFartherEmptySlot` | C_MAT_4 |
+| M10 | S | 再利用時に接続中かを見ない | KILLED | `ConnectedNamelessPeer_IsNotEvicted` | C_MAT_4 |
+| M11 | S | 切替前の到達性ゲートを外す | KILLED | `OnEdgeHit_UnreachableNeighbour_IsRefused` ほか 2 件 | C_OWN_1 |
+| M12 | S | 確定後の再確認を外す | KILLED | `SessionDroppingBetweenCheckAndSwitch_EndsBackOnLocal` | C_OWN_2 |
+| M13 | L | 持ち主切断で所有権を戻さない | KILLED | `OwnerDropping_ReturnsControlToThisMachine` | C_OWN_2 |
+| M14 | L | ローカル配送を呼ばない | KILLED | `DispatchRemote_AddressedToSelf_...`, `DispatchRemote_Broadcast_...` | C_RT_1 |
+| M15 | S | 他ピア宛もローカル配送する | KILLED | `DispatchRemote_ForAnotherPeer_IsNotDeliveredLocally` | C_RT_2 |
+| M16 | L | 端イベントを出さない | KILLED | `MoveOutwardOntoBoundary_ReportsThatEdgeAndClamps`（4 ケース） | C_EDGE_1 |
+| M17 | S | 外向き判定を外す | KILLED | `SlidingAlongBoundary_ReportsNoEdge` | C_EDGE_1 |
+| M18 | S | ローカル操作中の無視ガードを外す | KILLED | `OnRemoteEdgeHit_WhileLocal_IsIgnored` | C_OWN_3 |
+| M19 | L | 隣が自マシンでも戻らない | KILLED | `OnRemoteEdgeHit_TowardSelf_ReturnsLocalOntoFacingEdge` | C_OWN_3 |
+| M20 | S | `MachineFocusEvent` を変換しない | KILLED | `FocusHandoff_BecomesAbsoluteMoveToEntryPoint` | C_RT_4 |
+| M21 | L | `InputEngine` がリモート端で switcher を呼ばない | SURVIVED（Win32 フック依存でテスト不可。§5） | — | C_OWN_3 |
+| M22a | S | `KvmWorker` で `router.DeliverLocal` を代入しない | SURVIVED（合成ルート未テスト。§5） | — | C_RT_1 |
+| M22b | S | `KvmWorker` で `PeerDetached` を購読しない | SURVIVED（合成ルート未テスト。§5） | — | C_OWN_2 |
+
+第 1 ラウンドのスコア: S 8/11（72.7%）、L 9/13（69.2%）。
+
+#### 第 2 ラウンド（F3/F6/G2 修正後のツリー）
+
+- 修正後の作業ツリーの新しいコピー（270 ファイル）で実施。ベースライン Input 73/73、Service 91/91、Bridge 20/20、ビルド警告 0。
+- 11 件中 9 件 KILLED、2 件 SURVIVED、コンパイルエラー 0、タイムアウト 0。各 KILLED は、ミューテーションを入れたまま撃墜テストを単独で再実行して再現を確認した。復元は 270 ファイルの SHA-256 一致で確認。
+- M30 は生存したため、ログを検証するテストを追加し、別のコピーで再注入した（下表の「再試験」）。
+
+| ID | 種別 | 注入した欠陥 | 結果 | 検出したテスト | 契約 |
+|---|---|---|---|---|---|
+| M3（再実行） | S | `AttachPeer` で生きている同 ID セッションも置き換える | KILLED | `AttachPeer_LiveSessionWithSameId_IsNotReplaced` | C_BR_3 |
+| M23 | S | `SwitchTo` の `lock (_switchGate)` を外す | KILLED（単独 5/5 回失敗、無変更では 0/5） | `ReturnRacingTheHide_LeavesCursorVisibleWhileLocal`, `SwitchRacingTheLossCheck_IsNotUndoneByIt` | C_OWN_4, C_OWN_5 |
+| M24 | S | `ReturnLocalIfUnreachable` の `lock` を外す（本体は残す） | KILLED（単独 5/5 回失敗、無変更では 0/5） | `SwitchRacingTheLossCheck_IsNotUndoneByIt` | C_OWN_5 |
+| M25 | L | 戻す前の `IsReachable(id)` 確認を外す | KILLED | `ReturnLocalIfUnreachable_SameIdStillLive_KeepsOwner`, `LateDetachOfReplacedSession_KeepsHealthyOwner` ほか 1 件 | C_OWN_2, C_OWN_5 |
+| M26 | S | 「観測した持ち主か」の確認を外す | KILLED | `ReturnLocalIfUnreachable_OtherOwnerOrLocalIds_DoNothing`, `NonOwnerDropping_LeavesOwnershipAlone` | C_OWN_5 |
+| M27 | L | 常に戻さない（`return false`） | KILLED | `ReturnLocalIfUnreachable_OwnerWithoutLiveSession_ReturnsHome`, `OwnerDropping_ReturnsControlToThisMachine` ほか 1 件 | C_OWN_2 |
+| M28 | S | カーソル表示を旧方式（遷移ごとに隠す・戻ると表示）に戻す | SURVIVED（等価と判断。§3.3） | — | C_OWN_4 |
+| M28b | S | `_cursorHidden` を無視し毎回 Win32 を呼ぶ | KILLED | `CursorVisibility_FollowsOwnership`, `HideCursorWhenRemoteOff_NeverTouchesTheCursor` | C_OWN_4 |
+| M29 | S | `HideCursorWhenRemote` を無視する | KILLED | `HideCursorWhenRemoteOff_NeverTouchesTheCursor` | C_OWN_4 |
+| M30 | O | 戻したかどうかに関係なく 3020 を記録する | SURVIVED → 再試験で KILLED | `SessionLossReturn_IsLoggedOnlyWhenControlCameBack`（2 件記録され、1 件の期待に反して失敗） | [LOGGING.md](LOGGING.md) 3020 |
+| M30c（再試験で追加） | O | 戻しても 3020 を記録しない | KILLED | `SessionLossReturn_IsLoggedOnlyWhenControlCameBack`（0 件で失敗） | 同上 |
+| M30b | L | `ReturnLocalIfUnreachable` を呼ばない | KILLED | `OwnerDropping_ReturnsControlToThisMachine`, `DetachedPeerId_IsWhatTheReturnChecks` | C_OWN_2 |
+
+M30・M30c の再試験は、どちらもアサーション失敗による検出（コンパイル失敗ではない）。テストを追加した本体ツリーでは 400/400 が成功した。
+
+#### 累計スコア
+
+M3 は第 2 ラウンドの結果（KILLED）で 1 回だけ数える。第 1 ラウンドは古いツリーで測ったもので、再実行していない。つまり、累計は 2 つのツリーの結果を混ぜている。
+
+| 種別 | 累計 |
+|---|---|
+| S（安全性） | 14/17（82.4%）。M8（S/L）は別枠で 1/1 |
+| L（進行） | 12/16（75.0%） |
+| O（観測性） | 2/2（M30 は再試験後、M30c を含む） |
+| 全体 | 29/36（80.6%） |
+
+ミューテーションは代表的な箇所を手で選んだもので、網羅的ではない。スコアは「選んだ欠陥を検出できたか」を示すだけで、テスト全体の強さを示すものではない。
+
+### 3.3 生存ミューテーションへの対応
+
+| ID | 判断 | 根拠 | 残る確認方法 |
+|---|---|---|---|
+| M3 | 対応済み | テスト `AttachPeer_LiveSessionWithSameId_IsNotReplaced` を追加し、第 2 ラウンドで KILLED | — |
+| M30 | 対応済み | 3020 は `tools/Analyze-KvmDiag.ps1` の `OwnerDroppedWithoutReturn` 判定が読む契約のため、テスト `SessionLossReturn_IsLoggedOnlyWhenControlCameBack` を追加。再試験で M30・M30c とも KILLED | — |
+| M6 | 冗長な防御として許容 | 再接続器の dispose ガードを外しても、`DisposeAsync` が例外を投げないことは M7a を検出するテストが保証している | — |
+| M7a2 | 到達しないとして許容 | ポンプは自分で例外を捕捉する設計で、ポンプ待機の catch-all に例外が届かない | — |
+| M7b | 等価と判断（読解による論証であり、証明ではない） | `LegacyPeer.DisposeAsync` の CAS を外すと後片付けが 2 回走るが、各手順は `BestEffort` で例外を握り、`finally` で必ず完了する。呼び出し側から見える結果（例外なし・完了）は同じで、違いは重複した後片付けと診断ログだけ | 診断ログで `BestEffort` の失敗が多発していないか見る |
+| M28 | 等価と判断（読解による論証であり、証明ではない） | `_switchGate` が遷移を直列化するため、旧方式と導出方式で同じ表示・非表示の列になる。F6 の保護はロック側にあり、ロックを外す M23 は F6 のテストで検出される。M23 と M28 を同時に入れた場合は未試験 | — |
+| M21, M22a, M22b | 未テストとして残す | Win32 フックと合成ルート（`KvmWorker`）はホスト全体を起動しないと通らない（§5） | 実機手順（§6） |
+
+## 4. TLA+/TLC モデル
+
+詳細・実行方法・反例・実装対応表は [specs/tla/README.md](../specs/tla/README.md)。
+以下は **モデルについての結果** であり、C# 実装がモデルに一致することは示していない（Model GREEN / Implementation Conformance は §4.3 のとおり部分的）。
+
+### 4.1 設計どおりの構成（エラー無しを期待）
+
+仕様 md5 `8793f2410d1bbc0865a3edd5e4740e96`、TLC 2.19、Java 11、ワーカー 4。旧版の状態数とは比較できない（ハンドラーとゲートの意味を変えたため）。
+
+| 構成 | 範囲 | 生成 / 異なる状態数 | 結果 |
+|---|---|---|---|
+| `fixed` | セッション 3、ID 2、予算 4、送受両方向 | 1,746,046 / 421,533 | エラー無し |
+| `fixed-outbound-only` | 予算 5、送信側のみ、Liveness 3 種すべて | 1,773,099 / 359,625 | エラー無し |
+| `fixed-cursor-atomic` | `fixed` ＋カーソル表示モデル | 1,746,046 / 421,533 | エラー無し |
+| `fixed-larger-safety` | セッション 4、ID 3、カーソル表示モデル | 20,826,958 / 4,919,756 | エラー無し |
+| `fixed-larger-liveness` | セッション 4、ID 3、予算 3 | 888,594 / 263,635 | エラー無し |
+| `fixed-larger-outbound-liveness` | 同上、送信側のみ | 285,705 / 76,786 | エラー無し |
+
+どの構成も `HandlerChecksRegistry=TRUE`（F3 修正に対応）で、`C_OWN_EventuallyReturnsLocal` は Liveness を検査するすべての構成で成立した。
+`C_REC_EventuallyReconnects` は送信側のみの構成でだけ成立する。受信側も有効にすると F4 により成立しない（§4.3）。
+
+防御を 1 つだけ外した構成（エラー無しを期待）:
+
+| 構成 | 外した防御 | 結果 |
+|---|---|---|
+| `redundant-SwitchGateLock`（`-cursor` も） | `_switchGate` | エラー無し |
+| `redundant-PostSwitchRecheck` | 確定後の再確認（ゲートあり） | エラー無し |
+| `redundant-AtomicCursorEffect` | 所有権から導くカーソル表示（ゲートあり） | エラー無し |
+
+つまり、モデルの上では 3 つの防御のどれか 1 つを外しても安全性は保たれる。理由は、モデルではすべての切断がルーター削除の後に `PeerDetached` をちょうど 1 回出すから。実装には `PeerDetached` を出さない削除経路（`BridgeService.DisposeAsync`、停止時のみ）があり、モデル化していない。再確認を残すのはコードレビューによる判断で、モデルは必要とも不要とも示していない。
+
+### 4.2 欠陥フラグ（違反を期待）
+
+ワーカー 1。操作数は README §6 の最短反例（Liveness は対応する安全性の言い換え `shortest-*` で数えた）。
+
+| フラグ | 違反した性質 | 最短反例 | 対応する契約 / ミューテーション |
+|---|---|---|---|
+| `DisposeMayKillLoop=TRUE` | `C_REC_EventuallyReconnects` | 5 操作 | C_REC_1 / M6 |
+| `AutoDetach=FALSE` | `C_BR_EventuallyDetached` | 5 | C_BR_1 / M1, M4 |
+| `InstanceCheckedRemove=FALSE` | `C_BR_NoStaleEviction`, `C_BR_DetachOnce`, `C_BR_UniqueInstance`（受信側有効時） | 10 / 12 / 9 | C_BR_2 / M2 |
+| `ReplaceLostOnAttach=FALSE` | `C_REC_EventuallyReconnects` | 8 | C_BR_3 / M3 |
+| `ReachabilityGate=FALSE` | `C_OWN_GateAtDecision` | 1 | C_OWN_1 / M11 |
+| `ReturnLocalOnDetach=FALSE` | `C_OWN_EventuallyReturnsLocal` | 9 | C_OWN_2 / M13, M27, M30b |
+| `PostSwitchRecheck=FALSE`（`SwitchGateLock=FALSE` と同時） | `C_OWN_EventuallyReturnsLocal` | 9 | C_OWN_2 / M12 |
+| `InboundDisposeOnDetach=FALSE` | `C_BR_InboundEventuallyDisposed` | 6 | C_BR_4 / M5 |
+| `AtomicCursorEffect=FALSE`（`SwitchGateLock=FALSE` と同時） | `C_OWN_CursorMatchesOwner` | 11 | C_OWN_4 / F6 / M23 |
+| `HandlerChecksRegistry=FALSE` | `C_OWN_NoSpuriousReturn`（不変条件）、`C_OWN_ReturnOnlyIfUnregistered`（アクション性質） | 11 | C_OWN_5 / F3 / M25 |
+
+非空虚性:
+- 18 個の到達性ウィットネスがすべて到達可能。
+- `witness-HandlerReturn`（修正後のフラグ）で、ガード付きハンドラーが死んだ未登録の持ち主から操作を戻せることを確認（9 操作）。修正が「何もしない」ことで性質を満たしているのではない。
+- `witness-LateDetachKept`（修正後）と `witness-SpuriousReturn`（修正前）は同じ 11 操作で、違いはフラグだけ。ガードが旧来の誤った戻りだけを止めていることを示す。
+- `witness-DeadOwner` で Liveness の前提（持ち主が死ぬ）に 7 操作で到達。
+- `C_OWN_NoSpuriousReturn` は修正後のフラグではほぼトートロジー。検出力の根拠は修正前フラグで違反することにある。
+- `C_REC_SingleLive` を破るフラグはまだ無い（壊れうることをモデル上示せていない）。
+
+### 4.3 モデルが見つけた問題と実装への反映
+
+| ID | 内容 | 対応 |
+|---|---|---|
+| F1 | 確定後の再確認もゲートも無いと、切断と切替の競合で所有権が死んだ ID に残る | 実装済み（`SwitchTo` の再確認と `_switchGate`）。M12 で検出可能 |
+| F2 | ゲートが無い場合、再確認と切断ハンドラーはどちらも必要。ハンドラーはゲートの有無にかかわらず必要 | 両方実装済み |
+| F3 | 同じ ID の新セッションに置き換わった後、古いセッションの切断通知で、正常な相手から操作が戻ってしまう | 修正済み: `SessionLossHandler` → `MachineSwitcher.ReturnLocalIfUnreachable`（持ち主確認と `IsReachable` をゲート内で実行）。テスト `LateDetachOfReplacedSession_KeepsHealthyOwner`, `ReturnLocalIfUnreachable_SameIdStillLive_KeepsOwner`。モデル `buggy-HandlerChecksRegistry` |
+| F4 | 同じ ID の受信セッションと送信セッションが衝突すると、後の方が拒否される。送信側はつながったまま、ルーティングされずに残る | **未対応（仕様判断待ち）**。§7 |
+| F5 | dispose 済みセッションが一時的にルーターに残る | 許容（ゲートとハンドラーが耐える）。厳密に禁止するのは仕様変更 |
+| F6 | カーソルの表示・非表示が所有権と原子的でないため、ローカルに戻ってもカーソルが消えたままになりうる（`HideCursorWhenRemote` 既定 true） | 修正済み: `_switchGate` 内で `ApplyCursorVisibility` が所有権から表示を導く。テスト `ReturnRacingTheHide_LeavesCursorVisibleWhileLocal`, `CursorVisibility_FollowsOwnership`, `SwitchRevertedByRecheck_LeavesCursorVisible`。モデル `buggy-AtomicCursorEffect` |
+| G2 | 切断ハンドラーの「持ち主を読む → 戻す」が 2 段階で、間に入った利用者の切替を取り消しうる | 修正済み: 同じ `lock (_switchGate)` 内で判定と戻しを行う。テスト `SwitchRacingTheLossCheck_IsNotUndoneByIt`（M24 を 5/5 検出）。**TLC では示していない**: モデルのハンドラーは仮定により 1 ステップで原子的なため、この競合を表現できない |
+| G3 | 置き換え時、`RemovePeer` と `AddPeer` の間に `HasPeer` が一瞬 false を返しうる | 未対応・未モデル化。安全側（切替の拒否・巻き戻し）に倒れる UX 上の跳ね返り |
+| G8 | `_switchGate` はコールバック（`sendRemote`、カーソル移動、`RemoteEntered`、`Switched`、カーソル表示）をまたいで保持される | デッドロック非発生は TLC ではなくコードレビューのみ（§5） |
+
+モデルと実装の対応（ファイル:行）は README §8、モデルの外にある経路は README §9.2 を参照。
+
+## 5. Backward: テストされていない実装（既知のギャップ）
+
+| 箇所 | 内容 | 理由 | 代替の確認方法 |
+|---|---|---|---|
+| `KvmWorker`（合成ルート） | `router.DeliverLocal` の代入、`PeerDetached` 購読、`isReachable: router.HasPeer` の配線 | ホスト全体（トランスポート・Win32 フック）を起動しないと通らない | 実機手順（§6） |
+| `InputEngine` のリモート端経路 | `ForwardRemoteMouseMove` → `TryRemoteEdgeHit`（100 ms スロットル） | Win32 低レベルフックに依存 | 実機手順（§6） |
+| `InputInjector` | `SendInput` 呼び出し | Win32 依存 | 実機手順（§6） |
+| `MachineSwitcher._switchGate` のデッドロック非発生 | ロックはコールバック（`sendRemote` = 投げっぱなしの `DispatchLocalAsync`、`SetCursorPos`、`RemoteEntered`）をまたいで保持される | TLA+ はロック保持中のコールバックをモデル化していない。テストは単一ロックの直列化だけを確認 | コードレビュー: どのコールバックも、switcher を呼び返す他コンポーネントのロックを取らない（2026-10-07 時点。`ownership.Switched` の購読者 `InputEngine.OnOwnershipSwitched` も `Volatile` 書き込みのみ）。低レベルフックのスレッドは、他スレッドの切替（ログ書き込みを含む）が終わるまで待つことがある。待ち時間と `LowLevelHooksTimeout` の関係は未測定 |
+| `CursorParker` の実 Win32 `ShowCursor` | Win32 の表示カウンタは呼び出しスレッド単位の可能性がある。切替は複数スレッド（フック、ブリッジ、IPC）から呼ばれるため、隠した後に別スレッドから表示しても戻らない、またはウィンドウを持たないスレッドからでは見た目に効かない可能性がある（G7） | Win32 依存。テストは差し替え口（`setCursorHidden`）までしか見ていない | 実機手順（§6 手順 7） |
+
+## 6. 実機確認手順（エージェントは未実施）
+
+1. 2 台目の PC で MWB（または otak-kvm）を起動しておく。
+2. このマシンで `dotnet run --project src/OtakKvm.Service` を実行する（ユーザーセッションで実行。サービス＝セッション 0 では `SendInput` が効かない）。
+3. 画面端を越えて相手側へ移動し、キー入力が相手に届くことを確認する。
+4. 相手画面の反対側の端へ押し付けて、このマシンへ戻ることを確認する。
+5. 相手側に居る状態で LAN ケーブルを抜き、数秒以内にこのマシンへ操作が戻ることを確認する。
+6. ケーブルを戻し、再接続のログ（[LOGGING.md](LOGGING.md)）が出て、再び端越えできることを確認する。
+7. 相手側に居る間はこのマシンのカーソルが消え、手順 4・5 のどちらで戻ってもカーソルが表示されることを確認する（`HideCursorWhenRemote` 既定 true）。
+
+## 7. 残存リスク（未対応・未検証）
+
+| 項目 | 内容 | 状態 |
+|---|---|---|
+| ブロードキャスト入力 | ローカルで捕捉した入力は `Target = None`。ピアが 2 台以上だと全員に届く | 未対応 |
+| F4 受信・送信セッションの ID 衝突 | 同じ相手と受信・送信の両方で生きたセッションができると、後の方が拒否され、送信側は接続したままルーティングされない | 仕様判断待ち |
+| MWB 1 台に 2 セッション | 受信と送信で異なる MachineId になることがある。9004 で警告するが統合はしない | 未対応（ログで検出可能） |
+| Legacy への `MachineFocusEvent` | MWB の線上形式に対応が無く、Legacy 相手には入口座標が伝わらない | 未対応 |
+| IPC `switchActiveMachine` | スタブのまま | 未対応 |
+| セッション 0 の `SendInput` | サービスとして動かすと注入が効かない（ユーザーセッション実行が必要） | 設計上の制約 |
+| `PairingFlowTests.PairAsync_ValidPin_BothSidesPersistFingerprint` | 並列負荷下で `QuicException` により 1 回失敗。単独実行では成功。HEAD 基準でも再現したため今回の変更とは無関係だが、原因は未調査 | 未調査 |
+| `PairingFlowTests.PairAsync_WrongPin_IsRejectedWithReason` | 2026-10-08 の最終検証の全体実行で `QuicException: Connection aborted by peer` により 1 回失敗。単独で 3 回再実行し 3 回とも成功。CLAUDE.md では既知の不安定テストとして扱われているが、原因の裏付けは無い | 未調査 |
+| テストの一時ファイル | `PairingFlowTests` は `%TEMP%\pair-server-*.json` / `pair-client-*.json` を削除しない（1 日の実行で 64 個。2026-10-08 に削除済み） | 未対応 |
+| Debug ログ量 | 既定で diag sink は Debug。長時間運用時の量は未測定（ローテーション 20 MB × 7） | 未測定 |
+| G3 置き換え中の `HasPeer` | 同じ ID のセッション置き換えでは `RemovePeer` と `AddPeer` の間に一瞬 ID が未登録になり、同時に走った切替が拒否・巻き戻されうる（安全側に倒れる UX 上の跳ね返り） | 未対応・未モデル化 |
+| マトリクス保存中の端越え | リモート端の判定は `_switchGate` 内でマトリクスを読む。`MatrixStore.Current` はファイル書き込み中と同じロックを取るため、ピア接続でマトリクスを保存している間、端越えがファイル書き込み 1 回分待たされうる | 未測定 |
+| 切断ハンドラーの例外 | `BridgeService` はハンドラーの例外をログ（`PeerDetachedHandlerFailed`）に記録して握りつぶす。`ReturnLocalIfUnreachable` が例外を投げた場合、所有権は死んだ ID に残る（モデルは例外を仮定していない） | 未検証（ログで検出可能） |

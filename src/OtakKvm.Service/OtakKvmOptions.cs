@@ -124,6 +124,12 @@ public sealed class OtakKvmOptions
     /// addresses or hostnames.
     /// </summary>
     public Dictionary<string, string> IpMappings { get; set; } = [];
+
+    /// <summary>
+    /// Diagnostics log file and periodic health snapshot. Not part of a
+    /// named profile; it always comes from appsettings / environment.
+    /// </summary>
+    public DiagnosticsOptions Diagnostics { get; set; } = new();
 }
 
 /// <summary>

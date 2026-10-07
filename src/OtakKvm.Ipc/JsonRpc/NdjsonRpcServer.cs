@@ -1,8 +1,10 @@
+using System.Collections.Concurrent;
 using System.IO.Pipes;
 using System.Text;
 using System.Text.Json;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
+using OtakKvm.Core.Diagnostics;
 
 namespace OtakKvm.Ipc.JsonRpc;
 
@@ -15,9 +17,10 @@ namespace OtakKvm.Ipc.JsonRpc;
 /// <remarks>
 /// Methods are registered via <see cref="RegisterMethod{TResult}"/>; each
 /// handler receives the raw <see cref="JsonElement"/> params and returns
-/// a strongly-typed result that the server serializes back. The server
-/// accepts a single connection at a time (sufficient because only the
-/// tray app connects).
+/// a strongly-typed result that the server serializes back. Multiple
+/// concurrent clients are supported — the App's tray loop, main window,
+/// and each settings page view can all hold their own connection without
+/// fighting over a single pipe slot.
 /// </remarks>
 public sealed class NdjsonRpcServer : IAsyncDisposable
 {
@@ -30,8 +33,7 @@ public sealed class NdjsonRpcServer : IAsyncDisposable
     private readonly ILogger _logger;
     private readonly Dictionary<string, Func<JsonElement?, CancellationToken, Task<object?>>> _methods = new();
     private readonly CancellationTokenSource _cts = new();
-    private readonly SemaphoreSlim _writeLock = new(1, 1);
-    private StreamWriter? _activeWriter;
+    private readonly ConcurrentDictionary<ClientSession, byte> _clients = new();
     private Task? _acceptLoop;
 
     public NdjsonRpcServer(string pipeName, ILogger? logger = null)
@@ -72,12 +74,20 @@ public sealed class NdjsonRpcServer : IAsyncDisposable
                 pipe = new NamedPipeServerStream(
                     _pipeName,
                     PipeDirection.InOut,
-                    maxNumberOfServerInstances: 1,
+                    maxNumberOfServerInstances: NamedPipeServerStream.MaxAllowedServerInstances,
                     PipeTransmissionMode.Byte,
                     PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
                 await pipe.WaitForConnectionAsync(ct).ConfigureAwait(false);
-                _logger.LogInformation("IPC client connected");
-                await ServeClientAsync(pipe, ct).ConfigureAwait(false);
+                _logger.LogDebug(KvmLogEvents.IpcClientConnected, "IPC client connected");
+
+                // Fire-and-forget: serve this client on its own task so the
+                // accept loop can immediately spin up a fresh pipe instance
+                // for the next connecting client. Without this, any client
+                // holding a long-lived connection (push subscriber) would
+                // starve everyone else.
+                var clientPipe = pipe;
+                pipe = null;
+                _ = Task.Run(() => ServeClientAsync(clientPipe, ct), ct);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
@@ -96,96 +106,109 @@ public sealed class NdjsonRpcServer : IAsyncDisposable
 
     private async Task ServeClientAsync(NamedPipeServerStream pipe, CancellationToken ct)
     {
-        using var reader = new StreamReader(pipe, Encoding.UTF8, leaveOpen: true);
-        using var writer = new StreamWriter(pipe, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false))
+        using (pipe)
+        using (var reader = new StreamReader(pipe, Encoding.UTF8, leaveOpen: true))
+        using (var writer = new StreamWriter(pipe, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false))
         {
             AutoFlush = true,
-        };
-
-        Volatile.Write(ref _activeWriter, writer);
-        try
+        })
         {
-        while (!ct.IsCancellationRequested && pipe.IsConnected)
-        {
-            string? line;
+            var session = new ClientSession(writer);
+            _clients.TryAdd(session, 0);
+            var disconnectReason = "Closed";
+            Exception? disconnectFailure = null;
             try
             {
-                line = await reader.ReadLineAsync(ct).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested)
-            {
-                return;
-            }
-            catch (IOException)
-            {
-                return;
-            }
+                while (!ct.IsCancellationRequested && pipe.IsConnected)
+                {
+                    string? line;
+                    try
+                    {
+                        line = await reader.ReadLineAsync(ct).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                    {
+                        disconnectReason = "Cancelled";
+                        return;
+                    }
+                    catch (IOException ex)
+                    {
+                        disconnectReason = "Failed";
+                        disconnectFailure = ex;
+                        return;
+                    }
 
-            if (line is null)
-            {
-                return;
-            }
+                    if (line is null)
+                    {
+                        return;
+                    }
 
-            RpcRequest? req;
-            try
-            {
-                req = JsonSerializer.Deserialize<RpcRequest>(line, Options);
-            }
-            catch (JsonException)
-            {
-                await WriteAsync(writer, new RpcResponse("2.0", null, null,
-                    new RpcError(RpcErrorCode.ParseError, "Invalid JSON", null)), ct)
-                    .ConfigureAwait(false);
-                continue;
-            }
+                    RpcRequest? req;
+                    try
+                    {
+                        req = JsonSerializer.Deserialize<RpcRequest>(line, Options);
+                    }
+                    catch (JsonException)
+                    {
+                        await WriteAsync(session, new RpcResponse("2.0", null, null,
+                            new RpcError(RpcErrorCode.ParseError, "Invalid JSON", null)), ct)
+                            .ConfigureAwait(false);
+                        continue;
+                    }
 
-            if (req is null)
-            {
-                continue;
-            }
+                    if (req is null)
+                    {
+                        continue;
+                    }
 
-            if (!_methods.TryGetValue(req.Method, out var handler))
-            {
-                await WriteAsync(writer, new RpcResponse("2.0", req.Id, null,
-                    new RpcError(RpcErrorCode.MethodNotFound,
-                        $"Method not found: {req.Method}", null)), ct)
-                    .ConfigureAwait(false);
-                continue;
-            }
+                    if (!_methods.TryGetValue(req.Method, out var handler))
+                    {
+                        await WriteAsync(session, new RpcResponse("2.0", req.Id, null,
+                            new RpcError(RpcErrorCode.MethodNotFound,
+                                $"Method not found: {req.Method}", null)), ct)
+                            .ConfigureAwait(false);
+                        continue;
+                    }
 
-            try
-            {
-                var resultObject = await handler(req.Params, ct).ConfigureAwait(false);
-                var resultJson = resultObject is null
-                    ? (JsonElement?)null
-                    : JsonSerializer.SerializeToElement(resultObject, Options);
-                await WriteAsync(writer, new RpcResponse("2.0", req.Id, resultJson, null), ct)
-                    .ConfigureAwait(false);
+                    try
+                    {
+                        var resultObject = await handler(req.Params, ct).ConfigureAwait(false);
+                        var resultJson = resultObject is null
+                            ? (JsonElement?)null
+                            : JsonSerializer.SerializeToElement(resultObject, Options);
+                        await WriteAsync(session, new RpcResponse("2.0", req.Id, resultJson, null), ct)
+                            .ConfigureAwait(false);
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger.LogWarning(ex, "IPC method {Method} threw", req.Method);
+                        await WriteAsync(session, new RpcResponse("2.0", req.Id, null,
+                            new RpcError(RpcErrorCode.InternalError, ex.Message, null)), ct)
+                            .ConfigureAwait(false);
+                    }
+                }
             }
-            catch (Exception ex)
+            finally
             {
-                _logger.LogWarning(ex, "IPC method {Method} threw", req.Method);
-                await WriteAsync(writer, new RpcResponse("2.0", req.Id, null,
-                    new RpcError(RpcErrorCode.InternalError, ex.Message, null)), ct)
-                    .ConfigureAwait(false);
+                _clients.TryRemove(session, out _);
+                _logger.LogDebug(
+                    KvmLogEvents.IpcClientDisconnected,
+                    disconnectFailure,
+                    "IPC client disconnected ({Reason}), {RemainingClients} client(s) left",
+                    disconnectReason,
+                    _clients.Count);
             }
-        }
-        }
-        finally
-        {
-            Volatile.Write(ref _activeWriter, null);
         }
     }
 
     /// <summary>
-    /// Push a JSON-RPC 2.0 notification to the currently connected client,
-    /// if any. Silently no-ops when nobody is connected or the write fails
-    /// (the client will reconnect on its own).
+    /// Push a JSON-RPC 2.0 notification to every currently connected
+    /// client. Silently no-ops when nobody is connected or an individual
+    /// write fails (the client will reconnect on its own).
     /// </summary>
     public async Task NotifyAsync(string method, object? parameters, CancellationToken ct = default)
     {
-        var writer = Volatile.Read(ref _activeWriter);
-        if (writer is null)
+        if (_clients.IsEmpty)
         {
             return;
         }
@@ -196,32 +219,39 @@ public sealed class NdjsonRpcServer : IAsyncDisposable
         var note = new RpcRequest("2.0", null, method, paramsElement);
         var json = JsonSerializer.Serialize(note, Options);
 
-        await _writeLock.WaitAsync(ct).ConfigureAwait(false);
-        try
+        foreach (var session in _clients.Keys)
         {
-            await writer.WriteLineAsync(json.AsMemory(), ct).ConfigureAwait(false);
-        }
-        catch (IOException)
-        {
-            Volatile.Write(ref _activeWriter, null);
-        }
-        finally
-        {
-            _writeLock.Release();
+            await session.Lock.WaitAsync(ct).ConfigureAwait(false);
+            try
+            {
+                await session.Writer.WriteLineAsync(json.AsMemory(), ct).ConfigureAwait(false);
+            }
+            catch (IOException)
+            {
+                _clients.TryRemove(session, out _);
+            }
+            catch (ObjectDisposedException)
+            {
+                _clients.TryRemove(session, out _);
+            }
+            finally
+            {
+                session.Lock.Release();
+            }
         }
     }
 
-    private async ValueTask WriteAsync(StreamWriter writer, RpcResponse resp, CancellationToken ct)
+    private static async ValueTask WriteAsync(ClientSession session, RpcResponse resp, CancellationToken ct)
     {
         var json = JsonSerializer.Serialize(resp, Options);
-        await _writeLock.WaitAsync(ct).ConfigureAwait(false);
+        await session.Lock.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            await writer.WriteLineAsync(json.AsMemory(), ct).ConfigureAwait(false);
+            await session.Writer.WriteLineAsync(json.AsMemory(), ct).ConfigureAwait(false);
         }
         finally
         {
-            _writeLock.Release();
+            session.Lock.Release();
         }
     }
 
@@ -245,6 +275,13 @@ public sealed class NdjsonRpcServer : IAsyncDisposable
         }
 
         _cts.Dispose();
-        _writeLock.Dispose();
+    }
+
+    private sealed class ClientSession
+    {
+        public StreamWriter Writer { get; }
+        public SemaphoreSlim Lock { get; } = new(1, 1);
+
+        public ClientSession(StreamWriter writer) => Writer = writer;
     }
 }

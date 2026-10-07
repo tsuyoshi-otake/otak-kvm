@@ -1,31 +1,35 @@
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
+using OtakKvm.Core.Diagnostics;
+using OtakKvm.Transport.Legacy.Crypto;
 
 namespace OtakKvm.Transport.Legacy.Session;
 
 /// <summary>
 /// Long-running reconnect loop for a single legacy peer. On construction
-/// the loop connects to the given <paramref name="host"/>:<paramref name="port"/>,
-/// invokes <paramref name="onConnected"/> with the established
-/// <see cref="LegacyPeer"/>, and waits for the peer's read pump to
-/// complete. On failure (connect-time or mid-session) the loop sleeps
-/// with exponential backoff and retries. This is the <b>main reliability
-/// win</b> over Microsoft Mouse Without Borders — MWB's reconnect bails
-/// out after a handful of failures; we retry forever with graceful
-/// backoff until the transport is cancelled.
+/// the loop connects to the given <paramref name="host"/> by probing each
+/// of the <see cref="LegacyConnectionCandidate"/>s in turn, invokes the
+/// caller-supplied hook with the established <see cref="LegacyPeer"/>,
+/// and waits for the peer's read pump to complete. On failure (connect-
+/// time or mid-session) the loop sleeps with exponential backoff and
+/// retries. This is the <b>main reliability win</b> over Microsoft Mouse
+/// Without Borders — MWB's reconnect bails out after a handful of
+/// failures; we retry forever with graceful backoff until the transport
+/// is cancelled.
 /// </summary>
 /// <remarks>
-/// <para>
-/// Backoff schedule (per-attempt delay): 1s, 2s, 4s, 8s, 16s, 30s-cap.
-/// Reset to 0 on successful connect or
-/// <see cref="NotifyNetworkResume"/>.
-/// </para>
-/// <para>
-/// <see cref="NotifyNetworkResume"/> is meant to be wired up to
+/// <para>Auto-negotiation: supplying more than one candidate makes the
+/// loop probe each in order (port + compat pairs), using whichever
+/// accepts the handshake. The winning candidate is stuck first on the
+/// next reconnect so steady-state reconnects don't pay the full probe
+/// cost.</para>
+/// <para>Backoff schedule (per-round delay): 1s, 2s, 4s, 8s, 16s, 30s-cap.
+/// Reset to 0 on a successful connect or
+/// <see cref="NotifyNetworkResume"/>.</para>
+/// <para><see cref="NotifyNetworkResume"/> is meant to be wired up to
 /// <c>Microsoft.Win32.SystemEvents.PowerModeChanged</c> on the Service
 /// side — the reconnector itself stays cross-platform-neutral so the
-/// test project can exercise it without Windows-only types.
-/// </para>
+/// test project can exercise it without Windows-only types.</para>
 /// </remarks>
 public sealed class LegacyReconnector : IAsyncDisposable
 {
@@ -39,26 +43,64 @@ public sealed class LegacyReconnector : IAsyncDisposable
         TimeSpan.FromSeconds(30),
     ];
 
+    private static readonly TimeSpan SingleCandidateTimeout = TimeSpan.FromSeconds(60);
+    private static readonly TimeSpan ProbeCandidateTimeout = TimeSpan.FromSeconds(6);
+
     private readonly string _host;
-    private readonly int _port;
-    private readonly LegacyPeerContext _context;
+    private readonly IReadOnlyList<LegacyConnectionCandidate> _candidates;
+    private readonly Func<MwbCompat, LegacyPeerContext> _contextFactory;
     private readonly Func<LegacyPeer, CancellationToken, Task> _onConnected;
     private readonly ILogger _logger;
     private readonly CancellationTokenSource _cts = new();
     private readonly SemaphoreSlim _wake = new(0);
     private Task? _loop;
     private int _attempt;
+    private LegacyConnectionCandidate? _lastWinner;
 
+    /// <summary>
+    /// Single-candidate convenience constructor. Used for code paths where
+    /// the caller already knows the exact (port, compat) pair to dial,
+    /// e.g. a test harness or a peer added with all fields explicit.
+    /// </summary>
     public LegacyReconnector(
         string host,
         int port,
         LegacyPeerContext context,
         Func<LegacyPeer, CancellationToken, Task> onConnected,
         ILogger? logger = null)
+        : this(
+            host,
+            [new LegacyConnectionCandidate(port, context.Compat)],
+            _ => context,
+            onConnected,
+            logger)
+    {
+    }
+
+    /// <summary>
+    /// Multi-candidate constructor. Each round of the reconnect loop
+    /// probes the candidates in order until one succeeds; the winner is
+    /// remembered and tried first on subsequent reconnects.
+    /// </summary>
+    /// <param name="contextFactory">Builds a <see cref="LegacyPeerContext"/>
+    /// for a given compat mode. Invoked per-candidate so that each probe
+    /// uses a fresh context with the right <see cref="MwbCompat"/>.</param>
+    public LegacyReconnector(
+        string host,
+        IReadOnlyList<LegacyConnectionCandidate> candidates,
+        Func<MwbCompat, LegacyPeerContext> contextFactory,
+        Func<LegacyPeer, CancellationToken, Task> onConnected,
+        ILogger? logger = null)
     {
         _host = host ?? throw new ArgumentNullException(nameof(host));
-        _port = port;
-        _context = context ?? throw new ArgumentNullException(nameof(context));
+        ArgumentNullException.ThrowIfNull(candidates);
+        if (candidates.Count == 0)
+        {
+            throw new ArgumentException("At least one candidate is required", nameof(candidates));
+        }
+
+        _candidates = candidates;
+        _contextFactory = contextFactory ?? throw new ArgumentNullException(nameof(contextFactory));
         _onConnected = onConnected ?? throw new ArgumentNullException(nameof(onConnected));
         _logger = logger ?? NullLogger.Instance;
     }
@@ -70,7 +112,30 @@ public sealed class LegacyReconnector : IAsyncDisposable
             throw new InvalidOperationException("Reconnector is already running.");
         }
 
-        _loop = Task.Run(() => RunLoopAsync(_cts.Token));
+        _loop = Task.Run(() => RunSupervisedAsync(_cts.Token));
+    }
+
+    /// <summary>
+    /// Wraps the loop so its end is always logged: a loop that dies without
+    /// a trace is exactly the failure the analysis tooling must be able to
+    /// see (<see cref="KvmLogEvents.ReconnectLoopStopped"/>).
+    /// </summary>
+    private async Task RunSupervisedAsync(CancellationToken ct)
+    {
+        try
+        {
+            await RunLoopAsync(ct).ConfigureAwait(false);
+            _logger.LogInformation(
+                KvmLogEvents.ReconnectLoopStopped,
+                "Legacy reconnector for {Host} stopped ({Reason})", _host, "Cancelled");
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(
+                KvmLogEvents.ReconnectLoopStopped,
+                ex, "Legacy reconnector for {Host} stopped ({Reason})", _host, "Faulted");
+            throw;
+        }
     }
 
     /// <summary>
@@ -109,27 +174,106 @@ public sealed class LegacyReconnector : IAsyncDisposable
         return BackoffLadder[idx];
     }
 
+    private IEnumerable<LegacyConnectionCandidate> OrderedCandidates()
+    {
+        var winner = _lastWinner;
+        if (winner is not null)
+        {
+            yield return winner.Value;
+        }
+
+        foreach (var c in _candidates)
+        {
+            if (winner is not null && c.Equals(winner.Value))
+            {
+                continue;
+            }
+
+            yield return c;
+        }
+    }
+
+    private async Task<LegacyPeer?> TryConnectRoundAsync(CancellationToken ct)
+    {
+        // When only one candidate is configured we keep the historic
+        // 60-second connect timeout so slow WANs still succeed. With
+        // multiple candidates we cap each probe so the full round
+        // completes within a sensible window even if one is totally
+        // unroutable.
+        var perCandidateTimeout = _candidates.Count == 1
+            ? SingleCandidateTimeout
+            : ProbeCandidateTimeout;
+
+        foreach (var cand in OrderedCandidates())
+        {
+            if (ct.IsCancellationRequested)
+            {
+                return null;
+            }
+
+            _logger.LogDebug(
+                KvmLogEvents.ReconnectCandidateProbing,
+                "Legacy reconnector probing {Host}:{Port} [{Compat}]",
+                _host, cand.Port, cand.Compat);
+
+            try
+            {
+                using var probeCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                probeCts.CancelAfter(perCandidateTimeout);
+
+                var ctx = _contextFactory(cand.Compat);
+                var peer = await LegacyPeer.ConnectAsync(
+                    _host, cand.Port, ctx, _logger, probeCts.Token).ConfigureAwait(false);
+
+                _lastWinner = cand;
+                return peer;
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                return null;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(
+                    KvmLogEvents.ReconnectCandidateRejected,
+                    ex,
+                    "Legacy reconnector candidate {Host}:{Port} [{Compat}] did not accept",
+                    _host, cand.Port, cand.Compat);
+            }
+        }
+
+        return null;
+    }
+
     private async Task RunLoopAsync(CancellationToken ct)
     {
+        // Rounds that failed since the last successful connect: the number
+        // the logs call "Attempt" (1-based on a round, 0 after a clean
+        // drop). Unlike the backoff-ladder index it keeps counting past the
+        // 30 s cap, so a long outage is measurable. Loop-thread only.
+        var failedRounds = 0;
         while (!ct.IsCancellationRequested)
         {
             LegacyPeer? peer = null;
             try
             {
                 _logger.LogInformation(
-                    "Legacy reconnector connecting to {Host}:{Port} (attempt {Attempt})",
-                    _host, _port, _attempt);
+                    KvmLogEvents.ReconnectAttemptStarted,
+                    "Legacy reconnector connecting to {Host} (attempt {Attempt}, {Candidates} candidate(s))",
+                    _host, failedRounds + 1, _candidates.Count);
 
-                using var connectCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                connectCts.CancelAfter(TimeSpan.FromSeconds(60));
-
-                peer = await LegacyPeer.ConnectAsync(
-                    _host, _port, _context, _logger, connectCts.Token).ConfigureAwait(false);
+                peer = await TryConnectRoundAsync(ct).ConfigureAwait(false);
+                if (peer is null)
+                {
+                    throw new InvalidOperationException("No candidate accepted the connection");
+                }
 
                 Interlocked.Exchange(ref _attempt, 0);
                 _logger.LogInformation(
-                    "Legacy reconnector connected: peer {Id} '{Name}'",
-                    peer.Id, peer.DisplayName);
+                    KvmLogEvents.ReconnectConnected,
+                    "Legacy reconnector connected to {Host} on attempt {Attempt}: peer {PeerId} '{Name}'",
+                    _host, failedRounds + 1, peer.Id, peer.DisplayName);
+                failedRounds = 0;
 
                 await _onConnected(peer, ct).ConfigureAwait(false);
 
@@ -139,7 +283,9 @@ public sealed class LegacyReconnector : IAsyncDisposable
                 // contention) we might never observe the FIN. Poll the
                 // socket as a belt-and-braces drop detector.
                 await WaitForPeerDropAsync(peer, ct).ConfigureAwait(false);
-                _logger.LogInformation("Legacy reconnector: peer {Id} dropped", peer.Id);
+                _logger.LogInformation(
+                    KvmLogEvents.ReconnectPeerDropped,
+                    "Legacy reconnector: peer {PeerId} dropped", peer.Id);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
@@ -147,14 +293,44 @@ public sealed class LegacyReconnector : IAsyncDisposable
             }
             catch (Exception ex)
             {
-                _logger.LogWarning(ex,
-                    "Legacy reconnector attempt {Attempt} failed", _attempt);
+                failedRounds++;
+
+                // The stack is identical every round of an outage: keep it
+                // for the first failure, then only the message.
+                if (failedRounds == 1)
+                {
+                    _logger.LogWarning(
+                        KvmLogEvents.ReconnectAttemptFailed,
+                        ex,
+                        "Legacy reconnector attempt {Attempt} for {Host} failed (all candidates): {Error}",
+                        failedRounds, _host, ex.Message);
+                }
+                else
+                {
+                    _logger.LogWarning(
+                        KvmLogEvents.ReconnectAttemptFailed,
+                        "Legacy reconnector attempt {Attempt} for {Host} failed (all candidates): {Error}",
+                        failedRounds, _host, ex.Message);
+                }
             }
             finally
             {
+                // A teardown failure must never end the loop: before this
+                // guard, a reset socket made DisposeAsync throw out of the
+                // finally, the unobserved loop task died, and the peer was
+                // never redialled until the service restarted.
                 if (peer is not null)
                 {
-                    await peer.DisposeAsync().ConfigureAwait(false);
+                    try
+                    {
+                        await peer.DisposeAsync().ConfigureAwait(false);
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger.LogDebug(
+                            KvmLogEvents.ReconnectDisposeFailed,
+                            ex, "Legacy reconnector: dispose of peer {PeerId} for {Host} failed", peer.Id, _host);
+                    }
                 }
             }
 
@@ -167,7 +343,9 @@ public sealed class LegacyReconnector : IAsyncDisposable
             _attempt = Math.Min(_attempt + 1, BackoffLadder.Length - 1);
 
             _logger.LogInformation(
-                "Legacy reconnector sleeping {Delay} before retry", delay);
+                KvmLogEvents.ReconnectBackoff,
+                "Legacy reconnector for {Host} sleeping {DelayMs} ms before retry (attempt {Attempt} ended)",
+                _host, (long)delay.TotalMilliseconds, failedRounds);
 
             using var delayCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             try
@@ -182,7 +360,8 @@ public sealed class LegacyReconnector : IAsyncDisposable
                 if (winner == wakeTask)
                 {
                     _logger.LogInformation(
-                        "Legacy reconnector woken by NotifyNetworkResume");
+                        KvmLogEvents.ReconnectWoken,
+                        "Legacy reconnector for {Host} woken by NotifyNetworkResume", _host);
                 }
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -212,17 +391,10 @@ public sealed class LegacyReconnector : IAsyncDisposable
 
             if (!peer.IsTcpConnected)
             {
-                // Kernel hasn't delivered FIN to the blocked read yet. Force
-                // the pumps to shut down so the loop can retry immediately.
-                // Don't await DisposeAsync — under parallel-test CPU pressure
-                // the peer's DisposeAsync itself can block on the hung read
-                // pump. Fire-and-forget lets the outer loop proceed
-                // immediately; dispose finishes in the background.
-                _ = Task.Run(async () =>
-                {
-                    try { await peer.DisposeAsync().ConfigureAwait(false); }
-                    catch { }
-                });
+                // Kernel hasn't delivered FIN to the blocked read yet. Return
+                // so the caller's finally disposes the peer; LegacyPeer's
+                // teardown is bounded (it closes the socket to unblock a
+                // wedged pump) and idempotent.
                 return;
             }
         }
@@ -251,3 +423,9 @@ public sealed class LegacyReconnector : IAsyncDisposable
         _wake.Dispose();
     }
 }
+
+/// <summary>
+/// One port/compat pair the reconnector will probe in order. Use a list
+/// of these to auto-detect which MWB variant a peer is actually running.
+/// </summary>
+public readonly record struct LegacyConnectionCandidate(int Port, MwbCompat Compat);

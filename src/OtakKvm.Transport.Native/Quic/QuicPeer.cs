@@ -5,6 +5,7 @@ using System.Threading.Channels;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using OtakKvm.Core;
+using OtakKvm.Core.Diagnostics;
 using OtakKvm.Transport.Native.Codec;
 
 namespace OtakKvm.Transport.Native.Quic;
@@ -32,13 +33,16 @@ public sealed class QuicPeer : IPeer
         QuicStream stream,
         MachineId remoteId,
         string remoteName,
-        ILogger? logger)
+        ILogger? logger,
+        PeerDirection direction)
     {
         _connection = connection;
         _stream = stream;
         _logger = logger ?? NullLogger.Instance;
         Id = remoteId;
         DisplayName = remoteName;
+        Direction = direction;
+        RemoteEndpoint = TryFormatRemoteEndpoint(connection);
 
         _incoming = Channel.CreateUnbounded<InputEvent>(new UnboundedChannelOptions
         {
@@ -58,6 +62,10 @@ public sealed class QuicPeer : IPeer
 
     public PeerKind Kind => PeerKind.Native;
 
+    public string? RemoteEndpoint { get; }
+
+    public PeerDirection Direction { get; }
+
     public PeerState State
     {
         get => _state;
@@ -68,7 +76,12 @@ public sealed class QuicPeer : IPeer
                 return;
             }
 
+            var previous = _state;
             _state = value;
+            _logger.LogDebug(
+                KvmLogEvents.PeerStateChanged,
+                "Peer {PeerId} ({Kind}) state {From} -> {To}",
+                Id, PeerKind.Native, previous, value);
             StateChanged?.Invoke(this, value);
         }
     }
@@ -97,14 +110,28 @@ public sealed class QuicPeer : IPeer
         QuicStream stream,
         MachineId remoteId,
         string remoteName,
-        ILogger? logger = null)
+        ILogger? logger = null,
+        PeerDirection direction = PeerDirection.Unknown)
     {
         ArgumentNullException.ThrowIfNull(connection);
         ArgumentNullException.ThrowIfNull(stream);
 
-        var peer = new QuicPeer(connection, stream, remoteId, remoteName, logger);
+        var peer = new QuicPeer(connection, stream, remoteId, remoteName, logger, direction);
         peer.Start();
         return peer;
+    }
+
+    private static string? TryFormatRemoteEndpoint(QuicConnection connection)
+    {
+        try
+        {
+            return EndpointText.Format(connection.RemoteEndPoint);
+        }
+        catch (ObjectDisposedException)
+        {
+            // Diagnostics only: a connection torn down before the first read has no endpoint.
+            return null;
+        }
     }
 
     private void Start()
@@ -135,7 +162,10 @@ public sealed class QuicPeer : IPeer
         }
         catch (Exception ex)
         {
-            _logger.LogWarning(ex, "Native peer {Id} read pump failed", Id);
+            _logger.LogWarning(
+                KvmLogEvents.PumpFailed,
+                ex, "Peer {PeerId} ({Kind}) {Pump} pump failed ({Reason})",
+                Id, PeerKind.Native, "Read", "Exception");
         }
         finally
         {
@@ -161,7 +191,10 @@ public sealed class QuicPeer : IPeer
         }
         catch (Exception ex)
         {
-            _logger.LogWarning(ex, "Native peer {Id} write pump failed", Id);
+            _logger.LogWarning(
+                KvmLogEvents.PumpFailed,
+                ex, "Peer {PeerId} ({Kind}) {Pump} pump failed ({Reason})",
+                Id, PeerKind.Native, "Write", "Exception");
             State = PeerState.Lost;
         }
     }

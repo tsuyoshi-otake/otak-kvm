@@ -96,7 +96,7 @@ public static class NativeQuicClient
                     "Server did not respond with PeerHelloEvent.");
 
             return QuicPeer.FromEstablishedConnection(
-                connection, stream, peerHello.Origin, peerHello.DisplayName, logger);
+                connection, stream, peerHello.Origin, peerHello.DisplayName, logger, PeerDirection.Outbound);
         }
         catch
         {
