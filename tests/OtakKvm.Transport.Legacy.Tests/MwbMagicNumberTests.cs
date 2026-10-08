@@ -38,6 +38,35 @@ public class MwbMagicNumberTests
         Should.Throw<ArgumentException>(() => MwbMagicNumber.Compute(string.Empty));
     }
 
+    // Expected values computed with Python's hashlib, independently of this
+    // code base: hash the 32-byte zero-padded low-byte code, hash the digest
+    // 50,000 more times (SHA-512 for PowerToys, SHA-256 for Garage), then
+    // (h[0] << 23) + (h[1] << 16) + (h[^1] << 8) + h[2].
+    [Theory]
+    [InlineData("otak-kvm-magic-test-0000", MwbCompat.PowerToys, 0x721DC3B9u)]
+    [InlineData("otak-kvm-magic-test-0002", MwbCompat.PowerToys, 0x5272B053u)]
+    [InlineData("otak-kvm-magic-test-0002", MwbCompat.PowerToysSalted, 0x5272B053u)]
+    [InlineData("otak-kvm-magic-test-0001", MwbCompat.Garage, 0x40D10939u)]
+    [InlineData("otak-kvm-magic-test-0000", MwbCompat.Garage, 0x402F5A0Fu)]
+    public void Compute_MatchesIndependentKnownAnswers(string code, MwbCompat compat, uint expected)
+    {
+        MwbMagicNumber.Compute(code, compat).ShouldBe(expected);
+    }
+
+    // For these codes h[0] bit 0 and h[1] bit 7 are both set, so the two
+    // terms overlap at bit 23 and the sum carries into bit 24. PowerToys
+    // and MWB add; a bitwise OR yields the second value and every frame of
+    // such a peer fails validation (observed on about 25% of codes).
+    [Theory]
+    [InlineData("otak-kvm-magic-test-0002", MwbCompat.PowerToys, 0x5272B053u, 0x51F2B053u)]
+    [InlineData("otak-kvm-magic-test-0000", MwbCompat.Garage, 0x402F5A0Fu, 0x3FAF5A0Fu)]
+    public void Compute_CarriesOutOfBit23(string code, MwbCompat compat, uint added, uint ored)
+    {
+        var magic = MwbMagicNumber.Compute(code, compat);
+        magic.ShouldBe(added);
+        magic.ShouldNotBe(ored);
+    }
+
     [Fact]
     public void Compute_LongCodesAreTruncated()
     {

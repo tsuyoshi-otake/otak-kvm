@@ -11,6 +11,8 @@
   <ItemGroup>
     <ProjectReference Include="..\..\src\OtakKvm.App\OtakKvm.App.csproj" />
     <ProjectReference Include="..\..\src\OtakKvm.Ipc\OtakKvm.Ipc.csproj" />
+    <!-- Only to check LegacyCompatPresentation stays in step with MwbCompat. -->
+    <ProjectReference Include="..\..\src\OtakKvm.Transport.Legacy\OtakKvm.Transport.Legacy.csproj" />
   </ItemGroup>
 
   <ItemGroup>

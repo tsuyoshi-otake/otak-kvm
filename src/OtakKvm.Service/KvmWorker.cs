@@ -409,11 +409,16 @@ internal sealed class KvmWorker(
             var header = new OtakKvm.Transport.Legacy.Clipboard.LegacyClipboardHeader(
                 bytes.Length, $"file:{name}");
 
+            var address = await ResolveHostAsync(host).ConfigureAwait(false);
+            var uploadCompat = LegacyCompatPlanner.ForUpload(
+                router.Peers.OfType<LegacyPeer>().Select(lp => (lp.RemoteEndpoint, lp.Compat)),
+                address,
+                opts.LegacyCompat);
             var ctx = new OtakKvm.Transport.Legacy.Clipboard.LegacyPeerLite(
-                router.SelfId, selfName, opts.LegacySecurityCode!, opts.LegacyCompat);
+                router.SelfId, selfName, opts.LegacySecurityCode!, uploadCompat);
             var client = new OtakKvm.Transport.Legacy.Clipboard.LegacyClipboardChannelClient(ctx, logger);
 
-            var endpoint = new IPEndPoint(await ResolveHostAsync(host).ConfigureAwait(false), port);
+            var endpoint = new IPEndPoint(address, port);
             await client.SendAsync(endpoint, header, bytes, push: false, innerCt).ConfigureAwait(false);
             logger.LogInformation(
                 "Uploaded {Bytes} bytes to {Endpoint} as '{Name}'", bytes.Length, endpoint, name);
@@ -446,7 +451,7 @@ internal sealed class KvmWorker(
                     continue;
                 }
 
-                var candidates = BuildLegacyCandidates(entry, opts.LegacyCompat);
+                var candidates = LegacyCompatPlanner.BuildCandidates(entry, opts.LegacyCompat);
                 var peerCodeLocal = peerCode!;   // capture non-null for the closure
                 LegacyPeerContext BuildContext(MwbCompat compat) =>
                     new(router.SelfId, selfName, peerCodeLocal, clock,
@@ -677,61 +682,6 @@ internal sealed class KvmWorker(
         }
 
         nativeCert?.Dispose();
-    }
-
-    /// <summary>
-    /// Build the list of (port, compat) pairs to probe for a given outbound
-    /// peer. The first entry is the user's declared port + compat; if the
-    /// user left compat blank, the opposite variant is tried at the same
-    /// port too. When the port is one of MWB's two well-known defaults we
-    /// also probe the other default — covers the common case where a user
-    /// types in a host and expects us to figure the rest out.
-    /// </summary>
-    private static IReadOnlyList<LegacyConnectionCandidate> BuildLegacyCandidates(
-        LegacyOutboundPeer entry, MwbCompat defaultCompat)
-    {
-        const int GarageDefaultPort = 15101;
-        const int PowerToysDefaultPort = 15100;
-
-        var preferredCompat = entry.Compat ?? defaultCompat;
-        var oppositeCompat = preferredCompat == MwbCompat.Garage
-            ? MwbCompat.PowerToys
-            : MwbCompat.Garage;
-
-        var ports = new List<int> { entry.Port };
-        var wellKnown = new[] { GarageDefaultPort, PowerToysDefaultPort };
-        if (wellKnown.Contains(entry.Port))
-        {
-            foreach (var alt in wellKnown)
-            {
-                if (alt != entry.Port)
-                {
-                    ports.Add(alt);
-                }
-            }
-        }
-
-        var compatsToTry = entry.Compat is null
-            ? new[] { preferredCompat, oppositeCompat }
-            : new[] { preferredCompat };
-
-        // Dedup (port, compat) pairs while preserving insertion order so
-        // the user-declared combo stays first.
-        var seen = new HashSet<LegacyConnectionCandidate>();
-        var list = new List<LegacyConnectionCandidate>();
-        foreach (var port in ports)
-        {
-            foreach (var compat in compatsToTry)
-            {
-                var cand = new LegacyConnectionCandidate(port, compat);
-                if (seen.Add(cand))
-                {
-                    list.Add(cand);
-                }
-            }
-        }
-
-        return list;
     }
 
     private static async Task<IPAddress> ResolveHostAsync(string host)

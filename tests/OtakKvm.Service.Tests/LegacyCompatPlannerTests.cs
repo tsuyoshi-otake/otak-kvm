@@ -1,0 +1,97 @@
+using System.Net;
+using OtakKvm.Service;
+using OtakKvm.Transport.Legacy.Crypto;
+using OtakKvm.Transport.Legacy.Session;
+
+namespace OtakKvm.Service.Tests;
+
+public sealed class LegacyCompatPlannerTests
+{
+    [Fact]
+    public void BuildCandidates_CompatUnset_TriesEverySchemeOnEachWellKnownPort_DefaultFirst()
+    {
+        var entry = new LegacyOutboundPeer { Host = "192.0.2.10", Port = 15101 };
+
+        var candidates = LegacyCompatPlanner.BuildCandidates(entry, MwbCompat.Garage);
+
+        candidates.ShouldBe(
+        [
+            new LegacyConnectionCandidate(15101, MwbCompat.Garage),
+            new LegacyConnectionCandidate(15101, MwbCompat.PowerToysSalted),
+            new LegacyConnectionCandidate(15101, MwbCompat.PowerToys),
+            new LegacyConnectionCandidate(15100, MwbCompat.Garage),
+            new LegacyConnectionCandidate(15100, MwbCompat.PowerToysSalted),
+            new LegacyConnectionCandidate(15100, MwbCompat.PowerToys),
+        ]);
+    }
+
+    [Theory]
+    [InlineData(MwbCompat.Garage)]
+    [InlineData(MwbCompat.PowerToys)]
+    [InlineData(MwbCompat.PowerToysSalted)]
+    public void BuildCandidates_CompatUnset_CoversAllSchemesWithDefaultFirst(MwbCompat defaultCompat)
+    {
+        var entry = new LegacyOutboundPeer { Host = "192.0.2.10", Port = 16000 };
+
+        var candidates = LegacyCompatPlanner.BuildCandidates(entry, defaultCompat);
+
+        candidates[0].ShouldBe(new LegacyConnectionCandidate(16000, defaultCompat));
+        candidates.Select(c => c.Port).ShouldAllBe(p => p == 16000);
+        candidates.Select(c => c.Compat).ShouldBe(Enum.GetValues<MwbCompat>(), ignoreOrder: true);
+    }
+
+    [Fact]
+    public void BuildCandidates_CompatSet_TriesOnlyThatScheme()
+    {
+        var entry = new LegacyOutboundPeer
+        {
+            Host = "192.0.2.10",
+            Port = 15101,
+            Compat = MwbCompat.PowerToysSalted,
+        };
+
+        var candidates = LegacyCompatPlanner.BuildCandidates(entry, MwbCompat.Garage);
+
+        candidates.ShouldBe(
+        [
+            new LegacyConnectionCandidate(15101, MwbCompat.PowerToysSalted),
+            new LegacyConnectionCandidate(15100, MwbCompat.PowerToysSalted),
+        ]);
+    }
+
+    [Fact]
+    public void ForUpload_UsesSchemeOfLiveConnectionToSameAddress()
+    {
+        (string?, MwbCompat)[] connections =
+        [
+            ("192.0.2.20:15101", MwbCompat.Garage),
+            ("192.0.2.30:51234", MwbCompat.PowerToysSalted),
+        ];
+
+        LegacyCompatPlanner.ForUpload(connections, IPAddress.Parse("192.0.2.30"), MwbCompat.Garage)
+            .ShouldBe(MwbCompat.PowerToysSalted);
+    }
+
+    [Fact]
+    public void ForUpload_MatchesIpv4MappedEndpoint()
+    {
+        (string?, MwbCompat)[] connections = [("[::ffff:192.0.2.30]:51234", MwbCompat.PowerToys)];
+
+        LegacyCompatPlanner.ForUpload(connections, IPAddress.Parse("192.0.2.30"), MwbCompat.Garage)
+            .ShouldBe(MwbCompat.PowerToys);
+    }
+
+    [Fact]
+    public void ForUpload_NoMatchingConnection_FallsBack()
+    {
+        (string?, MwbCompat)[] connections =
+        [
+            (null, MwbCompat.PowerToys),
+            ("not-an-endpoint", MwbCompat.PowerToys),
+            ("192.0.2.20:15101", MwbCompat.PowerToys),
+        ];
+
+        LegacyCompatPlanner.ForUpload(connections, IPAddress.Parse("192.0.2.99"), MwbCompat.PowerToysSalted)
+            .ShouldBe(MwbCompat.PowerToysSalted);
+    }
+}

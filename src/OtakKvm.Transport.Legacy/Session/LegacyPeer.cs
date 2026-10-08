@@ -39,9 +39,7 @@ public sealed record LegacyPeerContext(
 public sealed class LegacyPeer : IPeer
 {
     private readonly TcpClient _tcp;
-    private readonly MwbCipher _cipher;
-    private readonly Stream _encryptStream;
-    private readonly Stream _decryptStream;
+    private readonly MwbSecureStreams _streams;
     private readonly LegacyFrameReader _reader;
     private readonly LegacyFrameWriter _writer;
     private readonly Channel<InputEvent> _incoming;
@@ -69,10 +67,7 @@ public sealed class LegacyPeer : IPeer
 
     private LegacyPeer(
         TcpClient tcp,
-        MwbCipher cipher,
-        Stream encryptStream,
-        Stream decryptStream,
-        uint magicNumber,
+        MwbSecureStreams streams,
         MachineId remoteId,
         string remoteName,
         LegacyPeerContext context,
@@ -80,7 +75,7 @@ public sealed class LegacyPeer : IPeer
         ILogger? logger)
     {
         _tcp = tcp;
-        _cipher = cipher;
+        _streams = streams;
         _context = context;
         _logger = logger ?? NullLogger.Instance;
         Direction = direction;
@@ -88,10 +83,8 @@ public sealed class LegacyPeer : IPeer
 
         // CryptoStream state from the handshake must be preserved — CBC
         // chaining depends on it. Do not create fresh wrappers here.
-        _encryptStream = encryptStream;
-        _decryptStream = decryptStream;
-        _reader = new LegacyFrameReader(_decryptStream, magicNumber);
-        _writer = new LegacyFrameWriter(_encryptStream, magicNumber);
+        _reader = new LegacyFrameReader(streams.DecryptStream, streams.Magic);
+        _writer = new LegacyFrameWriter(streams.EncryptStream, streams.Magic);
 
         _incoming = Channel.CreateUnbounded<InputEvent>(new UnboundedChannelOptions
         {
@@ -119,6 +112,9 @@ public sealed class LegacyPeer : IPeer
     public PeerDirection Direction { get; }
 
     public PeerKind Kind => PeerKind.Legacy;
+
+    /// <summary>Encryption scheme this connection speaks (configured when dialled, detected when accepted).</summary>
+    public MwbCompat Compat => _streams.Compat;
 
     public PeerState State
     {
@@ -223,30 +219,31 @@ public sealed class LegacyPeer : IPeer
         {
             await tcp.ConnectAsync(host, controlPort, ct).ConfigureAwait(false);
 
-            var cipher = MwbCipher.FromSecurityCode(context.SecurityCode, context.Compat);
-            var magic = MwbMagicNumber.Compute(context.SecurityCode, context.Compat);
-            var networkStream = tcp.GetStream();
-            var encStream = cipher.CreateEncryptingStream(networkStream);
-            var decStream = cipher.CreateDecryptingStream(networkStream);
-            await MwbIvPriming.PrimeAsync(encStream, decStream, ct).ConfigureAwait(false);
-            var reader = new LegacyFrameReader(decStream, magic);
-            var writer = new LegacyFrameWriter(encStream, magic);
-
-            var result = await LegacyHandshake.PerformClientAsync(
-                reader, writer, context.SelfId, context.SelfMachineName, ct).ConfigureAwait(false);
+            var streams = await MwbSecureStreams.OpenAsync(
+                tcp.GetStream(), context.SecurityCode, context.Compat, ct).ConfigureAwait(false);
+            HandshakeResult result;
+            try
+            {
+                result = await LegacyHandshake.PerformClientAsync(
+                    new LegacyFrameReader(streams.DecryptStream, streams.Magic),
+                    new LegacyFrameWriter(streams.EncryptStream, streams.Magic),
+                    context.SelfId, context.SelfMachineName, ct).ConfigureAwait(false);
+            }
+            catch
+            {
+                await DisposeAfterFailedHandshakeAsync(streams).ConfigureAwait(false);
+                throw;
+            }
 
             if (result.Outcome != HandshakeOutcome.Ok)
             {
-                await encStream.DisposeAsync().ConfigureAwait(false);
-                await decStream.DisposeAsync().ConfigureAwait(false);
-                cipher.Dispose();
+                await DisposeAfterFailedHandshakeAsync(streams).ConfigureAwait(false);
                 throw new InvalidOperationException(
                     $"Legacy handshake failed ({result.Outcome}): {result.ErrorDetail}");
             }
 
             var peer = new LegacyPeer(
-                tcp, cipher, encStream, decStream, magic,
-                result.RemoteId, result.RemoteName ?? host, context, PeerDirection.Outbound, logger);
+                tcp, streams, result.RemoteId, result.RemoteName ?? host, context, PeerDirection.Outbound, logger);
             peer.Start();
             return peer;
         }
@@ -261,27 +258,39 @@ public sealed class LegacyPeer : IPeer
     /// Wrap an already-connected and handshake-complete TCP socket, reusing
     /// the same encrypt/decrypt streams that performed the handshake (so
     /// the CBC state stays in sync with the peer). Used by the server side
-    /// after <see cref="LegacyHandshake.PerformServerAsync"/> has run.
+    /// after <see cref="LegacyHandshake.PerformServerAsync"/> has run. The
+    /// peer owns <paramref name="tcp"/> and <paramref name="streams"/> from
+    /// here on; dispose the peer, not them.
     /// </summary>
     public static LegacyPeer FromEstablishedConnection(
         TcpClient tcp,
-        MwbCipher cipher,
-        Stream encryptStream,
-        Stream decryptStream,
-        uint magic,
+        MwbSecureStreams streams,
         MachineId remoteId,
         string remoteName,
         LegacyPeerContext context,
         ILogger? logger = null)
     {
         ArgumentNullException.ThrowIfNull(tcp);
-        ArgumentNullException.ThrowIfNull(cipher);
+        ArgumentNullException.ThrowIfNull(streams);
         ArgumentNullException.ThrowIfNull(context);
 
         var peer = new LegacyPeer(
-            tcp, cipher, encryptStream, decryptStream, magic, remoteId, remoteName, context, PeerDirection.Inbound, logger);
+            tcp, streams, remoteId, remoteName, context, PeerDirection.Inbound, logger);
         peer.Start();
         return peer;
+    }
+
+    // The handshake failure is what the caller must see; the final-block
+    // flush on a socket the peer already closed adds nothing.
+    private static async Task DisposeAfterFailedHandshakeAsync(MwbSecureStreams streams)
+    {
+        try
+        {
+            await streams.DisposeAsync().ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is IOException or ObjectDisposedException or System.Security.Cryptography.CryptographicException)
+        {
+        }
     }
 
     private static string? TryFormatRemoteEndpoint(TcpClient tcp)
@@ -547,9 +556,7 @@ public sealed class LegacyPeer : IPeer
 
             // Flushing the final CBC block writes to the socket, which throws
             // when the remote reset the connection — nothing to deliver then.
-            await BestEffortAsync("DisposeEncryptStream", () => _encryptStream.DisposeAsync()).ConfigureAwait(false);
-            await BestEffortAsync("DisposeDecryptStream", () => _decryptStream.DisposeAsync()).ConfigureAwait(false);
-            BestEffort("DisposeCipher", () => _cipher.Dispose());
+            await BestEffortAsync("DisposeSecureStreams", () => _streams.DisposeAsync()).ConfigureAwait(false);
             BestEffort("DisposeSocket", () => _tcp.Dispose());
             BestEffort("DisposeWriteGate", () => _writeGate.Dispose());
             BestEffort("DisposeCancellation", () => _cts.Dispose());

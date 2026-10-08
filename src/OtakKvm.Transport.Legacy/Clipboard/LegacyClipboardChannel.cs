@@ -53,14 +53,15 @@ public sealed class LegacyClipboardChannelClient
         tcp.NoDelay = true;
         await tcp.ConnectAsync(endpoint, ct).ConfigureAwait(false);
 
-        using var cipher = MwbCipher.FromSecurityCode(_context.SecurityCode, _context.Compat);
-        var network = tcp.GetStream();
-        await using var enc = cipher.CreateEncryptingStream(network);
-        await using var dec = cipher.CreateDecryptingStream(network);
-        await MwbIvPriming.PrimeAsync(enc, dec, ct).ConfigureAwait(false);
+        // Disposal flushes the final zero-padded block, so the payload is
+        // only complete on the wire once this scope ends without error.
+        await using var streams = await MwbSecureStreams.OpenAsync(
+            tcp.GetStream(), _context.SecurityCode, _context.Compat, ct).ConfigureAwait(false);
+        var enc = streams.EncryptStream;
 
         var outgoing = LegacyClipboardHandshake.Build(_context.SelfId, _context.SelfName, push);
-        var peer = await LegacyClipboardHandshake.ExchangeAsync(enc, dec, outgoing, ct).ConfigureAwait(false);
+        var peer = await LegacyClipboardHandshake.ExchangeAsync(enc, streams.DecryptStream, outgoing, ct)
+            .ConfigureAwait(false);
         _logger.LogDebug(
             "Clipboard channel handshook with {Peer} (src=0x{Src:X8})",
             peer.ReadMachineName(), peer.Src);
@@ -78,9 +79,14 @@ public sealed class LegacyClipboardChannelClient
 
 /// <summary>
 /// Server side of the MWB port-15100 clipboard subconnection. Accepts one
-/// TCP connection, primes, shakes hand, reads the header and
-/// <c>header.DataSize</c> raw bytes, then returns.
+/// TCP connection, detects its encryption scheme, primes, shakes hand,
+/// reads the header and <c>header.DataSize</c> raw bytes, then returns.
 /// </summary>
+/// <remarks>
+/// Like <see cref="Server.LegacyTcpServer"/>, one listener serves Garage,
+/// PowerToys and PowerToys 0.101+ senders; <see cref="LegacyPeerLite.Compat"/>
+/// only sets which scheme is tried first.
+/// </remarks>
 public sealed class LegacyClipboardChannelServer : IAsyncDisposable
 {
     private readonly LegacyPeerLite _context;
@@ -110,14 +116,17 @@ public sealed class LegacyClipboardChannelServer : IAsyncDisposable
         using var tcp = await _listener.AcceptTcpClientAsync(ct).ConfigureAwait(false);
         tcp.NoDelay = true;
 
-        using var cipher = MwbCipher.FromSecurityCode(_context.SecurityCode, _context.Compat);
-        var network = tcp.GetStream();
-        await using var enc = cipher.CreateEncryptingStream(network);
-        await using var dec = cipher.CreateDecryptingStream(network);
-        await MwbIvPriming.PrimeAsync(enc, dec, ct).ConfigureAwait(false);
+        await using var streams = await MwbSecureStreams.AcceptAsync(
+            tcp.GetStream(),
+            _context.SecurityCode,
+            _context.Compat,
+            LegacyClipboardHandshake.IsHandshakePacketHead,
+            ct: ct).ConfigureAwait(false);
+        var dec = streams.DecryptStream;
 
         var outgoing = LegacyClipboardHandshake.Build(_context.SelfId, _context.SelfName);
-        var peer = await LegacyClipboardHandshake.ExchangeAsync(enc, dec, outgoing, ct).ConfigureAwait(false);
+        var peer = await LegacyClipboardHandshake.ExchangeAsync(streams.EncryptStream, dec, outgoing, ct)
+            .ConfigureAwait(false);
 
         var headerBuf = new byte[LegacyClipboardHeader.WireSize];
         await ReadExactlyAsync(dec, headerBuf, ct).ConfigureAwait(false);
@@ -125,8 +134,8 @@ public sealed class LegacyClipboardChannelServer : IAsyncDisposable
             ?? throw new InvalidDataException("Malformed clipboard header.");
 
         _logger.LogDebug(
-            "Clipboard channel receiving {Bytes} from {Peer} (label='{Label}')",
-            header.DataSize, peer.ReadMachineName(), header.Label);
+            "Clipboard channel receiving {Bytes} from {Peer} (label='{Label}', {Compat})",
+            header.DataSize, peer.ReadMachineName(), header.Label, streams.Compat);
 
         var payload = new byte[header.DataSize];
         if (header.DataSize > 0)

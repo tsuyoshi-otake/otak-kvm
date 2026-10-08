@@ -10,8 +10,10 @@ namespace OtakKvm.Transport.Legacy.Crypto;
 /// separate decryptor).
 /// </summary>
 /// <remarks>
-/// The same key + IV are used for encryption and decryption in both
-/// directions (MWB uses a single <c>AesCryptoServiceProvider</c>). CBC
+/// For the fixed-salt schemes the same key + IV are used for encryption
+/// and decryption in both directions (MWB uses a single
+/// <c>AesCryptoServiceProvider</c>); <see cref="MwbCompat.PowerToysSalted"/>
+/// needs one cipher per direction — see <see cref="MwbSecureStreams"/>. CBC
 /// state chains within a single <see cref="CryptoStream"/>, so callers must
 /// keep the CryptoStreams alive for the full session; do not wrap and
 /// discard per packet.
@@ -47,7 +49,8 @@ public sealed class MwbCipher : IDisposable
     }
 
     /// <summary>
-    /// Convenience constructor: derive key + IV from the security code.
+    /// Convenience constructor for the fixed-salt schemes: derive key + IV
+    /// from the security code. Throws for <see cref="MwbCompat.PowerToysSalted"/>.
     /// </summary>
     public static MwbCipher FromSecurityCode(
         string securityCode,

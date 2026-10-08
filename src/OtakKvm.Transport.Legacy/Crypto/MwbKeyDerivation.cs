@@ -1,13 +1,19 @@
+using System.Collections.Concurrent;
 using System.Security.Cryptography;
 using System.Text;
 
 namespace OtakKvm.Transport.Legacy.Crypto;
 
 /// <summary>
-/// Which Mouse-Without-Borders wire-protocol generation the far end speaks.
-/// Affects PBKDF2 hash choice only; packet layout / magic-number / IV /
-/// priming all match across both variants.
+/// Which Mouse-Without-Borders encryption generation the far end speaks.
+/// Packet layout, magic-number packing and the random priming block are
+/// shared by all three; the key derivation, the IV and (for
+/// <see cref="PowerToysSalted"/>) a cleartext stream header differ.
 /// </summary>
+/// <remarks>
+/// Values are appended only — profiles persist the name, but the numeric
+/// order is kept stable as well.
+/// </remarks>
 public enum MwbCompat
 {
     /// <summary>
@@ -18,10 +24,21 @@ public enum MwbCompat
     Garage,
 
     /// <summary>
-    /// PowerToys' Mouse Without Borders module (v0.64+). Upgraded to
+    /// PowerToys' Mouse Without Borders module, v0.64 through v0.100.
+    /// Same fixed salt / IV as Garage, PBKDF2 upgraded to
     /// <see cref="HashAlgorithmName.SHA512"/>.
     /// </summary>
     PowerToys,
+
+    /// <summary>
+    /// PowerToys' Mouse Without Borders module, v0.101 and later
+    /// (PowerToys #48742 / #49600). Each direction of every TCP stream
+    /// starts with a <see cref="MwbKeyDerivation.SaltedHeaderSize"/>-byte
+    /// cleartext header — a random salt, then a random IV — and that
+    /// direction's key is PBKDF2-SHA512(code, salt, 100,000). See
+    /// <see cref="MwbSecureStreams"/>.
+    /// </summary>
+    PowerToysSalted,
 }
 
 /// <summary>
@@ -50,7 +67,25 @@ public static class MwbKeyDerivation
     public const int AesKeySize = 32;          // 256 bits
     public const int AesIvSize = 16;           // AES block size
 
+    /// <summary>Random salt length in a <see cref="MwbCompat.PowerToysSalted"/> stream header.</summary>
+    public const int SaltSize = 16;
+
+    /// <summary>
+    /// Cleartext header each <see cref="MwbCompat.PowerToysSalted"/> writer
+    /// sends before any ciphertext: salt (<see cref="SaltSize"/>) then IV
+    /// (<see cref="AesIvSize"/>). PowerToys <c>Encryption.GetEncryptedStream</c>.
+    /// </summary>
+    public const int SaltedHeaderSize = SaltSize + AesIvSize;
+
     private const int PbkdfIterations = 50_000;
+
+    /// <summary>PowerToys <c>Encryption.KeyDerivationIterations</c> (v0.101+).</summary>
+    private const int SaltedPbkdfIterations = 100_000;
+
+    // The fixed-salt keys are a pure function of (code, compat); MWB caches
+    // them per code too. Inbound scheme detection would otherwise pay two
+    // 50,000-round PBKDF2 runs on every connection.
+    private static readonly ConcurrentDictionary<(string Code, MwbCompat Compat), byte[]> FixedKeyCache = new();
 
     /// <summary>
     /// Minimum security-code length MWB accepts (<c>Encryption.IsKeyValid</c>).
@@ -59,34 +94,74 @@ public static class MwbKeyDerivation
     public const int MinimumCodeLength = 16;
 
     /// <summary>
-    /// Derive a 32-byte AES-256 key from the user's security code.
+    /// Derive the 32-byte AES-256 key of a fixed-salt scheme
+    /// (<see cref="MwbCompat.Garage"/> or <see cref="MwbCompat.PowerToys"/>)
+    /// from the user's security code. Returns a fresh copy each call.
     /// </summary>
     /// <param name="securityCode">Shared secret typed into MWB and otak-kvm.</param>
     /// <param name="compat">Which MWB variant the peer speaks. Garage (2.2.1)
-    /// uses SHA-1, PowerToys uses SHA-512.</param>
+    /// uses SHA-1, PowerToys up to 0.100 uses SHA-512.
+    /// <see cref="MwbCompat.PowerToysSalted"/> has no fixed key — use
+    /// <see cref="DeriveSaltedKey"/> with the stream header's salt.</param>
     public static byte[] DeriveKey(string securityCode, MwbCompat compat = MwbCompat.Garage)
     {
         ArgumentException.ThrowIfNullOrEmpty(securityCode);
-
-        // MWB uses ASCIIEncoding.Unicode.GetBytes, which is UTF-16LE.
-        byte[] salt = Encoding.Unicode.GetBytes(InitialIV);
-        var hash = compat switch
+        if (compat == MwbCompat.PowerToysSalted)
         {
-            MwbCompat.Garage => HashAlgorithmName.SHA1,
-            MwbCompat.PowerToys => HashAlgorithmName.SHA512,
-            _ => throw new ArgumentOutOfRangeException(nameof(compat)),
-        };
-        return Rfc2898DeriveBytes.Pbkdf2(
-            password: securityCode,
-            salt: salt,
-            iterations: PbkdfIterations,
-            hashAlgorithm: hash,
-            outputLength: AesKeySize);
+            throw new ArgumentException(
+                "PowerToysSalted derives a key per stream; use DeriveSaltedKey with the header salt.",
+                nameof(compat));
+        }
+
+        if (compat is not (MwbCompat.Garage or MwbCompat.PowerToys))
+        {
+            throw new ArgumentOutOfRangeException(nameof(compat));
+        }
+
+        var key = FixedKeyCache.GetOrAdd((securityCode, compat), static k =>
+        {
+            // MWB uses ASCIIEncoding.Unicode.GetBytes, which is UTF-16LE.
+            byte[] salt = Encoding.Unicode.GetBytes(InitialIV);
+            var hash = k.Compat == MwbCompat.Garage
+                ? HashAlgorithmName.SHA1
+                : HashAlgorithmName.SHA512;
+            return Rfc2898DeriveBytes.Pbkdf2(
+                password: k.Code,
+                salt: salt,
+                iterations: PbkdfIterations,
+                hashAlgorithm: hash,
+                outputLength: AesKeySize);
+        });
+        return (byte[])key.Clone();
     }
 
     /// <summary>
-    /// Derive the 16-byte AES IV. Uses the first 16 ASCII bytes of
-    /// <see cref="InitialIV"/>. Same for both compat modes.
+    /// Derive the AES-256 key of one <see cref="MwbCompat.PowerToysSalted"/>
+    /// stream direction from the security code and the salt carried in that
+    /// direction's header. Matches PowerToys <c>Encryption.GenLegalKey</c>:
+    /// PBKDF2 over the UTF-8 code, SHA-512, 100,000 iterations.
+    /// </summary>
+    public static byte[] DeriveSaltedKey(string securityCode, ReadOnlySpan<byte> salt)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(securityCode);
+        if (salt.Length != SaltSize)
+        {
+            throw new ArgumentException($"Salt must be {SaltSize} bytes.", nameof(salt));
+        }
+
+        return Rfc2898DeriveBytes.Pbkdf2(
+            securityCode.AsSpan(),
+            salt,
+            SaltedPbkdfIterations,
+            HashAlgorithmName.SHA512,
+            AesKeySize);
+    }
+
+    /// <summary>
+    /// Derive the 16-byte AES IV of the fixed-salt schemes. Uses the first
+    /// 16 ASCII bytes of <see cref="InitialIV"/>. Same for Garage and
+    /// PowerToys up to 0.100; <see cref="MwbCompat.PowerToysSalted"/> sends
+    /// its IV in the stream header instead.
     /// </summary>
     public static byte[] DeriveIV()
     {

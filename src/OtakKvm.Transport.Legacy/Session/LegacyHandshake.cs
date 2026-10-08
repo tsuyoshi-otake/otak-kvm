@@ -38,6 +38,18 @@ public static class LegacyHandshake
     private const int PreTrustErrorLimit = PacketErrorCounter.MaxPreTrustErrors;
 
     /// <summary>
+    /// <see cref="Crypto.MwbFirstPacketValidator"/> for the 15101 control
+    /// channel: MWB, PowerToys and this class all open with a
+    /// <see cref="LegacyPackageType.Handshake"/> packet stamped with the
+    /// session magic and checksum (type, 16 magic bits and checksum: a
+    /// wrong key passes with probability about 2^-32).
+    /// </summary>
+    public static bool IsHandshakeFrameHead(ReadOnlySpan<byte> packetHead, uint magic) =>
+        packetHead.Length >= LegacyDATA.SmallSize
+        && packetHead[0] == (byte)LegacyPackageType.Handshake
+        && PackageHeader.Validate(packetHead, magic);
+
+    /// <summary>
     /// Client-side handshake. MWB is symmetric: both sides open by sending
     /// 10 Handshake packets with random <c>Machine1..4</c> nonces, and
     /// whichever side reads a peer Handshake first answers it with a
