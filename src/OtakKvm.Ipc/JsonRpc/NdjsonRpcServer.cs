@@ -78,7 +78,6 @@ public sealed class NdjsonRpcServer : IAsyncDisposable
                     PipeTransmissionMode.Byte,
                     PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
                 await pipe.WaitForConnectionAsync(ct).ConfigureAwait(false);
-                _logger.LogDebug(KvmLogEvents.IpcClientConnected, "IPC client connected");
 
                 // Fire-and-forget: serve this client on its own task so the
                 // accept loop can immediately spin up a fresh pipe instance
@@ -115,6 +114,10 @@ public sealed class NdjsonRpcServer : IAsyncDisposable
         {
             var session = new ClientSession(writer);
             _clients.TryAdd(session, 0);
+
+            // Logged only once the client is registered, so it already gets
+            // push notifications and counts in every later RemainingClients.
+            _logger.LogDebug(KvmLogEvents.IpcClientConnected, "IPC client connected");
             var disconnectReason = "Closed";
             Exception? disconnectFailure = null;
             try

@@ -18,18 +18,40 @@ public class IpcDiagnosticsTests
         server.Start();
 
         var first = await NdjsonRpcClient.ConnectAsync(pipeName, Patience);
-        await using var second = await NdjsonRpcClient.ConnectAsync(pipeName, Patience);
-        await WaitUntilAsync(() => log.WithId(KvmLogEvents.IpcClientConnected.Id).Count == 2);
+        var closeFirst = new Lazy<Task>(() => first.DisposeAsync().AsTask());
+        try
+        {
+            await WaitUntilAsync(() => log.WithId(KvmLogEvents.IpcClientConnected.Id).Count == 1);
 
-        await first.DisposeAsync();
-        await WaitUntilAsync(() => log.WithId(KvmLogEvents.IpcClientDisconnected.Id).Count == 1);
+            // Close the first client from inside the log call that announces
+            // the second one and let its disconnect be logged before that call
+            // returns. The count it reports is then what the server held when
+            // it announced the second client, which must already include it.
+            log.OnConnected = connected =>
+            {
+                if (connected == 2)
+                {
+                    closeFirst.Value.GetAwaiter().GetResult();
+                    SpinWait.SpinUntil(
+                        () => log.WithId(KvmLogEvents.IpcClientDisconnected.Id).Count == 1, Patience);
+                }
+            };
+            await using var second = await NdjsonRpcClient.ConnectAsync(pipeName, Patience);
+            await WaitUntilAsync(() => log.WithId(KvmLogEvents.IpcClientDisconnected.Id).Count == 1);
 
-        log.WithId(KvmLogEvents.IpcClientConnected.Id).ShouldAllBe(e => e.Level == LogLevel.Debug);
-        var left = log.WithId(KvmLogEvents.IpcClientDisconnected.Id).ShouldHaveSingleItem();
-        left.Level.ShouldBe(LogLevel.Debug);
-        left.Reason.ShouldBe("Closed");
-        left.RemainingClients.ShouldBe(1);
-        left.HasException.ShouldBeFalse();
+            var joined = log.WithId(KvmLogEvents.IpcClientConnected.Id);
+            joined.Count.ShouldBe(2);
+            joined.ShouldAllBe(e => e.Level == LogLevel.Debug);
+            var left = log.WithId(KvmLogEvents.IpcClientDisconnected.Id).ShouldHaveSingleItem();
+            left.Level.ShouldBe(LogLevel.Debug);
+            left.Reason.ShouldBe("Closed");
+            left.RemainingClients.ShouldBe(1);
+            left.HasException.ShouldBeFalse();
+        }
+        finally
+        {
+            await closeFirst.Value;
+        }
     }
 
     private static async Task WaitUntilAsync(Func<bool> condition)
@@ -48,6 +70,9 @@ public class IpcDiagnosticsTests
     {
         private readonly List<IpcLogEntry> _entries = [];
         private readonly object _gate = new();
+
+        /// <summary>Runs inside the logging call, outside the lock, with the connected-event count.</summary>
+        public volatile Action<int>? OnConnected;
 
         public IReadOnlyList<IpcLogEntry> WithId(int id)
         {
@@ -86,9 +111,16 @@ public class IpcDiagnosticsTests
                 }
             }
 
+            int connected;
             lock (_gate)
             {
                 _entries.Add(new IpcLogEntry(logLevel, eventId, reason, remaining, exception is not null));
+                connected = _entries.Count(e => e.EventId.Id == KvmLogEvents.IpcClientConnected.Id);
+            }
+
+            if (eventId.Id == KvmLogEvents.IpcClientConnected.Id)
+            {
+                OnConnected?.Invoke(connected);
             }
         }
     }

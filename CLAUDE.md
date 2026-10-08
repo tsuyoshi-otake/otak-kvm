@@ -156,18 +156,24 @@ analyzers, update `.editorconfig` rather than per-project csprojs.
 
 ## Known parallel-test flakes
 
-Two tests flake under heavy-CPU parallel `dotnet test` runs but pass
-every time when run in isolation. Do not "fix" them by disabling
+One test flakes under heavy-CPU parallel `dotnet test` runs but passes
+every time when run in isolation. Do not "fix" it by disabling
 parallelism or rewriting the transport — rerun the single test and
 move on:
 
 - `OtakKvm.Transport.Legacy.Tests.LegacyReconnectorTests.Reconnector_ReconnectsAfterServerDrop`
-- `OtakKvm.Transport.Native.Tests.PairingFlowTests.PairAsync_WrongPin_IsRejectedWithReason`
 
 The Reconnector case has already been hardened once (`LegacyReconnector`
 uses `Socket.Poll` liveness + fire-and-forget dispose on hung read
 pumps). The remaining flakiness is test-harness scheduling under
 load, not a production bug.
+
+`PairingFlowTests` used to be listed here too. Its flakes were a real
+race, not scheduling: the inviter closed the QUIC connection right after
+answering, which aborts the joiner's read. `NativeQuicServer` now waits
+for the joiner to close first, and
+`PairingResponse_StaysReadable_WhenTheJoinerReadsLate` pins that down. A
+new failure in any other test is worth investigating before rerunning.
 
 ## Tray icon gotcha
 

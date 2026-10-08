@@ -516,8 +516,12 @@ public class LogViewModelTests
         vm.Description.ShouldContain("2 秒ごと");
         vm.Description.ShouldContain($"{LogViewModel.MaxLines:N0} 行");
         vm.Description.ShouldContain(Path.Combine(AppErrorLog.Directory, "app-*.log"));
-        vm.Description.ShouldNotContain("Mini Log");
-        vm.Description.ShouldNotContain("500");
+
+        // Judge only the wording: the temp folder name is a random GUID that
+        // can itself contain "500".
+        var wording = vm.Description.Replace(dir.Path, "<dir>").Replace(AppErrorLog.Directory, "<app-log>");
+        wording.ShouldNotContain("Mini Log");
+        wording.ShouldNotContain("500");
     }
 
     [Fact]

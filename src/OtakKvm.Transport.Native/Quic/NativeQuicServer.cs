@@ -26,6 +26,12 @@ namespace OtakKvm.Transport.Native.Quic;
 /// </remarks>
 public sealed class NativeQuicServer : IAsyncDisposable
 {
+    /// <summary>
+    /// How long the inviter keeps a pairing connection open after answering,
+    /// waiting for the joiner to read the answer and close the connection.
+    /// </summary>
+    private static readonly TimeSpan PairingCloseGrace = TimeSpan.FromSeconds(5);
+
     private readonly X509Certificate2 _serverCertificate;
     private readonly MachineId _selfId;
     private readonly string _selfName;
@@ -244,8 +250,23 @@ public sealed class NativeQuicServer : IAsyncDisposable
         await stream.WriteAsync(NativeEventCodec.Encode(response), ct).ConfigureAwait(false);
         await stream.FlushAsync(ct).ConfigureAwait(false);
 
-        // Close the pairing connection cleanly; the joiner will reconnect
-        // in pinning mode.
+        // CloseAsync is an immediate close: the joiner's read fails with
+        // "Connection aborted by peer" even for an answer that was already
+        // sent, leaving it unpaired while this side has consumed the PIN and
+        // pinned its certificate. The joiner closes the connection once it
+        // has read the answer (its read side ending is that signal, as it
+        // never finishes its write side), so wait for that, bounded by
+        // PairingCloseGrace and by server shutdown, then close either way.
+        try
+        {
+            await stream.ReadsClosed.WaitAsync(PairingCloseGrace, ct).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is QuicException or TimeoutException or OperationCanceledException)
+        {
+            // QuicException: the joiner closed the connection (the normal end).
+        }
+
+        // The joiner will reconnect in pinning mode.
         try
         {
             await connection.CloseAsync(0x00).ConfigureAwait(false);
