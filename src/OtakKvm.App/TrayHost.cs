@@ -4,6 +4,7 @@ using System.Windows.Controls;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 using H.NotifyIcon;
+using OtakKvm.App.ViewModels;
 using OtakKvm.Ipc;
 
 namespace OtakKvm.App;
@@ -13,23 +14,18 @@ namespace OtakKvm.App;
 /// MWB's frmScreen pattern — one persistent tray icon that mutates its
 /// tooltip to reflect service state, polls the Service over IPC on a
 /// 5-second cadence, and invokes the <see cref="MainWindow"/> on click.
+/// What it shows comes from <see cref="TrayStatus"/>.
 /// </summary>
-internal enum TrayState
-{
-    Disconnected,
-    Connecting,
-    Connected,
-    Error,
-}
-
 internal sealed class TrayHost : IDisposable
 {
     private readonly App _app;
     private readonly MainWindow _mainWindow;
     private readonly TaskbarIcon _icon;
     private readonly DispatcherTimer _poll;
-    private int _lastPeerCount = -1;
+    private IReadOnlyList<PeerSnapshot>? _lastPeers;
     private TrayState _lastState = TrayState.Disconnected;
+    private bool _polling;
+    private bool _exitPromptOpen;
     private bool _disposed;
     private OtakKvmServiceClient? _pushClient;
     private CancellationTokenSource? _pushCts;
@@ -41,7 +37,7 @@ internal sealed class TrayHost : IDisposable
 
         _icon = new TaskbarIcon
         {
-            ToolTipText = "otak-kvm (接続確認中…)",
+            ToolTipText = TrayStatus.CheckingTooltip,
             NoLeftClickDelay = true,
             ContextMenu = BuildMenu(),
             IconSource = new BitmapImage(new Uri(
@@ -69,14 +65,16 @@ internal sealed class TrayHost : IDisposable
         {
             try
             {
-                var client = await OtakKvmServiceClient.ConnectAsync(
-                    connectTimeout: TimeSpan.FromSeconds(2), ct: ct);
+                var client = await ServiceConnection.ConnectAsync(ct);
                 client.HotkeyFired += OnHotkeyFired;
                 _pushClient = client;
                 await client.PingAsync(ct);
 
                 while (!ct.IsCancellationRequested)
                 {
+                    // A timed-out ping leaves the connection unusable (the
+                    // Service answers requests in order), so any failure
+                    // drops it and the outer loop opens a fresh one.
                     try { await client.PingAsync(ct); }
                     catch { break; }
                     await Task.Delay(TimeSpan.FromSeconds(10), ct);
@@ -109,7 +107,8 @@ internal sealed class TrayHost : IDisposable
                     _app.ShowMainWindow();
                     break;
                 case "ExitApp":
-                    _app.Shutdown();
+                    // The hotkey is a deliberate chord; no confirmation.
+                    _app.ExitApplication();
                     break;
             }
         });
@@ -117,43 +116,61 @@ internal sealed class TrayHost : IDisposable
 
     private async Task PollServiceStateAsync()
     {
-        if (_disposed)
+        // A hung Service makes one poll last up to the client's call
+        // timeout, longer than the timer interval; never stack polls.
+        if (_disposed || _polling)
         {
             return;
         }
 
+        _polling = true;
         try
         {
-            await using var client = await OtakKvmServiceClient.ConnectAsync(
-                connectTimeout: TimeSpan.FromSeconds(1));
-            var state = await client.GetStateAsync();
-            var newState = state.Peers.Count > 0 ? TrayState.Connected : TrayState.Connecting;
-            var activeLabel = state.ActiveProfile is not null
-                ? $" [{state.ActiveProfile}]"
-                : string.Empty;
-            var tip = state.Peers.Count > 0
-                ? $"otak-kvm — {state.SelfName}{activeLabel}: {state.Peers.Count} peer(s)"
-                : $"otak-kvm — {state.SelfName}{activeLabel}: listening";
-            _icon.ToolTipText = tip;
-
-            if (_lastPeerCount != state.Peers.Count && _lastPeerCount >= 0)
+            ServiceStatusSnapshot state;
+            await using (var client = await ServiceConnection.ConnectAsync())
             {
-                ShowNotification(
-                    NotificationCategory.PeerState,
-                    "otak-kvm",
-                    state.Peers.Count > _lastPeerCount
-                        ? $"ピア接続: {state.Peers.Count} 台接続中"
-                        : $"ピア切断: {state.Peers.Count} 台接続中");
+                state = await client.GetStateAsync();
             }
 
-            _lastPeerCount = state.Peers.Count;
-            UpdateTrayState(newState);
+            if (_disposed)
+            {
+                return;
+            }
+
+            _icon.ToolTipText = TrayStatus.TooltipFor(state);
+            if (TrayStatus.DescribeChanges(_lastPeers, state.Peers) is { } change)
+            {
+                ShowNotification(NotificationCategory.PeerState, "otak-kvm", change);
+            }
+
+            _lastPeers = state.Peers;
+            UpdateTrayState(TrayStatus.StateFor(state));
         }
-        catch
+        catch (Exception ex)
         {
-            _icon.ToolTipText = "otak-kvm (サービス未起動)";
-            _lastPeerCount = -1;
+            if (_disposed)
+            {
+                return;
+            }
+
+            _icon.ToolTipText = ex is ServiceUnavailableException
+                ? TrayStatus.ServiceDownTooltip
+                : TrayStatus.NoResponseTooltip;
+            if (_lastState != TrayState.Error
+                && ex is not (ServiceUnavailableException or TimeoutException or IOException))
+            {
+                // Once per outage, not every 5 s.
+                AppErrorLog.Write("Tray status poll failed", ex);
+            }
+
+            // Forget the peers: after an outage the first answer is a new
+            // baseline, not a burst of "connected" toasts.
+            _lastPeers = null;
             UpdateTrayState(TrayState.Error);
+        }
+        finally
+        {
+            _polling = false;
         }
     }
 
@@ -268,29 +285,14 @@ internal sealed class TrayHost : IDisposable
         var open = new MenuItem { Header = "otak-kvm を開く (_O)" };
         open.Click += (_, _) => _app.ShowMainWindow();
 
-        var general = new MenuItem { Header = "全般 (_G)" };
-        general.Click += (_, _) =>
-        {
-            _app.ShowMainWindow();
-            _mainWindow.NavigateTo(nameof(Views.GeneralView));
-        };
-
-        var peers = new MenuItem { Header = "ピア一覧 (_P)" };
-        peers.Click += (_, _) =>
-        {
-            _app.ShowMainWindow();
-            _mainWindow.NavigateTo(nameof(Views.PeersView));
-        };
-
-        var matrix = new MenuItem { Header = "Machine Matrix (_M)" };
-        matrix.Click += (_, _) =>
-        {
-            _app.ShowMainWindow();
-            _mainWindow.NavigateTo(nameof(Views.MatrixView));
-        };
+        // Same labels as the window's menu, so "ペアリング" here opens the
+        // page called ペアリング there.
+        var general = PageItem("全般 (_G)", nameof(Views.GeneralView));
+        var peers = PageItem("ペアリング (_P)", nameof(Views.PeersView));
+        var matrix = PageItem("配置 (_L)", nameof(Views.MatrixView));
 
         var exit = new MenuItem { Header = "終了 (_X)" };
-        exit.Click += (_, _) => _app.ExitApplication();
+        exit.Click += async (_, _) => await ConfirmExitAsync();
 
         var menu = new ContextMenu();
         menu.Items.Add(open);
@@ -303,8 +305,50 @@ internal sealed class TrayHost : IDisposable
         return menu;
     }
 
+    private MenuItem PageItem(string header, string pageName)
+    {
+        var item = new MenuItem { Header = header };
+        item.Click += (_, _) =>
+        {
+            _app.ShowMainWindow();
+            _mainWindow.NavigateTo(pageName);
+        };
+        return item;
+    }
+
+    private async Task ConfirmExitAsync()
+    {
+        // The menu stays clickable while the dialog is open; one prompt.
+        if (_exitPromptOpen)
+        {
+            return;
+        }
+
+        _exitPromptOpen = true;
+        try
+        {
+            var confirmed = await UserPrompt.ConfirmAsync(
+                "otak-kvm を終了",
+                "トレイアイコンと設定画面を閉じます。otak-kvm サービスは停止しません。",
+                "終了する");
+            if (confirmed)
+            {
+                _app.ExitApplication();
+            }
+        }
+        finally
+        {
+            _exitPromptOpen = false;
+        }
+    }
+
     public void Dispose()
     {
+        if (_disposed)
+        {
+            return;
+        }
+
         _disposed = true;
         _poll.Stop();
         _pushCts?.Cancel();

@@ -285,7 +285,7 @@ internal sealed class KvmWorker(
                 return Task.FromResult<ProfileBody?>(null);
             }
 
-            return Task.FromResult<ProfileBody?>(ProfileBodyFromOptions(loaded));
+            return Task.FromResult<ProfileBody?>(IpcPayloadReader.ToProfileBody(loaded));
         });
         ipcServer.RegisterMethod<bool>("saveProfile", (p, _) =>
         {
@@ -296,7 +296,7 @@ internal sealed class KvmWorker(
 
             var name = p.Value.GetProperty("name").GetString() ?? string.Empty;
             var body = p.Value.GetProperty("body");
-            var opts = OptionsFromProfileBody(body);
+            var opts = IpcPayloadReader.ReadProfileOptions(body);
             profiles.Save(name, opts);
             logger.LogInformation("Profile '{Name}' saved ({PeerCount} outbound peers)",
                 name, opts.OutboundLegacyPeers.Count);
@@ -372,24 +372,10 @@ internal sealed class KvmWorker(
                 return Task.FromResult(false);
             }
 
-            var width = layoutProp.GetProperty("Width").GetInt32();
-            var height = layoutProp.GetProperty("Height").GetInt32();
-            var builder = System.Collections.Immutable.ImmutableDictionary
-                .CreateBuilder<(int, int), MachineId>();
-            if (layoutProp.TryGetProperty("Slots", out var slotsProp))
-            {
-                foreach (var s in slotsProp.EnumerateArray())
-                {
-                    var x = s.GetProperty("X").GetInt32();
-                    var y = s.GetProperty("Y").GetInt32();
-                    var idValue = s.GetProperty("MachineId").GetUInt32();
-                    builder[(x, y)] = new MachineId(idValue);
-                }
-            }
-
-            matrixStore.Save(new MachineMatrix(width, height, builder.ToImmutable()));
+            var matrix = IpcPayloadReader.ReadMatrix(layoutProp);
+            matrixStore.Save(matrix);
             logger.LogInformation(
-                "Matrix saved ({Width}x{Height}, {Count} slots)", width, height, builder.Count);
+                "Matrix saved ({Width}x{Height}, {Count} slots)", matrix.Width, matrix.Height, matrix.Slots.Count);
             return Task.FromResult(true);
         });
         ipcServer.RegisterMethod<bool>("switchActiveMachine", (p, _) =>
@@ -583,9 +569,6 @@ internal sealed class KvmWorker(
                         _ = router.DispatchLocalAsync(evt, stoppingToken);
                     }
                     logger.LogInformation("CAD sequence dispatched to peers");
-                    break;
-                case OtakKvm.Input.Hotkeys.HotkeyAction.ScreenCapture:
-                    _ = ipcServer.NotifyAsync("hotkeyFired", new { action = action.ToString() });
                     break;
                 case OtakKvm.Input.Hotkeys.HotkeyAction.ShowSettings:
                 case OtakKvm.Input.Hotkeys.HotkeyAction.ExitApp:
@@ -900,97 +883,6 @@ internal sealed class KvmWorker(
             }
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
-    }
-
-    private static ProfileBody ProfileBodyFromOptions(OtakKvmOptions opts) =>
-        new(
-            LegacySecurityCode: opts.LegacySecurityCode,
-            LegacyCompat: opts.LegacyCompat.ToString(),
-            LegacyListenPort: opts.LegacyListenPort,
-            NativeListenPort: opts.NativeListenPort,
-            CaptureInput: opts.CaptureInput,
-            AdvertiseMdns: opts.AdvertiseMdns,
-            SelfNameOverride: opts.SelfNameOverride,
-            OutboundLegacyPeers: [.. opts.OutboundLegacyPeers
-                .Select(e => new ProfileOutboundPeer(
-                    Host: e.Host,
-                    Port: e.Port,
-                    Compat: e.Compat?.ToString(),
-                    SecurityCode: e.SecurityCode,
-                    DisplayName: e.DisplayName))],
-            IpMappings: opts.IpMappings);
-
-    private static OtakKvmOptions OptionsFromProfileBody(System.Text.Json.JsonElement body)
-    {
-        static string? StrOrNull(System.Text.Json.JsonElement e, string prop) =>
-            e.TryGetProperty(prop, out var v)
-                && v.ValueKind is not System.Text.Json.JsonValueKind.Null
-                ? v.GetString()
-                : null;
-        static int IntOr(System.Text.Json.JsonElement e, string prop, int fallback) =>
-            e.TryGetProperty(prop, out var v)
-                && v.ValueKind is System.Text.Json.JsonValueKind.Number
-                ? v.GetInt32()
-                : fallback;
-        static bool BoolOr(System.Text.Json.JsonElement e, string prop, bool fallback) =>
-            e.TryGetProperty(prop, out var v)
-                && v.ValueKind is System.Text.Json.JsonValueKind.True or System.Text.Json.JsonValueKind.False
-                ? v.GetBoolean()
-                : fallback;
-        static OtakKvm.Transport.Legacy.Crypto.MwbCompat CompatOrDefault(string? raw) =>
-            raw is not null
-                && Enum.TryParse<OtakKvm.Transport.Legacy.Crypto.MwbCompat>(raw, true, out var parsed)
-                ? parsed
-                : OtakKvm.Transport.Legacy.Crypto.MwbCompat.Garage;
-
-        var opts = new OtakKvmOptions
-        {
-            LegacySecurityCode = StrOrNull(body, "LegacySecurityCode"),
-            LegacyCompat = CompatOrDefault(StrOrNull(body, "LegacyCompat")),
-            LegacyListenPort = IntOr(body, "LegacyListenPort", 15101),
-            NativeListenPort = IntOr(body, "NativeListenPort", 15201),
-            CaptureInput = BoolOr(body, "CaptureInput", false),
-            AdvertiseMdns = BoolOr(body, "AdvertiseMdns", true),
-            SelfNameOverride = StrOrNull(body, "SelfNameOverride"),
-        };
-
-        if (body.TryGetProperty("IpMappings", out var mappings)
-            && mappings.ValueKind == System.Text.Json.JsonValueKind.Object)
-        {
-            foreach (var prop in mappings.EnumerateObject())
-            {
-                if (prop.Value.ValueKind == System.Text.Json.JsonValueKind.String)
-                {
-                    opts.IpMappings[prop.Name] = prop.Value.GetString() ?? string.Empty;
-                }
-            }
-        }
-
-        if (body.TryGetProperty("OutboundLegacyPeers", out var peers)
-            && peers.ValueKind == System.Text.Json.JsonValueKind.Array)
-        {
-            foreach (var entry in peers.EnumerateArray())
-            {
-                var host = StrOrNull(entry, "Host");
-                if (string.IsNullOrWhiteSpace(host))
-                {
-                    continue;
-                }
-
-                opts.OutboundLegacyPeers.Add(new LegacyOutboundPeer
-                {
-                    Host = host,
-                    Port = IntOr(entry, "Port", 15101),
-                    Compat = StrOrNull(entry, "Compat") is { } c
-                        ? CompatOrDefault(c)
-                        : null,
-                    SecurityCode = StrOrNull(entry, "SecurityCode"),
-                    DisplayName = StrOrNull(entry, "DisplayName"),
-                });
-            }
-        }
-
-        return opts;
     }
 
     private static MachineId ResolveSelfId()

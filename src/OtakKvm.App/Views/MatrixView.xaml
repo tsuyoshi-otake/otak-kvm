@@ -4,7 +4,8 @@
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
     xmlns:ui="http://schemas.lepo.co/wpfui/2022/xaml"
     xmlns:vm="clr-namespace:OtakKvm.App.ViewModels"
-    Title="Matrix"
+    Title="配置"
+    Foreground="{DynamicResource TextFillColorPrimaryBrush}"
     Loaded="OnLoaded"
     Unloaded="OnUnloaded">
     <Page.DataContext>
@@ -13,59 +14,106 @@
     <ScrollViewer Padding="24" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
         <StackPanel>
 
-            <StackPanel Margin="0,0,0,16">
-                <ui:TextBlock
-                    FontTypography="TitleLarge"
-                    Foreground="{DynamicResource TextFillColorPrimaryBrush}"
-                    Text="Machine Matrix" />
-                <ui:TextBlock
-                    Margin="0,4,0,0"
-                    Appearance="Secondary"
-                    Text="セルをクリックしてパレットから選択したマシンを配置します。Legacy ピアには自動的に 2x2 に投影されます。" />
-                <ui:TextBlock
-                    Margin="0,8,0,0"
-                    Text="{Binding Status}"
-                    Appearance="Secondary"
-                    FontFamily="Consolas" />
-            </StackPanel>
+            <ui:TextBlock
+                Margin="0,0,0,16"
+                Appearance="Secondary"
+                TextWrapping="Wrap"
+                Text="PC を選んでから、置きたいマスをクリックします。保存すると、カーソルが画面の端を越えたときの移動先になります。" />
 
-            <StackPanel Orientation="Horizontal" Margin="0,0,0,12">
-                <ui:Button
-                    Command="{Binding RefreshCommand}"
-                    Content="再読込"
-                    Icon="{ui:SymbolIcon ArrowSync24}" />
-                <ui:Button
-                    Margin="8,0,0,0"
-                    Command="{Binding SaveCommand}"
-                    Content="保存"
-                    Appearance="Primary"
-                    Icon="{ui:SymbolIcon Save24}" />
-            </StackPanel>
+            <!-- Load / save failure -->
+            <ui:InfoBar
+                Margin="0,0,0,8"
+                IsClosable="False"
+                IsOpen="{Binding HasError}"
+                Severity="Error"
+                Title="{Binding ErrorTitle}"
+                Message="{Binding ErrorMessage}" />
+            <ui:Button
+                Margin="0,0,0,12"
+                Command="{Binding RefreshCommand}"
+                Content="再試行"
+                Icon="{ui:SymbolIcon ArrowSync24}"
+                Visibility="{Binding IsLoadError, Converter={StaticResource BooleanToVisibilityConverter}}" />
 
-            <Grid MinHeight="420">
-                <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="260" />
-                    <ColumnDefinition Width="*" />
-                </Grid.ColumnDefinitions>
+            <ui:TextBlock
+                Margin="0,0,0,12"
+                Appearance="Secondary"
+                Text="読み込み中…"
+                Visibility="{Binding IsLoading, Converter={StaticResource BooleanToVisibilityConverter}}" />
 
-                <ui:Card Grid.Column="0" Margin="0,0,12,0">
+            <StackPanel Visibility="{Binding HasLayout, Converter={StaticResource BooleanToVisibilityConverter}}">
+
+                <!-- Step 1: palette -->
+                <ui:Card Margin="0,0,0,12">
                     <StackPanel>
-                        <ui:TextBlock FontTypography="BodyStrong" Margin="0,0,0,8" Text="パレット" />
                         <ui:TextBlock
-                            Margin="0,0,0,8"
-                            Appearance="Secondary"
-                            FontSize="12"
-                            Text="選択したマシンがクリック先のセルに割り当てられます。" />
+                            FontTypography="BodyStrong"
+                            Text="1. 置きたい PC を選ぶ" />
+                        <ui:TextBlock
+                            Margin="0,4,0,8"
+                            Text="{Binding SelectedLabel}" />
                         <ListBox
-                            MaxHeight="360"
-                            ItemsSource="{Binding Palette}"
-                            SelectedItem="{Binding SelectedPaletteItem, Mode=TwoWay}"
+                            AutomationProperties.Name="配置する PC"
+                            Background="Transparent"
                             BorderThickness="0"
-                            ScrollViewer.VerticalScrollBarVisibility="Auto">
+                            ItemsSource="{Binding Palette}"
+                            ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+                            ScrollViewer.VerticalScrollBarVisibility="Disabled"
+                            SelectedItem="{Binding SelectedPaletteItem, Mode=TwoWay}">
+                            <ListBox.ItemsPanel>
+                                <ItemsPanelTemplate>
+                                    <WrapPanel Orientation="Horizontal" />
+                                </ItemsPanelTemplate>
+                            </ListBox.ItemsPanel>
+                            <!-- The stock highlight is a light (or system-blue) fill that hides
+                                 the coloured status line; mark the selection with an accent outline. -->
+                            <ListBox.ItemContainerStyle>
+                                <Style TargetType="ListBoxItem">
+                                    <Setter Property="Margin" Value="0,0,6,6" />
+                                    <Setter Property="Padding" Value="8,6" />
+                                    <Setter Property="Cursor" Value="Hand" />
+                                    <Setter Property="Template">
+                                        <Setter.Value>
+                                            <ControlTemplate TargetType="ListBoxItem">
+                                                <Border
+                                                    x:Name="Chrome"
+                                                    Padding="{TemplateBinding Padding}"
+                                                    Background="{DynamicResource ControlFillColorDefaultBrush}"
+                                                    BorderBrush="Transparent"
+                                                    BorderThickness="2"
+                                                    CornerRadius="6">
+                                                    <ContentPresenter />
+                                                </Border>
+                                                <ControlTemplate.Triggers>
+                                                    <Trigger Property="IsMouseOver" Value="True">
+                                                        <Setter TargetName="Chrome" Property="Background" Value="{DynamicResource ControlFillColorSecondaryBrush}" />
+                                                    </Trigger>
+                                                    <Trigger Property="IsSelected" Value="True">
+                                                        <Setter TargetName="Chrome" Property="BorderBrush" Value="{DynamicResource SystemAccentColorPrimaryBrush}" />
+                                                    </Trigger>
+                                                </ControlTemplate.Triggers>
+                                            </ControlTemplate>
+                                        </Setter.Value>
+                                    </Setter>
+                                </Style>
+                            </ListBox.ItemContainerStyle>
                             <ListBox.ItemTemplate>
                                 <DataTemplate>
-                                    <StackPanel Orientation="Horizontal">
-                                        <ui:TextBlock Text="{Binding DisplayName}" />
+                                    <StackPanel
+                                        MinWidth="110"
+                                        MaxWidth="220"
+                                        Margin="4,2"
+                                        AutomationProperties.Name="{Binding ToolTipText}"
+                                        ToolTip="{Binding ToolTipText}">
+                                        <ui:TextBlock
+                                            FontTypography="BodyStrong"
+                                            Text="{Binding Name}"
+                                            TextTrimming="CharacterEllipsis" />
+                                        <ui:TextBlock
+                                            FontSize="11"
+                                            Foreground="{Binding HintBrush}"
+                                            Text="{Binding StatusLine}"
+                                            TextTrimming="CharacterEllipsis" />
                                     </StackPanel>
                                 </DataTemplate>
                             </ListBox.ItemTemplate>
@@ -73,41 +121,94 @@
                     </StackPanel>
                 </ui:Card>
 
-                <ui:Card Grid.Column="1">
-                    <ItemsControl ItemsSource="{Binding Cells}">
-                        <ItemsControl.ItemsPanel>
-                            <ItemsPanelTemplate>
-                                <UniformGrid Rows="4" Columns="4" />
-                            </ItemsPanelTemplate>
-                        </ItemsControl.ItemsPanel>
-                        <ItemsControl.ItemTemplate>
-                            <DataTemplate>
-                                <Button
-                                    Margin="4"
-                                    MinWidth="120"
-                                    MinHeight="80"
-                                    Command="{Binding DataContext.AssignSelectedCommand, RelativeSource={RelativeSource AncestorType=ItemsControl}}"
-                                    CommandParameter="{Binding}">
-                                    <StackPanel>
-                                        <ui:TextBlock
-                                            FontTypography="BodyStrong"
-                                            HorizontalAlignment="Center"
-                                            Text="{Binding DisplayName, FallbackValue='(empty)'}" />
-                                        <StackPanel Orientation="Horizontal" HorizontalAlignment="Center">
-                                            <ui:TextBlock Appearance="Secondary" FontSize="10" Text="(" />
-                                            <ui:TextBlock Appearance="Secondary" FontSize="10" Text="{Binding X}" />
-                                            <ui:TextBlock Appearance="Secondary" FontSize="10" Text="," />
-                                            <ui:TextBlock Appearance="Secondary" FontSize="10" Text="{Binding Y}" />
-                                            <ui:TextBlock Appearance="Secondary" FontSize="10" Text=")" />
+                <!-- Step 2: grid -->
+                <ui:Card>
+                    <StackPanel>
+                        <ui:TextBlock
+                            Margin="0,0,0,8"
+                            FontTypography="BodyStrong"
+                            Text="2. 置きたいマスをクリックする" />
+                        <ItemsControl ItemsSource="{Binding Cells}">
+                            <ItemsControl.ItemsPanel>
+                                <ItemsPanelTemplate>
+                                    <UniformGrid
+                                        Columns="{Binding DataContext.Width, RelativeSource={RelativeSource AncestorType=ItemsControl}}"
+                                        Rows="{Binding DataContext.Height, RelativeSource={RelativeSource AncestorType=ItemsControl}}" />
+                                </ItemsPanelTemplate>
+                            </ItemsControl.ItemsPanel>
+                            <ItemsControl.ItemTemplate>
+                                <DataTemplate>
+                                    <Button
+                                        MinHeight="84"
+                                        Margin="4"
+                                        HorizontalAlignment="Stretch"
+                                        VerticalAlignment="Stretch"
+                                        HorizontalContentAlignment="Stretch"
+                                        AutomationProperties.Name="{Binding ToolTipText}"
+                                        Command="{Binding DataContext.AssignSelectedCommand, RelativeSource={RelativeSource AncestorType=ItemsControl}}"
+                                        CommandParameter="{Binding}"
+                                        ToolTip="{Binding ToolTipText}">
+                                        <StackPanel VerticalAlignment="Center">
+                                            <ui:TextBlock
+                                                HorizontalAlignment="Center"
+                                                Appearance="Tertiary"
+                                                Text="（空き）"
+                                                Visibility="{Binding IsEmpty, Converter={StaticResource BooleanToVisibilityConverter}}" />
+                                            <ui:TextBlock
+                                                HorizontalAlignment="Center"
+                                                FontTypography="BodyStrong"
+                                                Text="{Binding DisplayName}"
+                                                TextTrimming="CharacterEllipsis"
+                                                Visibility="{Binding IsOccupied, Converter={StaticResource BooleanToVisibilityConverter}}" />
+                                            <ui:TextBlock
+                                                HorizontalAlignment="Center"
+                                                Appearance="Secondary"
+                                                FontSize="11"
+                                                Text="（この PC）"
+                                                Visibility="{Binding IsSelf, Converter={StaticResource BooleanToVisibilityConverter}}" />
                                         </StackPanel>
-                                    </StackPanel>
-                                </Button>
-                            </DataTemplate>
-                        </ItemsControl.ItemTemplate>
-                    </ItemsControl>
+                                    </Button>
+                                </DataTemplate>
+                            </ItemsControl.ItemTemplate>
+                        </ItemsControl>
+                    </StackPanel>
                 </ui:Card>
-            </Grid>
 
+                <!-- Validation / feedback -->
+                <ui:InfoBar
+                    Margin="0,12,0,0"
+                    IsClosable="False"
+                    IsOpen="{Binding HasValidationMessage, Mode=OneWay}"
+                    Severity="Warning"
+                    Title="このままでは保存できません"
+                    Message="{Binding ValidationMessage}" />
+                <ui:InfoBar
+                    Margin="0,12,0,0"
+                    IsClosable="True"
+                    IsOpen="{Binding HasSaveResult, Mode=TwoWay}"
+                    Severity="Success"
+                    Message="{Binding SaveResultMessage}" />
+
+                <StackPanel Margin="0,12,0,0" Orientation="Horizontal">
+                    <ui:Button
+                        Appearance="Primary"
+                        Command="{Binding SaveCommand}"
+                        Content="保存"
+                        Icon="{ui:SymbolIcon Save24}" />
+                    <ui:Button
+                        Margin="8,0,0,0"
+                        Command="{Binding RefreshCommand}"
+                        Content="再読み込み"
+                        Icon="{ui:SymbolIcon ArrowSync24}" />
+                    <ui:TextBlock
+                        Margin="16,0,0,0"
+                        VerticalAlignment="Center"
+                        Foreground="{DynamicResource SystemFillColorCautionBrush}"
+                        Text="未保存の変更があります"
+                        Visibility="{Binding IsDirty, Converter={StaticResource BooleanToVisibilityConverter}}" />
+                </StackPanel>
+
+            </StackPanel>
         </StackPanel>
     </ScrollViewer>
 </Page>

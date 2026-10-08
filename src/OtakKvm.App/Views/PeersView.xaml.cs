@@ -51,7 +51,11 @@ public partial class PeersView : Page
             return;
         }
 
-        var paths = (string[])e.Data.GetData(DataFormats.FileDrop);
+        if (e.Data.GetData(DataFormats.FileDrop) is not string[] paths)
+        {
+            return;
+        }
+
         await vm.UploadFilesAsync(paths);
     }
 }

@@ -4,56 +4,112 @@
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
     xmlns:ui="http://schemas.lepo.co/wpfui/2022/xaml"
     xmlns:vm="clr-namespace:OtakKvm.App.ViewModels"
-    Title="プロファイル"
+    Title="設定"
+    Foreground="{DynamicResource TextFillColorPrimaryBrush}"
     Loaded="OnLoaded"
     Unloaded="OnUnloaded">
     <Page.DataContext>
         <vm:ProfilesViewModel />
     </Page.DataContext>
+    <Page.Resources>
+        <!-- Inline validation text: hidden while empty. -->
+        <Style x:Key="ErrorText" TargetType="TextBlock">
+            <Setter Property="Foreground" Value="{DynamicResource SystemFillColorCriticalBrush}" />
+            <Setter Property="FontSize" Value="12" />
+            <Setter Property="TextWrapping" Value="Wrap" />
+            <Setter Property="Margin" Value="4,0,0,8" />
+            <Style.Triggers>
+                <Trigger Property="Text" Value="">
+                    <Setter Property="Visibility" Value="Collapsed" />
+                </Trigger>
+            </Style.Triggers>
+        </Style>
+
+        <!-- Small status chip next to a profile name. -->
+        <Style x:Key="Badge" TargetType="Border">
+            <Setter Property="Background" Value="{DynamicResource ControlFillColorDefaultBrush}" />
+            <Setter Property="BorderBrush" Value="{DynamicResource ControlStrokeColorDefaultBrush}" />
+            <Setter Property="BorderThickness" Value="1" />
+            <Setter Property="CornerRadius" Value="4" />
+            <Setter Property="Padding" Value="6,1" />
+            <Setter Property="VerticalAlignment" Value="Center" />
+        </Style>
+
+        <Style x:Key="BadgeText" TargetType="TextBlock">
+            <Setter Property="Foreground" Value="{DynamicResource TextFillColorPrimaryBrush}" />
+            <Setter Property="FontSize" Value="11" />
+        </Style>
+
+        <!-- "Nothing registered yet" hint: shown only while the row list is empty (bound via Tag = row count). -->
+        <Style x:Key="EmptyHint" TargetType="TextBlock">
+            <Setter Property="Foreground" Value="{DynamicResource TextFillColorSecondaryBrush}" />
+            <Setter Property="Visibility" Value="Collapsed" />
+            <Style.Triggers>
+                <DataTrigger Binding="{Binding RelativeSource={RelativeSource Self}, Path=Tag}" Value="0">
+                    <Setter Property="Visibility" Value="Visible" />
+                </DataTrigger>
+            </Style.Triggers>
+        </Style>
+
+        <!-- Column headings of a row list: hidden while the list is empty (bound via Tag = row count). -->
+        <Style x:Key="RowHeadings" TargetType="Grid">
+            <Setter Property="Margin" Value="0,0,0,2" />
+            <Style.Triggers>
+                <DataTrigger Binding="{Binding RelativeSource={RelativeSource Self}, Path=Tag}" Value="0">
+                    <Setter Property="Visibility" Value="Collapsed" />
+                </DataTrigger>
+            </Style.Triggers>
+        </Style>
+    </Page.Resources>
     <ScrollViewer Padding="24" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
         <StackPanel>
 
-            <!-- Hero -->
-            <ui:Card Margin="0,0,0,16" Padding="20">
-                <Grid>
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="*" />
-                        <ColumnDefinition Width="Auto" />
-                    </Grid.ColumnDefinitions>
+            <!-- What a profile is -->
+            <ui:TextBlock
+                Margin="0,0,0,12"
+                Appearance="Secondary"
+                TextWrapping="Wrap"
+                Text="プロファイルは、サービスの設定をまとめて保存したものです。保存した内容は、サービスを再起動すると反映されます。サービスは起動するとき、「使用中」のプロファイルを読み込みます。" />
 
-                    <StackPanel Grid.Column="0">
-                        <ui:TextBlock
-                            Appearance="Tertiary"
-                            FontTypography="Caption"
-                            Text="SETTINGS" />
-                        <ui:TextBlock
-                            FontTypography="TitleLarge"
-                            Text="otak-kvm の設定" />
-                        <ui:TextBlock
-                            Margin="0,4,0,0"
-                            Appearance="Secondary"
-                            FontSize="12"
-                            Text="保存すると Service 再起動を促します。" />
-                    </StackPanel>
+            <!-- Service unreachable -->
+            <StackPanel
+                Margin="0,0,0,12"
+                Visibility="{Binding HasConnectionError, Converter={StaticResource BooleanToVisibilityConverter}}">
+                <ui:InfoBar
+                    IsClosable="False"
+                    IsOpen="True"
+                    Severity="Error"
+                    Title="設定を読み込めません"
+                    Message="{Binding ConnectionError}" />
+                <StackPanel Orientation="Horizontal" Margin="0,8,0,0">
+                    <ui:Button
+                        Command="{Binding RefreshCommand}"
+                        Content="再試行"
+                        Appearance="Secondary"
+                        Icon="{ui:SymbolIcon ArrowClockwise24}" />
+                    <ui:ProgressRing
+                        Margin="12,0,0,0"
+                        Width="20"
+                        Height="20"
+                        IsIndeterminate="True"
+                        Visibility="{Binding IsRefreshing, Converter={StaticResource BooleanToVisibilityConverter}}" />
+                </StackPanel>
+            </StackPanel>
 
-                    <StackPanel Grid.Column="1" VerticalAlignment="Center" HorizontalAlignment="Right">
-                        <ui:Button
-                            Command="{Binding ReloadCommand}"
-                            Appearance="Secondary"
-                            Icon="{ui:SymbolIcon ArrowSync24}"
-                            ToolTip="保存済みの値を再読込" />
-                    </StackPanel>
-                </Grid>
-            </ui:Card>
+            <!-- First load -->
+            <StackPanel
+                Margin="0,0,0,12"
+                Orientation="Horizontal"
+                Visibility="{Binding ShowLoading, Converter={StaticResource BooleanToVisibilityConverter}}">
+                <ui:ProgressRing Width="20" Height="20" IsIndeterminate="True" />
+                <ui:TextBlock
+                    Margin="12,0,0,0"
+                    VerticalAlignment="Center"
+                    Appearance="Secondary"
+                    Text="設定を読み込んでいます…" />
+            </StackPanel>
 
-            <!-- Status banners -->
-            <ui:InfoBar
-                Margin="0,0,0,8"
-                IsClosable="True"
-                IsOpen="{Binding StatusVisible, Mode=TwoWay}"
-                Severity="{Binding StatusSeverity}"
-                Message="{Binding Status}" />
-
+            <!-- Restart required: cleared only by a successful restart from here -->
             <StackPanel
                 Margin="0,0,0,12"
                 Visibility="{Binding NeedsRestart, Converter={StaticResource BooleanToVisibilityConverter}}">
@@ -61,253 +117,533 @@
                     IsClosable="False"
                     IsOpen="True"
                     Severity="Warning"
-                    Title="Service 再起動が必要"
-                    Message="設定を変更しました。反映するには Service を再起動してください。" />
+                    Title="サービスの再起動が必要です"
+                    Message="保存した設定は、サービスを再起動するまで反映されません。" />
                 <StackPanel Orientation="Horizontal" Margin="0,8,0,0">
                     <ui:Button
                         Command="{Binding RestartServiceCommand}"
-                        Content="今すぐ再起動"
+                        IsEnabled="{Binding CanRestart}"
+                        Content="サービスを再起動"
                         Appearance="Primary"
                         Icon="{ui:SymbolIcon ArrowClockwise24}" />
+                    <ui:ProgressRing
+                        Margin="12,0,0,0"
+                        Width="20"
+                        Height="20"
+                        IsIndeterminate="True"
+                        Visibility="{Binding IsRestarting, Converter={StaticResource BooleanToVisibilityConverter}}" />
+                    <ui:TextBlock
+                        Margin="8,0,0,0"
+                        VerticalAlignment="Center"
+                        Appearance="Secondary"
+                        FontSize="12"
+                        Text="{Binding RestartProgress}" />
                 </StackPanel>
             </StackPanel>
 
-            <!-- Section: Basic -->
-            <ui:TextBlock
-                Margin="4,8,0,8"
-                Appearance="Tertiary"
-                FontTypography="Caption"
-                Text="BASIC" />
+            <!-- Result of the last action -->
+            <ui:InfoBar
+                Margin="0,0,0,12"
+                IsClosable="True"
+                IsOpen="{Binding StatusVisible, Mode=TwoWay}"
+                Severity="{Binding StatusSeverity}"
+                Title="{Binding StatusTitle}"
+                Message="{Binding Status}" />
 
-            <ui:CardControl Margin="0,0,0,6" Icon="{ui:SymbolIcon Person24}">
-                <ui:CardControl.Header>
-                    <StackPanel>
-                        <ui:TextBlock FontTypography="BodyStrong" Text="自機名の上書き" />
-                        <ui:TextBlock Appearance="Secondary" FontSize="12"
-                                      Text="未設定なら Windows のマシン名を使用" />
-                    </StackPanel>
-                </ui:CardControl.Header>
-                <ui:TextBox
-                    MinWidth="220"
-                    PlaceholderText="{Binding SelfName}"
-                    Text="{Binding EditSelfNameOverride, UpdateSourceTrigger=PropertyChanged}" />
-            </ui:CardControl>
-
-            <!-- Section: MWB compat -->
-            <ui:TextBlock
-                Margin="4,16,0,8"
-                Appearance="Tertiary"
-                FontTypography="Caption"
-                Text="MOUSE WITHOUT BORDERS 互換" />
-
-            <ui:CardControl Margin="0,0,0,6" Icon="{ui:SymbolIcon Link24}">
-                <ui:CardControl.Header>
-                    <StackPanel>
-                        <ui:TextBlock FontTypography="BodyStrong" Text="互換モード" />
-                        <ui:TextBlock Appearance="Secondary" FontSize="12"
-                                      Text="Garage = 2.2.1 (SHA-1/256) / PowerToys = SHA-512" />
-                    </StackPanel>
-                </ui:CardControl.Header>
-                <ComboBox
-                    MinWidth="180"
-                    ItemsSource="{Binding CompatOptions}"
-                    SelectedItem="{Binding EditLegacyCompat}" />
-            </ui:CardControl>
-
-            <ui:CardControl Margin="0,0,0,6" Icon="{ui:SymbolIcon Key24}">
-                <ui:CardControl.Header>
-                    <StackPanel>
-                        <ui:TextBlock FontTypography="BodyStrong" Text="SecurityCode" />
-                        <ui:TextBlock Appearance="Secondary" FontSize="12"
-                                      Text="MWB の共有シークレット" />
-                    </StackPanel>
-                </ui:CardControl.Header>
-                <ui:PasswordBox
-                    MinWidth="220"
-                    Password="{Binding EditSecurityCode, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
-                    RevealButtonEnabled="True" />
-            </ui:CardControl>
-
-            <!-- Section: Network -->
-            <ui:TextBlock
-                Margin="4,16,0,8"
-                Appearance="Tertiary"
-                FontTypography="Caption"
-                Text="NETWORK" />
-
-            <ui:CardControl Margin="0,0,0,6" Icon="{ui:SymbolIcon Link24}">
-                <ui:CardControl.Header>
-                    <StackPanel>
-                        <ui:TextBlock FontTypography="BodyStrong" Text="Legacy listen port" />
-                        <ui:TextBlock Appearance="Secondary" FontSize="12"
-                                      Text="MWB 互換 TCP(既定 15101)" />
-                    </StackPanel>
-                </ui:CardControl.Header>
-                <ui:NumberBox
-                    MinWidth="120"
-                    Minimum="1"
-                    Maximum="65535"
-                    Value="{Binding EditLegacyListenPort, Mode=TwoWay}" />
-            </ui:CardControl>
-
-            <ui:CardControl Margin="0,0,0,6" Icon="{ui:SymbolIcon DesktopSignal24}">
-                <ui:CardControl.Header>
-                    <StackPanel>
-                        <ui:TextBlock FontTypography="BodyStrong" Text="Native listen port" />
-                        <ui:TextBlock Appearance="Secondary" FontSize="12"
-                                      Text="otak-kvm 間の TLS 接続用(既定 15201)" />
-                    </StackPanel>
-                </ui:CardControl.Header>
-                <ui:NumberBox
-                    MinWidth="120"
-                    Minimum="1"
-                    Maximum="65535"
-                    Value="{Binding EditNativeListenPort, Mode=TwoWay}" />
-            </ui:CardControl>
-
-            <!-- Section: Capture -->
-            <ui:TextBlock
-                Margin="4,16,0,8"
-                Appearance="Tertiary"
-                FontTypography="Caption"
-                Text="CAPTURE" />
-
-            <ui:CardControl Margin="0,0,0,6" Icon="{ui:SymbolIcon Keyboard24}">
-                <ui:CardControl.Header>
-                    <StackPanel>
-                        <ui:TextBlock FontTypography="BodyStrong" Text="入力をキャプチャ" />
-                        <ui:TextBlock Appearance="Secondary" FontSize="12"
-                                      Text="このマシンがローカル入力をフックして配信する" />
-                    </StackPanel>
-                </ui:CardControl.Header>
-                <ui:ToggleSwitch IsChecked="{Binding EditCaptureInput, Mode=TwoWay}" />
-            </ui:CardControl>
-
-            <ui:CardControl Margin="0,0,0,6" Icon="{ui:SymbolIcon Globe24}">
-                <ui:CardControl.Header>
-                    <StackPanel>
-                        <ui:TextBlock FontTypography="BodyStrong" Text="mDNS 広告" />
-                        <ui:TextBlock Appearance="Secondary" FontSize="12"
-                                      Text="LAN 上の他ピアから自動検出可能にする" />
-                    </StackPanel>
-                </ui:CardControl.Header>
-                <ui:ToggleSwitch IsChecked="{Binding EditAdvertiseMdns, Mode=TwoWay}" />
-            </ui:CardControl>
-
-            <!-- Section: Outbound peers -->
-            <StackPanel Orientation="Horizontal" Margin="4,16,0,8">
+            <!-- ===== Profile list ===== -->
+            <StackPanel Visibility="{Binding IsLoaded, Converter={StaticResource BooleanToVisibilityConverter}}">
                 <ui:TextBlock
-                    Appearance="Tertiary"
-                    FontTypography="Caption"
-                    VerticalAlignment="Center"
-                    Text="OUTBOUND MWB PEERS" />
-                <ui:Button
-                    Margin="12,0,0,0"
-                    Command="{Binding AddPeerRowCommand}"
+                    Margin="4,4,0,4"
+                    FontTypography="BodyStrong"
+                    Text="プロファイル一覧" />
+                <ui:TextBlock
+                    Margin="4,0,0,8"
                     Appearance="Secondary"
-                    Icon="{ui:SymbolIcon Add24}"
-                    ToolTip="行を追加" />
-            </StackPanel>
-            <ui:Card Margin="0,0,0,6" Padding="12">
-                <ItemsControl ItemsSource="{Binding EditPeers}">
-                    <ItemsControl.ItemTemplate>
-                        <DataTemplate>
-                            <Grid Margin="0,4,0,4">
-                                <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="160" />
-                                    <ColumnDefinition Width="70" />
-                                    <ColumnDefinition Width="110" />
-                                    <ColumnDefinition Width="160" />
-                                    <ColumnDefinition Width="*" />
-                                    <ColumnDefinition Width="Auto" />
-                                </Grid.ColumnDefinitions>
-                                <ui:TextBox Grid.Column="0" PlaceholderText="Host"
-                                            Text="{Binding Host, UpdateSourceTrigger=PropertyChanged}" />
-                                <ui:TextBox Grid.Column="1" Margin="4,0,0,0" PlaceholderText="Port"
-                                            Text="{Binding Port, UpdateSourceTrigger=PropertyChanged}" />
-                                <ComboBox Grid.Column="2" Margin="4,0,0,0"
-                                          SelectedValue="{Binding Compat}" SelectedValuePath="Content">
-                                    <ComboBoxItem Content="" />
-                                    <ComboBoxItem Content="Garage" />
-                                    <ComboBoxItem Content="PowerToys" />
-                                </ComboBox>
-                                <ui:PasswordBox Grid.Column="3" Margin="4,0,0,0"
-                                                Password="{Binding SecurityCode, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
-                                                RevealButtonEnabled="True" />
-                                <ui:TextBox Grid.Column="4" Margin="4,0,0,0" PlaceholderText="表示名"
-                                            Text="{Binding DisplayName, UpdateSourceTrigger=PropertyChanged}" />
-                                <ui:Button Grid.Column="5" Margin="4,0,0,0"
-                                           Appearance="Secondary"
-                                           Command="{Binding DataContext.RemovePeerRowCommand, RelativeSource={RelativeSource AncestorType=ItemsControl}}"
-                                           CommandParameter="{Binding}"
-                                           Icon="{ui:SymbolIcon Delete24}" />
-                            </Grid>
-                        </DataTemplate>
-                    </ItemsControl.ItemTemplate>
-                </ItemsControl>
-            </ui:Card>
-
-            <!-- Section: IP mappings -->
-            <StackPanel Orientation="Horizontal" Margin="4,16,0,8">
-                <ui:TextBlock
-                    Appearance="Tertiary"
-                    FontTypography="Caption"
-                    VerticalAlignment="Center"
-                    Text="IP MAPPINGS" />
-                <ui:TextBlock
-                    Margin="12,0,0,0"
-                    VerticalAlignment="Center"
-                    Appearance="Tertiary"
-                    FontSize="11"
-                    Text="(マシン名 → IP)" />
-                <ui:Button
-                    Margin="12,0,0,0"
-                    Command="{Binding AddIpMappingRowCommand}"
-                    Appearance="Secondary"
-                    Icon="{ui:SymbolIcon Add24}"
-                    ToolTip="行を追加" />
-            </StackPanel>
-            <ui:Card Margin="0,0,0,12" Padding="12">
-                <ItemsControl ItemsSource="{Binding EditIpMappings}">
-                    <ItemsControl.ItemTemplate>
-                        <DataTemplate>
-                            <Grid Margin="0,4,0,4">
-                                <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="220" />
-                                    <ColumnDefinition Width="220" />
-                                    <ColumnDefinition Width="*" />
-                                    <ColumnDefinition Width="Auto" />
-                                </Grid.ColumnDefinitions>
-                                <ui:TextBox Grid.Column="0" PlaceholderText="machine-name"
-                                            Text="{Binding MachineName, UpdateSourceTrigger=PropertyChanged}" />
-                                <ui:TextBox Grid.Column="1" Margin="4,0,0,0" PlaceholderText="192.168.1.10"
-                                            Text="{Binding IpAddress, UpdateSourceTrigger=PropertyChanged}" />
-                                <ui:Button Grid.Column="3" Margin="4,0,0,0"
-                                           Appearance="Secondary"
-                                           Command="{Binding DataContext.RemoveIpMappingRowCommand, RelativeSource={RelativeSource AncestorType=ItemsControl}}"
-                                           CommandParameter="{Binding}"
-                                           Icon="{ui:SymbolIcon Delete24}" />
-                            </Grid>
-                        </DataTemplate>
-                    </ItemsControl.ItemTemplate>
-                </ItemsControl>
-            </ui:Card>
-
-            <!-- Save -->
-            <StackPanel Orientation="Horizontal" Margin="0,8,0,0">
-                <ui:Button
-                    Command="{Binding SaveCommand}"
-                    Content="保存"
-                    Appearance="Primary"
-                    Icon="{ui:SymbolIcon Save24}"
-                    IsEnabled="{Binding IsLoaded}" />
-                <ui:TextBlock
-                    Margin="12,0,0,0"
-                    VerticalAlignment="Center"
-                    Appearance="Tertiary"
                     FontSize="12"
-                    Text="読み込み中…"
-                    Visibility="{Binding IsLoaded, Converter={StaticResource InverseBooleanToVisibilityConverter}}" />
+                    TextWrapping="Wrap"
+                    Text="「編集」で内容を開き、「使用する」で次回のサービス起動時に読み込むプロファイルを切り替えます。" />
+
+                <ItemsControl ItemsSource="{Binding Profiles}">
+                    <ItemsControl.ItemTemplate>
+                        <DataTemplate>
+                            <ui:Card Margin="0,0,0,6" Padding="12">
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+
+                                    <StackPanel Grid.Column="0" VerticalAlignment="Center">
+                                        <StackPanel Orientation="Horizontal">
+                                            <ui:TextBlock
+                                                VerticalAlignment="Center"
+                                                FontTypography="BodyStrong"
+                                                Text="{Binding Name}" />
+                                            <Border
+                                                Margin="8,0,0,0"
+                                                Style="{StaticResource Badge}"
+                                                Visibility="{Binding IsActive, Converter={StaticResource BooleanToVisibilityConverter}}">
+                                                <TextBlock Style="{StaticResource BadgeText}" Text="使用中" />
+                                            </Border>
+                                            <Border
+                                                Margin="6,0,0,0"
+                                                Style="{StaticResource Badge}"
+                                                Visibility="{Binding IsEditing, Converter={StaticResource BooleanToVisibilityConverter}}">
+                                                <TextBlock Style="{StaticResource BadgeText}" Text="編集中" />
+                                            </Border>
+                                        </StackPanel>
+                                        <ui:TextBlock
+                                            Margin="0,2,0,0"
+                                            Appearance="Secondary"
+                                            FontSize="12"
+                                            Text="{Binding Detail}" />
+                                    </StackPanel>
+
+                                    <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                                        <ui:Button
+                                            Appearance="Secondary"
+                                            Content="編集"
+                                            Command="{Binding DataContext.EditProfileCommand, RelativeSource={RelativeSource AncestorType=ItemsControl}}"
+                                            CommandParameter="{Binding}"
+                                            Visibility="{Binding IsEditing, Converter={StaticResource InverseBooleanToVisibilityConverter}}" />
+                                        <ui:Button
+                                            Margin="6,0,0,0"
+                                            Appearance="Secondary"
+                                            Content="使用する"
+                                            Command="{Binding DataContext.ActivateProfileCommand, RelativeSource={RelativeSource AncestorType=ItemsControl}}"
+                                            CommandParameter="{Binding}"
+                                            Visibility="{Binding IsActive, Converter={StaticResource InverseBooleanToVisibilityConverter}}" />
+                                        <ui:Button
+                                            Margin="6,0,0,0"
+                                            Appearance="Secondary"
+                                            Content="削除"
+                                            Icon="{ui:SymbolIcon Delete24}"
+                                            Command="{Binding DataContext.DeleteProfileCommand, RelativeSource={RelativeSource AncestorType=ItemsControl}}"
+                                            CommandParameter="{Binding}" />
+                                    </StackPanel>
+                                </Grid>
+                            </ui:Card>
+                        </DataTemplate>
+                    </ItemsControl.ItemTemplate>
+                </ItemsControl>
+
+                <ui:TextBlock
+                    Margin="4,0,0,8"
+                    Appearance="Secondary"
+                    TextWrapping="Wrap"
+                    Text="保存済みのプロファイルはまだありません。下の設定を入力して「保存」すると、最初のプロファイルになります。"
+                    Visibility="{Binding ShowNoProfiles, Converter={StaticResource BooleanToVisibilityConverter}}" />
+
+                <!-- New profile -->
+                <ui:Card Margin="0,0,0,6" Padding="12">
+                    <StackPanel>
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <ui:TextBox
+                                Grid.Column="0"
+                                AutomationProperties.Name="新しいプロファイルの名前"
+                                PlaceholderText="新しいプロファイルの名前（半角英数字、例: office）"
+                                Text="{Binding NewProfileName, UpdateSourceTrigger=PropertyChanged}" />
+                            <ui:Button
+                                Grid.Column="1"
+                                Margin="8,0,0,0"
+                                Appearance="Secondary"
+                                Content="作成"
+                                Icon="{ui:SymbolIcon Add24}"
+                                Command="{Binding CreateProfileCommand}" />
+                        </Grid>
+                        <TextBlock
+                            Margin="4,6,0,0"
+                            Style="{StaticResource ErrorText}"
+                            Text="{Binding NewProfileNameError}" />
+                    </StackPanel>
+                </ui:Card>
+            </StackPanel>
+
+            <!-- ===== Editor ===== -->
+            <StackPanel Visibility="{Binding IsLoaded, Converter={StaticResource BooleanToVisibilityConverter}}">
+
+                <Grid Margin="0,20,0,8">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+
+                    <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
+                        <ui:TextBlock
+                            VerticalAlignment="Center"
+                            FontTypography="Subtitle"
+                            Text="{Binding EditingProfileName, StringFormat='「{0}」の設定'}" />
+                        <Border
+                            Margin="10,0,0,0"
+                            Style="{StaticResource Badge}"
+                            Visibility="{Binding IsEditingActive, Converter={StaticResource BooleanToVisibilityConverter}}">
+                            <TextBlock Style="{StaticResource BadgeText}" Text="使用中" />
+                        </Border>
+                        <Border
+                            Margin="6,0,0,0"
+                            Style="{StaticResource Badge}"
+                            Visibility="{Binding IsNewProfile, Converter={StaticResource BooleanToVisibilityConverter}}">
+                            <TextBlock Style="{StaticResource BadgeText}" Text="新規（未保存）" />
+                        </Border>
+                        <Border
+                            Margin="6,0,0,0"
+                            Style="{StaticResource Badge}"
+                            Visibility="{Binding IsDirty, Converter={StaticResource BooleanToVisibilityConverter}}">
+                            <TextBlock Style="{StaticResource BadgeText}" Text="未保存の変更あり" />
+                        </Border>
+                    </StackPanel>
+
+                    <ui:Button
+                        Grid.Column="1"
+                        Appearance="Secondary"
+                        Content="再読み込み"
+                        Icon="{ui:SymbolIcon ArrowSync24}"
+                        Command="{Binding ReloadCommand}"
+                        ToolTip="保存済みの内容を読み込み直します。未保存の変更は破棄されます。" />
+                </Grid>
+
+                <!-- Section: Basic -->
+                <ui:TextBlock
+                    Margin="4,8,0,8"
+                    FontTypography="BodyStrong"
+                    Text="基本" />
+
+                <ui:CardControl Margin="0,0,0,6" Icon="{ui:SymbolIcon Person24}">
+                    <ui:CardControl.Header>
+                        <StackPanel>
+                            <ui:TextBlock FontTypography="BodyStrong" Text="この PC の表示名" />
+                            <ui:TextBlock Appearance="Secondary" FontSize="12" TextWrapping="Wrap"
+                                          Text="空欄の場合は、Windows の PC 名を使います。" />
+                        </StackPanel>
+                    </ui:CardControl.Header>
+                    <ui:TextBox
+                        MinWidth="220"
+                        AutomationProperties.Name="この PC の表示名"
+                        PlaceholderText="{Binding SelfName}"
+                        Text="{Binding EditSelfNameOverride, UpdateSourceTrigger=PropertyChanged}" />
+                </ui:CardControl>
+
+                <!-- Section: MWB compatible -->
+                <ui:TextBlock
+                    Margin="4,16,0,8"
+                    FontTypography="BodyStrong"
+                    Text="MWB 互換（Mouse Without Borders）" />
+
+                <ui:CardControl Margin="0,0,0,6" Icon="{ui:SymbolIcon Link24}">
+                    <ui:CardControl.Header>
+                        <StackPanel>
+                            <ui:TextBlock FontTypography="BodyStrong" Text="互換モード" />
+                            <ui:TextBlock Appearance="Secondary" FontSize="12" TextWrapping="Wrap"
+                                          Text="Garage 版 (2.2.1) か PowerToys 版かを選びます。相手の PC に合わせてください。" />
+                        </StackPanel>
+                    </ui:CardControl.Header>
+                    <ComboBox
+                        MinWidth="180"
+                        AutomationProperties.Name="互換モード"
+                        ItemsSource="{Binding CompatOptions}"
+                        SelectedItem="{Binding EditLegacyCompat}" />
+                </ui:CardControl>
+
+                <ui:CardControl Margin="0,0,0,6" Icon="{ui:SymbolIcon Key24}">
+                    <ui:CardControl.Header>
+                        <StackPanel>
+                            <ui:TextBlock FontTypography="BodyStrong" Text="セキュリティコード" />
+                            <ui:TextBlock Appearance="Secondary" FontSize="12" TextWrapping="Wrap"
+                                          Text="MWB と共有する合言葉です。半角で 16 文字以上。空欄にすると、MWB 互換の受信は無効になります。" />
+                        </StackPanel>
+                    </ui:CardControl.Header>
+                    <ui:PasswordBox
+                        MinWidth="220"
+                        AutomationProperties.Name="セキュリティコード"
+                        Password="{Binding EditSecurityCode, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                        RevealButtonEnabled="True" />
+                </ui:CardControl>
+                <TextBlock Style="{StaticResource ErrorText}" Text="{Binding SecurityCodeError}" />
+
+                <!-- Section: Network -->
+                <ui:TextBlock
+                    Margin="4,16,0,8"
+                    FontTypography="BodyStrong"
+                    Text="ネットワーク" />
+
+                <ui:CardControl Margin="0,0,0,6" Icon="{ui:SymbolIcon Link24}">
+                    <ui:CardControl.Header>
+                        <StackPanel>
+                            <ui:TextBlock FontTypography="BodyStrong" Text="MWB 互換の待ち受けポート" />
+                            <ui:TextBlock Appearance="Secondary" FontSize="12" TextWrapping="Wrap"
+                                          Text="TCP。既定は 15101 です。" />
+                        </StackPanel>
+                    </ui:CardControl.Header>
+                    <ui:NumberBox
+                        MinWidth="120"
+                        AutomationProperties.Name="MWB 互換の待ち受けポート"
+                        Minimum="1"
+                        Maximum="65535"
+                        Value="{Binding EditLegacyListenPort, Mode=TwoWay}" />
+                </ui:CardControl>
+
+                <ui:CardControl Margin="0,0,0,6" Icon="{ui:SymbolIcon DesktopSignal24}">
+                    <ui:CardControl.Header>
+                        <StackPanel>
+                            <ui:TextBlock FontTypography="BodyStrong" Text="otak-kvm (QUIC) の待ち受けポート" />
+                            <ui:TextBlock Appearance="Secondary" FontSize="12" TextWrapping="Wrap"
+                                          Text="UDP。otak-kvm 同士の接続に使います。既定は 15201 です。" />
+                        </StackPanel>
+                    </ui:CardControl.Header>
+                    <ui:NumberBox
+                        MinWidth="120"
+                        AutomationProperties.Name="otak-kvm (QUIC) の待ち受けポート"
+                        Minimum="1"
+                        Maximum="65535"
+                        Value="{Binding EditNativeListenPort, Mode=TwoWay}" />
+                </ui:CardControl>
+                <TextBlock Style="{StaticResource ErrorText}" Text="{Binding PortsError}" />
+
+                <!-- Section: Input -->
+                <ui:TextBlock
+                    Margin="4,16,0,8"
+                    FontTypography="BodyStrong"
+                    Text="入力と検出" />
+
+                <ui:CardControl Margin="0,0,0,6" Icon="{ui:SymbolIcon Keyboard24}">
+                    <ui:CardControl.Header>
+                        <StackPanel>
+                            <ui:TextBlock FontTypography="BodyStrong" Text="この PC の入力を共有する" />
+                            <ui:TextBlock Appearance="Secondary" FontSize="12" TextWrapping="Wrap"
+                                          Text="この PC のキーボードとマウスの操作を取得して、ほかの PC に送ります。" />
+                        </StackPanel>
+                    </ui:CardControl.Header>
+                    <ui:ToggleSwitch
+                        AutomationProperties.Name="この PC の入力を共有する"
+                        IsChecked="{Binding EditCaptureInput, Mode=TwoWay}" />
+                </ui:CardControl>
+
+                <ui:CardControl Margin="0,0,0,6" Icon="{ui:SymbolIcon Globe24}">
+                    <ui:CardControl.Header>
+                        <StackPanel>
+                            <ui:TextBlock FontTypography="BodyStrong" Text="同じネットワークの PC に見つけてもらう" />
+                            <ui:TextBlock Appearance="Secondary" FontSize="12" TextWrapping="Wrap"
+                                          Text="mDNS で、この PC の存在を LAN 上に知らせます。" />
+                        </StackPanel>
+                    </ui:CardControl.Header>
+                    <ui:ToggleSwitch
+                        AutomationProperties.Name="同じネットワークの PC に見つけてもらう"
+                        IsChecked="{Binding EditAdvertiseMdns, Mode=TwoWay}" />
+                </ui:CardControl>
+
+                <!-- Section: Outbound peers -->
+                <StackPanel Orientation="Horizontal" Margin="4,16,0,4">
+                    <ui:TextBlock
+                        VerticalAlignment="Center"
+                        FontTypography="BodyStrong"
+                        Text="接続先の PC（MWB 互換）" />
+                    <ui:Button
+                        Margin="12,0,0,0"
+                        Appearance="Secondary"
+                        Content="接続先を追加"
+                        Icon="{ui:SymbolIcon Add24}"
+                        Command="{Binding AddPeerRowCommand}" />
+                </StackPanel>
+                <ui:TextBlock
+                    Margin="4,0,0,8"
+                    Appearance="Secondary"
+                    FontSize="12"
+                    TextWrapping="Wrap"
+                    Text="この PC から接続しにいく MWB 互換の PC を登録します。登録しなくても、相手側から接続できます。" />
+                <ui:Card Margin="0,0,0,6" Padding="12">
+                    <StackPanel>
+                        <TextBlock
+                            Style="{StaticResource EmptyHint}"
+                            Tag="{Binding EditPeers.Count}"
+                            Text="接続先はまだ登録されていません。" />
+
+                        <Grid Style="{StaticResource RowHeadings}" Tag="{Binding EditPeers.Count}">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="150" />
+                                <ColumnDefinition Width="80" />
+                                <ColumnDefinition Width="140" />
+                                <ColumnDefinition Width="150" />
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="44" />
+                            </Grid.ColumnDefinitions>
+                            <ui:TextBlock Grid.Column="0" Appearance="Tertiary" FontSize="12" Text="ホスト" />
+                            <ui:TextBlock Grid.Column="1" Margin="4,0,0,0" Appearance="Tertiary" FontSize="12" Text="ポート" />
+                            <ui:TextBlock Grid.Column="2" Margin="4,0,0,0" Appearance="Tertiary" FontSize="12" Text="互換モード" />
+                            <ui:TextBlock Grid.Column="3" Margin="4,0,0,0" Appearance="Tertiary" FontSize="12" Text="セキュリティコード" />
+                            <ui:TextBlock Grid.Column="4" Margin="4,0,0,0" Appearance="Tertiary" FontSize="12" Text="表示名" />
+                        </Grid>
+
+                        <ItemsControl ItemsSource="{Binding EditPeers}">
+                            <ItemsControl.ItemTemplate>
+                                <DataTemplate>
+                                    <Grid Margin="0,4,0,4">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="150" />
+                                            <ColumnDefinition Width="80" />
+                                            <ColumnDefinition Width="140" />
+                                            <ColumnDefinition Width="150" />
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="44" />
+                                        </Grid.ColumnDefinitions>
+                                        <ui:TextBox Grid.Column="0"
+                                                    AutomationProperties.Name="ホスト"
+                                                    PlaceholderText="例: 192.168.1.20"
+                                                    Text="{Binding Host, UpdateSourceTrigger=PropertyChanged}" />
+                                        <ui:TextBox Grid.Column="1" Margin="4,0,0,0"
+                                                    AutomationProperties.Name="ポート"
+                                                    Text="{Binding PortText, UpdateSourceTrigger=PropertyChanged}" />
+                                        <ComboBox Grid.Column="2" Margin="4,0,0,0"
+                                                  AutomationProperties.Name="互換モード"
+                                                  SelectedValuePath="Tag"
+                                                  SelectedValue="{Binding Compat, Mode=TwoWay}">
+                                            <ComboBoxItem Content="共通の設定" Tag="" />
+                                            <ComboBoxItem Content="Garage" Tag="Garage" />
+                                            <ComboBoxItem Content="PowerToys" Tag="PowerToys" />
+                                        </ComboBox>
+                                        <ui:PasswordBox Grid.Column="3" Margin="4,0,0,0"
+                                                        AutomationProperties.Name="セキュリティコード（空欄なら共通のコード）"
+                                                        Password="{Binding SecurityCode, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                                                        RevealButtonEnabled="True" />
+                                        <ui:TextBox Grid.Column="4" Margin="4,0,0,0"
+                                                    AutomationProperties.Name="表示名"
+                                                    PlaceholderText="省略可"
+                                                    Text="{Binding DisplayName, UpdateSourceTrigger=PropertyChanged}" />
+                                        <ui:Button Grid.Column="5" Margin="4,0,0,0"
+                                                   Appearance="Secondary"
+                                                   AutomationProperties.Name="この接続先を削除"
+                                                   ToolTip="この接続先を削除"
+                                                   Command="{Binding DataContext.RemovePeerRowCommand, RelativeSource={RelativeSource AncestorType=ItemsControl}}"
+                                                   CommandParameter="{Binding}"
+                                                   Icon="{ui:SymbolIcon Delete24}" />
+                                    </Grid>
+                                </DataTemplate>
+                            </ItemsControl.ItemTemplate>
+                        </ItemsControl>
+
+                        <TextBlock
+                            Margin="4,6,0,0"
+                            Style="{StaticResource ErrorText}"
+                            Text="{Binding PeersError}" />
+                    </StackPanel>
+                </ui:Card>
+
+                <!-- Section: IP mappings -->
+                <StackPanel Orientation="Horizontal" Margin="4,16,0,4">
+                    <ui:TextBlock
+                        VerticalAlignment="Center"
+                        FontTypography="BodyStrong"
+                        Text="IP アドレスの対応表" />
+                    <ui:Button
+                        Margin="12,0,0,0"
+                        Appearance="Secondary"
+                        Content="対応を追加"
+                        Icon="{ui:SymbolIcon Add24}"
+                        Command="{Binding AddIpMappingRowCommand}" />
+                </StackPanel>
+                <ui:TextBlock
+                    Margin="4,0,0,8"
+                    Appearance="Secondary"
+                    FontSize="12"
+                    TextWrapping="Wrap"
+                    Text="PC 名から IP アドレスを自動で調べられないときに、PC 名と IP アドレスを手動で結び付けます。" />
+                <ui:Card Margin="0,0,0,12" Padding="12">
+                    <StackPanel>
+                        <TextBlock
+                            Style="{StaticResource EmptyHint}"
+                            Tag="{Binding EditIpMappings.Count}"
+                            Text="対応はまだ登録されていません。" />
+
+                        <Grid Style="{StaticResource RowHeadings}" Tag="{Binding EditIpMappings.Count}">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="220" />
+                                <ColumnDefinition Width="220" />
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="44" />
+                            </Grid.ColumnDefinitions>
+                            <ui:TextBlock Grid.Column="0" Appearance="Tertiary" FontSize="12" Text="PC 名" />
+                            <ui:TextBlock Grid.Column="1" Margin="4,0,0,0" Appearance="Tertiary" FontSize="12" Text="IP アドレス" />
+                        </Grid>
+
+                        <ItemsControl ItemsSource="{Binding EditIpMappings}">
+                            <ItemsControl.ItemTemplate>
+                                <DataTemplate>
+                                    <Grid Margin="0,4,0,4">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="220" />
+                                            <ColumnDefinition Width="220" />
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="44" />
+                                        </Grid.ColumnDefinitions>
+                                        <ui:TextBox Grid.Column="0"
+                                                    AutomationProperties.Name="PC 名"
+                                                    PlaceholderText="例: DESKTOP-01"
+                                                    Text="{Binding MachineName, UpdateSourceTrigger=PropertyChanged}" />
+                                        <ui:TextBox Grid.Column="1" Margin="4,0,0,0"
+                                                    AutomationProperties.Name="IP アドレス"
+                                                    PlaceholderText="例: 192.168.1.10"
+                                                    Text="{Binding IpAddress, UpdateSourceTrigger=PropertyChanged}" />
+                                        <ui:Button Grid.Column="3" Margin="4,0,0,0"
+                                                   Appearance="Secondary"
+                                                   AutomationProperties.Name="この対応を削除"
+                                                   ToolTip="この対応を削除"
+                                                   Command="{Binding DataContext.RemoveIpMappingRowCommand, RelativeSource={RelativeSource AncestorType=ItemsControl}}"
+                                                   CommandParameter="{Binding}"
+                                                   Icon="{ui:SymbolIcon Delete24}" />
+                                    </Grid>
+                                </DataTemplate>
+                            </ItemsControl.ItemTemplate>
+                        </ItemsControl>
+
+                        <TextBlock
+                            Margin="4,6,0,0"
+                            Style="{StaticResource ErrorText}"
+                            Text="{Binding MappingsError}" />
+                    </StackPanel>
+                </ui:Card>
+
+                <!-- Save -->
+                <StackPanel Margin="0,8,0,0">
+                    <StackPanel Orientation="Horizontal">
+                        <ui:Button
+                            Command="{Binding SaveCommand}"
+                            IsEnabled="{Binding CanSave}"
+                            Content="保存"
+                            Appearance="Primary"
+                            Icon="{ui:SymbolIcon Save24}" />
+                        <ui:ProgressRing
+                            Margin="12,0,0,0"
+                            Width="20"
+                            Height="20"
+                            IsIndeterminate="True"
+                            Visibility="{Binding IsBusy, Converter={StaticResource BooleanToVisibilityConverter}}" />
+                        <TextBlock
+                            Margin="12,0,0,0"
+                            VerticalAlignment="Center"
+                            FontSize="12"
+                            TextWrapping="Wrap"
+                            Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                            Text="{Binding SaveDisabledReason}">
+                            <TextBlock.Style>
+                                <Style TargetType="TextBlock">
+                                    <Style.Triggers>
+                                        <Trigger Property="Text" Value="">
+                                            <Setter Property="Visibility" Value="Collapsed" />
+                                        </Trigger>
+                                    </Style.Triggers>
+                                </Style>
+                            </TextBlock.Style>
+                        </TextBlock>
+                    </StackPanel>
+                    <TextBlock
+                        Margin="4,8,0,0"
+                        Style="{StaticResource ErrorText}"
+                        Text="入力内容に誤りがあります。赤字の項目を直してから、もう一度「保存」してください。"
+                        Visibility="{Binding HasValidationErrors, Converter={StaticResource BooleanToVisibilityConverter}}" />
+                </StackPanel>
             </StackPanel>
 
         </StackPanel>
