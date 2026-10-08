@@ -48,3 +48,109 @@
 - Verify (goal-loop iteration 2, fresh rubric-verifier, sonnet): overall=pass, C1-C9 all pass. C8 evidence: About/Matrix/Peers/Profiles-full/Log/General legible, Matrix names in full, "選択中: MWB-DELTA", harness exit 0 in both modes. C2: App 234/234, total 645; in the verifier's parallel full run Native reported 2 failures (PairingFlowTests.PairAsync_WrongPin_IsRejectedWithReason, PairAsync_ValidPin_BothSidesPersistFingerprint), each 3/3 green in isolation. `git status` shows 0 changed files under Transport.Native and its tests, so this UI work cannot have caused them; cause stays the documented parallel-load flake (CLAUDE.md), not re-investigated here. My own full run before the verifier was 645/645 (TKW 72e7ceba9e9b12759c65447c110032e5).
 - Learning: the Native pairing flake also hits ValidPin_BothSidesPersistFingerprint, not only WrongPin; report it as residual risk, never as green.
 - Env: `pwsh -NoProfile -File <cleanup.ps1>` launched from the Bash tool blocked (0.65 s CPU, no output, nothing deleted) for >2 min; killed by exact PID. Root cause not investigated. Git Bash `du -sk` + `rm -rf` removed the same 586 MB in 2 s. Cleanup: otak-kvm-art-* (500 MB), uishot bin/obj/before (44 MB, before/ held real-data shots), scratchpad (38 MB). Kept: ~/tmp/otak-kvm-uishot source (14 KB, harness for rubric C3/C8) and the 5 shared fictitious-data PNGs.
+
+## 2026-10-08 interop test against a second PC running the latest otak-kvm
+- Commit: the UI/UX work above landed as `e02915e` on `runtime-fixes-diagnostics-tla` (55 files; `master` untouched at `a162327`).
+- Symptom: the local Service (Development env, legacy listen 15199) with outbound legacy peer #1 pointed at the other PC on 15101 failed every round in ~3 s: "No candidate accepted the connection" (WRN in `service-*.log`, attempts 1-7, backoff 1→30 s).
+- Investigate:
+  - The env override `OtakKvm__OutboundLegacyPeers__0__Host` was ignored. `Program.cs` adds the active profile (`profiles/<active>.json`) after `Host.CreateApplicationBuilder` has loaded the env vars, so profile keys beat env vars. Only an index the profile does not define (`__1__`) took effect.
+  - The per-candidate reasons are DEBUG and are written only to `diag-YYYYMMDD.jsonl`, never to `service-*.log`.
+  - Port 15101, both compat modes (Garage and PowerToys): `Legacy handshake failed (TooManyInvalidPackets): client: received 10 invalid frames before HandshakeAck`. Port 15100: remote reset (10054), as expected because 15100 is the remote's clipboard port.
+- Root cause: a security-code mismatch, inferred from the code path. `LegacyFrameReader` returns `InvalidMagic` when the decrypted header's magic (derived from the security code + compat via `MwbMagicNumber`) does not match. The remote answers on 15101, but none of its frames decrypt to our magic in either compat mode, so the two PCs use different security codes. Not confirmed from the remote side: there is no remote shell or log access.
+- Native QUIC was not tried: it needs a pairing PIN shown on the other PC.
+- Fix: none in code. This needs the user to make the MWB security codes match on both PCs (or to pair via Native).
+- Cleanup: `TaskStop` ended the bash wrapper, but `OtakKvm.Service.exe` (PID 82068) kept running until `taskkill /PID`. Re-listed: 0 OtakKvm processes. Deleted scratchpad `service-console.txt`, `shared/` (5 fictitious-data PNGs from the UI pass, 460 KB) and `~/tmp/otak-probe.ps1`. Kept `~/tmp/otak-kvm-uishot` source (14 KB).
+- Learning:
+  - (1) Override profile-defined keys by editing or switching the profile, not with env vars.
+  - (2) For legacy connect failures, read `diag-*.jsonl` (`ReconnectCandidateRejected`) first.
+  - (3) `InvalidMagic`/`TooManyInvalidPackets` in both compat modes means a security-code mismatch, not a network problem.
+  - (4) Stopping the background bash task does not stop a child `.exe`: always re-list and kill the exact PID.
+- Retest 12:27 (after the user said the codes were aligned, without the Development environment so the active profile's top-level `LegacySecurityCode` is used): the same `TooManyInvalidPackets` on 15101 in both compat modes.
+  - Nothing on this PC changed: `profiles/home.json` mtime is 2026-04-19, and the appsettings files are unchanged. So the code was changed on the other PC only.
+  - `git diff a162327..e02915e` shows no change under Legacy Crypto/Wire/Protocol or `LegacyHandshake.cs`.
+  - The Service reads options once at startup (no `IOptionsMonitor`), and the Settings page raises `NeedsRestart` after a save. A code saved on the other PC therefore does nothing until its Service restarts.
+  - Open question for the user: was the other PC's Service restarted?
+  - Service PID 62616 again survived `TaskStop` and needed `taskkill`; 0 OtakKvm processes remain.
+- Correction (user): the other PC runs PowerToys Mouse Without Borders v0.101.2362.0 (tag published 2026-08-25), not otak-kvm. "Latest version" meant PowerToys. Root cause re-investigated against the PowerToys source at that tag (`~/tmp/pt-mwb-0.101.2362`, fetched with `gh api`):
+  - PowerToys #48742 (2026-06-22): every stream direction now starts with a 32-byte cleartext header (16-byte random salt + 16-byte random IV, `Encryption.ExchangeEncryptionHeader`). The AES-256-CBC key is `Rfc2898DeriveBytes.Pbkdf2(MyKey, salt, ..., SHA512, 32)`.
+  - PowerToys #49600 (2026-07-31): 100,000 PBKDF2 iterations.
+  - Unchanged: the random 16-byte block after stream creation (`SendOrReceiveARandomDataBlockPerInitialIV`), the magic number (`Get24BitHash`, SHA-512 x50,001, bytes 2-3) and the packet layout.
+  - otak-kvm's `MwbCompat.PowerToys` still uses the old fixed salt "18446744073709551615", a fixed IV, no header and 50,000 iterations. It therefore reads the peer's header as ciphertext and every frame fails the magic check. This is a definite incompatibility with PowerToys builds that include #48742, independent of the code.
+- Verify:
+  - `~/tmp/pt-mwb-probe.ps1` (read-only; prints only match/no-match) read the remote's 32-byte header and 272 bytes, then decrypted them with the profile's code using the new scheme. Result: no Handshake (126) type and no magic match at either 100,000 or 50,000 iterations.
+  - `~/tmp/pt-mwb-probe-selftest.ps1` produced bytes the PowerToys way with a fake code; the same decrypt logic gave type=126 and magic MATCH. So the probe is self-consistent, and the remote's key is not equal to the profile's `LegacySecurityCode`.
+  - Two separate problems remain: (1) protocol support for the salted header and 100,000 iterations; (2) the key value on the PowerToys PC.
+- Learning: ask which product and version a peer runs before diagnosing; "latest version" was ambiguous. PowerToys MWB wire changes land in `Encryption.cs`, so check its commit history (`gh api repos/microsoft/PowerToys/commits?path=...Encryption.cs`) whenever a new PowerToys release fails to interoperate.
+
+## 2026-10-08 PowerToys 0.101 salted scheme alongside Garage / PowerToys <=0.100 (uncommitted)
+- Request: support both old and new MWB at once: PowerToys >=0.101 (per-direction 32-byte salt+IV header, PBKDF2-SHA512 100k) without dropping Garage 2.2.1/1.x or PowerToys <=0.100 (fixed salt/IV).
+- Design:
+  - New `MwbCompat.PowerToysSalted`. `MwbSecureStreams` owns per-connection stream setup.
+  - `OpenAsync` writes first.
+  - `AcceptAsync` identifies the scheme by trial decryption: 48 bytes against the fixed schemes, then up to 80 bytes against the salted one. The detect timeout defaults to 10 s, and `PrefixReplayStream` replays the consumed bytes.
+  - `PeerDecryptStream` reads the peer's header and random block lazily on first read. Without that, otak's write-first dial and PowerToys' write-first roles deadlock against a read-first accept.
+  - `LegacyPeer`, `LegacyTcpServer` and `LegacyClipboardChannel` use it.
+  - The Service's `LegacyCompatPlanner` builds outbound candidates. With Compat unset it tries the preferred scheme first, then the others. Ports are the entry's port plus the other well-known one.
+  - The App's `LegacyCompatPresentation` labels both compat selectors.
+- Also fixed: `MwbMagicNumber` packing `|` -> `+` to match MWB/PowerToys `Get24BitHash`. Committed builds up to `e02915e` produce a different magic for 1 in 4 codes.
+- Verify (own):
+  - Build: 0 warnings.
+  - Full suite: 691/691 (Bridge 20, Core 59, Input 74, Service 106, Ipc 11, Legacy 156, Native 23, App 242).
+  - Mutations, each restored byte-identical to the backup tar, Legacy 156/156 afterwards:
+
+    | Mutation | Legacy tests failed |
+    |---|---|
+    | m1 (100k->50k) | 5 |
+    | m2a (salt/IV swap in accept probe) | 8 |
+    | m2b (salt/IV swap in `PeerDecryptStream`) | 6 |
+    | m3 (`+`->`|`) | 9 |
+
+- goal-loop iteration 1 (rubric-verifier, sonnet): overall=fail; only C2 failed.
+  - `PowerToysSaltedInteropTests` failed in 2 of 9 root `dotnet test` runs, plus once in a filtered run. Every time: IOException "既存の接続はリモート ホストに強制的に切断されました" (the remote host forcibly closed the connection) from `PowerToysSaltedEndpoint.Dispose` -> `CryptoStream.FlushFinalBlock`.
+  - C1 and C3-C9 passed.
+- Investigate:
+  - The test reference disposed its write-mode `CryptoStream` unguarded. Dispose always performs a socket send for the final block, even though the block is empty (packets are block-aligned).
+  - When otak closes first with unread data, Windows sends RST and that send fails. Timing decides who wins, hence load-only.
+  - Production `LegacyPeer.DisposeAsync` goes through `BestEffortAsync` and is unaffected.
+- Verify: a temporary repro failed 3/3 before the fix and passed 3/3 after; the repro was then deleted. Steps: other side `LingerState(true, 0)` + `Close()`, read until reset, `endpoint.Dispose()`.
+- Fix:
+  - Best-effort `try { Encrypted.Dispose(); } catch (IOException) { }` in `PowerToysSaltedEndpoint.Dispose`.
+  - Corrected the misleading teardown comment in `LegacyPeer_DialsReference_HandshakeCompletes`.
+- After the fix, 8 root runs:
+  - 0 failures in `PowerToysSaltedInteropTests`.
+  - Runs 3 and 5: the documented `PairAsync_WrongPin_IsRejectedWithReason` flake. It passed 3/3 alone, and no Native file has changed.
+  - Run 1: the Input and App test hosts aborted at discovery with "Out of memory." / "Test process did not return valid JSON". System commit was 1.9 GB free of 95.8 GB, used by 15 leftover MSBuild workers from the verifier's build plus user apps (WSA, ChatGPT, WebView2, node). `dotnet build-server shutdown` raised it to 3.7 GB.
+- Learning (rules.md): magic `+` packing; three coexisting schemes and lazy decrypt priming; best-effort teardown applies to test peers too, with a deterministic RST repro; mutation restore must not keep old mtimes; nested-Stream `ReadExactlyAsync` shadowing (CS1503).
+- Residual: the live test against the PowerToys 0.101 PC has not run. It needs the user to enter that PC's key into the profile themselves.
+- goal-loop iteration 2 (fresh rubric-verifier, sonnet): overall=fail, only C2. Of 8 root runs, 5 were fully green. Runs 1 and 2 aborted with test-host OOM ("Failed to create RW mapping" / "Out of memory."), which is the machine's commit limit. Run 7 failed `LogViewModelTests.Description_NamesTheFileTheUpdateIntervalAndTheAppLog_AndDoesNotOverstate`: `ShouldNotContain("500")` on a description that embeds the `TempLogDir` path `otak-kvm-logtest-<GUID>`, and that GUID contained "500". Rough odds per run: 30 positions × 16^-3 ≈ 0.7%. The test came from `e02915e`, not from this work. `PowerToysSaltedInteropTests` passed in every completed run.
+- Verify: temporarily naming the folder `otak-kvm-logtest-500-<GUID>` made the test fail 1/1. With the fix (the assertion now runs on the description with `dir.Path` and `AppErrorLog.Directory` replaced by placeholders), it passed 1/1 under the same injection. The injection was then reverted, and App passed 242/242. A grep for other negative substring asserts found only words that a hex GUID cannot form.
+- goal-loop iteration 3 (fresh rubric-verifier): overall=fail, only C2. C1 and C3-C9 passed, and the C8 mutations m1/m2a/m2b/m3 were re-killed. Native `PairingFlowTests.PairAsync_ValidPin_BothSidesPersistFingerprint` failed in 3 of 5 root runs with "QuicException: Connection aborted by peer (0)". It passed 3/3 alone. It is not on CLAUDE.md's flake list, and earlier journal runs show it flaking with no Native change.
+- Investigate:
+  - `NativeQuicServer.HandlePairingAsync` writes and flushes the `PairingResponseEvent`, then immediately calls `connection.CloseAsync(0x00)`.
+  - Error code 0 is that close, so the joiner was still reading when the close arrived. QUIC `CloseAsync` is an immediate close, and the joiner's pending read fails with ConnectionAborted even for an answer that was already sent.
+  - Production impact: the inviter has consumed the PIN and pinned the joiner's certificate, but the joiner reports a failure and pins nothing. The pairing is asymmetric.
+  - The reject path (wrong PIN) runs the same lines. That makes it the root cause of the documented `PairAsync_WrongPin_IsRejectedWithReason` flake, which CLAUDE.md had attributed to harness scheduling.
+- Verify: new `PairingResponse_StaysReadable_WhenTheJoinerReadsLate(validPin)` mirrors the joiner side of `PairAsync` but waits 1 s before reading. Before the fix it failed 2/2 alone (both PINs), with the same exception at `NativeEventCodec.DecodeAsync`.
+- Fix: after answering, the server awaits `stream.ReadsClosed`, bounded by `PairingCloseGrace` (5 s) and the server's shutdown token, then closes as before. The joiner never finishes its write side, so its read side ends only when it closes the connection after reading. After the fix: `PairingFlowTests` 6/6 in 3 s, so the wait ended on the joiner's close, not the timeout. Solution build: 0 warnings.
+- Scope note: a Native change inside a Legacy-compat task. It is in scope because rubric C2 requires a green suite, and the flake is a real production pairing race, not harness noise. The change is one method plus a test.
+- Stress after the pairing fix (5 root runs, `--no-build`): runs 2-5 were all green (8/8 projects each). No Native failures (iteration 3 saw 3 in 5). Run 1 failed one test in a project untouched by this work: `IpcDiagnosticsTests.ClientConnectAndDisconnect_AreLoggedAtDebugWithTheRemainingClientCount`, `RemainingClients` should be 1 but was 0. That test came from `464114a`. No testhost or dotnet processes were left afterwards.
+- Investigate: `NdjsonRpcServer` logged `IpcClientConnected` in the accept loop, but registered the session (`_clients.TryAdd`) only later, inside `ServeClientAsync` on a separate `Task.Run`. "Connected" could therefore be logged for a client that `NotifyAsync` would still skip and `RemainingClients` would not count. The existing push test avoids this window only because it calls `ping` first.
+- Verify: rewrote the test deterministically. The capture logger's `OnConnected` hook, inside the log call that announces the second client, closes the first client and waits for its disconnect log, so that log's count is what the server held when it announced the second client. Before the fix it failed 3/3 alone, "should be 1 but was 0".
+- Fix: log `IpcClientConnected` right after `_clients.TryAdd` in `ServeClientAsync`. The event id, level and text are unchanged, matching `docs/LOGGING.md`, which makes no timing claim. After the fix: Ipc 11/11 three times.
+- CLAUDE.md "Known parallel-test flakes": removed `PairAsync_WrongPin_IsRejectedWithReason`, because its cause was the QUIC pairing race fixed above. Added a note pointing at the regression test. This makes rubric C2's allowlist stricter, not looser.
+- Stress with both fixes (build 0 warnings, then 5 root runs `--no-build`): 5/5 fully green, 693 tests each (Core 59, Service 106, Bridge 20, Input 74, Ipc 11, Legacy 156, Native 25, App 242). No testhost, dotnet or MSBuild processes were left. Rubric C2 wording now reads "the flake(s) named in CLAUDE.md" to match the shortened list.
+- goal-loop iteration 4 (fresh rubric-verifier, sonnet): overall=pass, C1-C9.
+  - C1: build 0 warnings.
+  - C2: 3 completed root runs, all projects 失敗: 0 (693 tests each), no flake, no processes left.
+  - C3: the BCL-only reference matches Encryption.cs in both directions.
+  - C4: Python recomputation equals the PBKDF2 and magic KAT constants, and `|` differs for the carry inputs.
+  - C5: 9 detection combinations, wrong code, and a silent drop in 504 ms against the 500 ms timeout.
+  - C6: 3 schemes, 100,003-byte payload intact.
+  - C7: planner, IPC and both selectors.
+  - C8: m1 5, m2a 6, m2b 8 and m3 9 failures, restored `cmp`-identical, `git diff --stat` unchanged.
+  - C9: logs carry only the endpoint and compat.
+- Iterations used: 4 (1: test-reference teardown, 2: GUID substring flake, 3: QUIC pairing race + IPC log ordering, 4: pass). Committed (see below). The live test against the PowerToys 0.101 PC is still pending, because the user must enter the key themselves.
+- Committed on `runtime-fixes-diagnostics-tla` in two commits (no issue tracker, no remote):
+  - `14f1b9c` Legacy: PowerToys v0.101 salted scheme, inbound detection, outbound candidates, magic `+` fix, App labels, tests and rubric.
+  - The next commit (the one that adds this entry): QUIC pairing close race, IPC connected-log ordering, LogViewModel GUID assert fix, CLAUDE.md flake list, rules.md and this journal.
+  - Pre-commit scans: the diff carries only test security codes, no real hostnames, IPs or emails; `appsettings.Development.json` unchanged; `.dotnet-cli/` left untracked (not this task's). Two earlier commits already contain a real LAN hostname; the repo is private with no remote, so no rewrite now.
