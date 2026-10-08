@@ -125,7 +125,7 @@ public sealed partial class GeneralViewModel : ObservableObject, IAutoRefreshabl
             NativeBrush = PeerStatePresentation.OkBrush;
         }
 
-        LegacyCompat = $"互換: {status.LegacyCompat} 版";
+        LegacyCompat = $"互換: {LegacyCompatPresentation.Label(status.LegacyCompat)}";
         if (!status.LegacySecurityCodeConfigured)
         {
             // The MWB listener refuses to run without a security code.

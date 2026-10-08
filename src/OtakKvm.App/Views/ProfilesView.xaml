@@ -338,14 +338,16 @@
                         <StackPanel>
                             <ui:TextBlock FontTypography="BodyStrong" Text="互換モード" />
                             <ui:TextBlock Appearance="Secondary" FontSize="12" TextWrapping="Wrap"
-                                          Text="Garage 版 (2.2.1) か PowerToys 版かを選びます。相手の PC に合わせてください。" />
+                                          Text="相手の PC で動いている Mouse Without Borders に合わせます。受信はどの方式でも自動で判別します。接続しにいくときは、ここで選んだ方式を最初に試します。" />
                         </StackPanel>
                     </ui:CardControl.Header>
                     <ComboBox
-                        MinWidth="180"
+                        MinWidth="200"
                         AutomationProperties.Name="互換モード"
+                        DisplayMemberPath="Label"
                         ItemsSource="{Binding CompatOptions}"
-                        SelectedItem="{Binding EditLegacyCompat}" />
+                        SelectedValue="{Binding EditLegacyCompat}"
+                        SelectedValuePath="Value" />
                 </ui:CardControl>
 
                 <ui:CardControl Margin="0,0,0,6" Icon="{ui:SymbolIcon Key24}">
@@ -465,7 +467,7 @@
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="150" />
                                 <ColumnDefinition Width="80" />
-                                <ColumnDefinition Width="140" />
+                                <ColumnDefinition Width="175" />
                                 <ColumnDefinition Width="150" />
                                 <ColumnDefinition Width="*" />
                                 <ColumnDefinition Width="44" />
@@ -484,7 +486,7 @@
                                         <Grid.ColumnDefinitions>
                                             <ColumnDefinition Width="150" />
                                             <ColumnDefinition Width="80" />
-                                            <ColumnDefinition Width="140" />
+                                            <ColumnDefinition Width="175" />
                                             <ColumnDefinition Width="150" />
                                             <ColumnDefinition Width="*" />
                                             <ColumnDefinition Width="44" />
@@ -498,12 +500,10 @@
                                                     Text="{Binding PortText, UpdateSourceTrigger=PropertyChanged}" />
                                         <ComboBox Grid.Column="2" Margin="4,0,0,0"
                                                   AutomationProperties.Name="互換モード"
-                                                  SelectedValuePath="Tag"
-                                                  SelectedValue="{Binding Compat, Mode=TwoWay}">
-                                            <ComboBoxItem Content="共通の設定" Tag="" />
-                                            <ComboBoxItem Content="Garage" Tag="Garage" />
-                                            <ComboBoxItem Content="PowerToys" Tag="PowerToys" />
-                                        </ComboBox>
+                                                  DisplayMemberPath="Label"
+                                                  ItemsSource="{x:Static vm:LegacyCompatPresentation.PeerOptions}"
+                                                  SelectedValuePath="Value"
+                                                  SelectedValue="{Binding Compat, Mode=TwoWay}" />
                                         <ui:PasswordBox Grid.Column="3" Margin="4,0,0,0"
                                                         AutomationProperties.Name="セキュリティコード（空欄なら共通のコード）"
                                                         Password="{Binding SecurityCode, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"

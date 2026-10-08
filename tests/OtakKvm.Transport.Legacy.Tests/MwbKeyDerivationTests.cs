@@ -55,6 +55,44 @@ public class MwbKeyDerivationTests
     }
 
     [Fact]
+    public void DeriveSaltedKey_MatchesIndependentPbkdf2()
+    {
+        // Python: hashlib.pbkdf2_hmac('sha512', 'otak-kvm-test-code-0001'.encode('utf-8'),
+        //                             bytes(range(16)), 100000, 32)
+        var salt = Enumerable.Range(0, MwbKeyDerivation.SaltSize).Select(i => (byte)i).ToArray();
+
+        var key = MwbKeyDerivation.DeriveSaltedKey("otak-kvm-test-code-0001", salt);
+
+        Convert.ToHexStringLower(key).ShouldBe("32f6478938199e517b50b7478f8fa3a41d7e21a2d861e509edb11f4d11abba60");
+    }
+
+    [Fact]
+    public void DeriveSaltedKey_DiffersPerSalt()
+    {
+        var saltA = new byte[MwbKeyDerivation.SaltSize];
+        var saltB = new byte[MwbKeyDerivation.SaltSize];
+        saltB[^1] = 1;
+
+        MwbKeyDerivation.DeriveSaltedKey("otak-kvm-test-code-0001", saltA)
+            .ShouldNotBe(MwbKeyDerivation.DeriveSaltedKey("otak-kvm-test-code-0001", saltB));
+    }
+
+    [Fact]
+    public void DeriveSaltedKey_RejectsWrongSaltLength()
+    {
+        Should.Throw<ArgumentException>(() =>
+            MwbKeyDerivation.DeriveSaltedKey("otak-kvm-test-code-0001", new byte[MwbKeyDerivation.SaltSize - 1]));
+    }
+
+    [Fact]
+    public void DeriveKey_RefusesSaltedScheme()
+    {
+        // PowerToys 0.101+ has no fixed key: each stream header carries its salt.
+        Should.Throw<ArgumentException>(() =>
+            MwbKeyDerivation.DeriveKey("otak-kvm-test-code-0001", MwbCompat.PowerToysSalted));
+    }
+
+    [Fact]
     public void Constants_LockedForInterop()
     {
         MwbKeyDerivation.InitialIV.ShouldBe("18446744073709551615");

@@ -119,7 +119,7 @@ public sealed partial class ProfilesViewModel : ObservableObject, IAutoRefreshab
     [ObservableProperty] private string _mappingsError = string.Empty;
     [ObservableProperty] private bool _hasValidationErrors;
 
-    public string[] CompatOptions { get; } = ["Garage", "PowerToys"];
+    public IReadOnlyList<LegacyCompatOption> CompatOptions => LegacyCompatPresentation.Options;
 
     public ObservableCollection<ProfileListItem> Profiles { get; } = [];
 
@@ -236,7 +236,7 @@ public sealed partial class ProfilesViewModel : ObservableObject, IAutoRefreshab
 
         for (var i = 0; i < summaries.Count; i++)
         {
-            Profiles[i].Detail = $"MWB 互換モード: {summaries[i].LegacyCompat} ／ 接続先 {summaries[i].OutboundPeerCount} 件";
+            Profiles[i].Detail = $"MWB 互換モード: {LegacyCompatPresentation.Label(summaries[i].LegacyCompat)} ／ 接続先 {summaries[i].OutboundPeerCount} 件";
         }
 
         HasProfiles = Profiles.Count > 0;

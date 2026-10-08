@@ -18,6 +18,21 @@ public static class LegacyClipboardHandshake
     public const int WireSize = LegacyDATA.BigSize;
 
     /// <summary>
+    /// <see cref="Crypto.MwbFirstPacketValidator"/> for the 15100
+    /// subconnection: the first packet is this handshake, an int32
+    /// <see cref="LegacyPackageType.Clipboard"/> / <see cref="LegacyPackageType.ClipboardPush"/>
+    /// with no magic stamped, so bytes 1..3 are zero. <paramref name="magic"/>
+    /// is unused for that reason.
+    /// </summary>
+    public static bool IsHandshakePacketHead(ReadOnlySpan<byte> packetHead, uint magic) =>
+        packetHead.Length >= PackageHeader.HeaderSize
+        && (packetHead[0] == (byte)LegacyPackageType.Clipboard
+            || packetHead[0] == (byte)LegacyPackageType.ClipboardPush)
+        && packetHead[1] == 0
+        && packetHead[2] == 0
+        && packetHead[3] == 0;
+
+    /// <summary>
     /// Build a handshake packet. Set <paramref name="push"/> true to indicate
     /// the sender is pushing data without a prior <c>ClipboardAsk</c>.
     /// </summary>

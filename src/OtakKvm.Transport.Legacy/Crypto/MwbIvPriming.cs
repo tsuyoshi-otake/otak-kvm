@@ -23,21 +23,23 @@ public static class MwbIvPriming
     public const int BlockSize = MwbKeyDerivation.AesIvSize;
 
     /// <summary>
-    /// Write 16 random bytes into the encrypt stream, then read 16 bytes
-    /// from the decrypt stream. Must be called on both sides before the
-    /// handshake packets are exchanged.
+    /// Write and flush this side's priming block. Sent during stream setup,
+    /// while the peer's block is read later, on the first read (see
+    /// <see cref="MwbSecureStreams"/>), so setup never waits for the peer.
     /// </summary>
-    public static async Task PrimeAsync(
-        Stream encryptStream,
-        Stream decryptStream,
-        CancellationToken ct = default)
+    public static async Task SendAsync(Stream encryptStream, CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(encryptStream);
-        ArgumentNullException.ThrowIfNull(decryptStream);
 
         var send = RandomNumberGenerator.GetBytes(BlockSize);
         await encryptStream.WriteAsync(send, ct).ConfigureAwait(false);
         await encryptStream.FlushAsync(ct).ConfigureAwait(false);
+    }
+
+    /// <summary>Read and discard the peer's priming block.</summary>
+    public static async Task ReceiveAsync(Stream decryptStream, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(decryptStream);
 
         var scratch = new byte[BlockSize];
         var total = 0;

@@ -86,6 +86,33 @@ public sealed class IpcPayloadReaderTests
     }
 
     [Fact]
+    public async Task SaveProfile_PowerToysSalted_SurvivesTheWireAndBack()
+    {
+        var sent = new ProfileBody(
+            LegacySecurityCode: TestSecurityCode,
+            LegacyCompat: nameof(MwbCompat.PowerToysSalted),
+            LegacyListenPort: 15101,
+            NativeListenPort: 15201,
+            CaptureInput: false,
+            AdvertiseMdns: true,
+            SelfNameOverride: null,
+            OutboundLegacyPeers:
+            [
+                new ProfileOutboundPeer("192.0.2.40", 15101, nameof(MwbCompat.PowerToysSalted), null, null),
+            ]);
+
+        var opts = await RoundTripAsync("saveProfile",
+            p => IpcPayloadReader.ReadProfileOptions(p.GetProperty("body")),
+            client => client.SaveProfileAsync("pt", sent));
+
+        opts.LegacyCompat.ShouldBe(MwbCompat.PowerToysSalted);
+        opts.OutboundLegacyPeers.ShouldHaveSingleItem().Compat.ShouldBe(MwbCompat.PowerToysSalted);
+        var back = IpcPayloadReader.ToProfileBody(opts);
+        back.LegacyCompat.ShouldBe("PowerToysSalted");
+        back.OutboundLegacyPeers.ShouldHaveSingleItem().Compat.ShouldBe("PowerToysSalted");
+    }
+
+    [Fact]
     public void ReadProfileOptions_MissingMembers_KeepDefaults()
     {
         using var doc = JsonDocument.Parse("{}");
