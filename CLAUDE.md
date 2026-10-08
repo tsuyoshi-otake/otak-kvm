@@ -141,7 +141,7 @@ something already exists:
 
 - Cursor handoff / edge cross: `OtakKvm.Input/State/EdgeDetector.cs`,
   `Switching/MachineSwitcher.cs`, `State/CursorOwnership.cs`
-- Hotkeys: `OtakKvm.Input/Hotkeys/HotkeyProcessor.cs` (12 hardcoded
+- Hotkeys: `OtakKvm.Input/Hotkeys/HotkeyProcessor.cs` (11 hardcoded
   combos; `HotkeysView` is currently read-only reference)
 - MWB clipboard / file transfer: `OtakKvm.Transport.Legacy/Clipboard/`
   (header + handshake + channel client/server). Receiver writes

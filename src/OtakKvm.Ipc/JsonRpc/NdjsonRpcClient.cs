@@ -94,18 +94,28 @@ public sealed class NdjsonRpcClient : IAsyncDisposable
         var tcs = new TaskCompletionSource<RpcResponse>(TaskCreationOptions.RunContinuationsAsynchronously);
         _pending[id] = tcs;
 
-        await _writeLock.WaitAsync(ct).ConfigureAwait(false);
+        RpcResponse resp;
         try
         {
-            await _writer.WriteLineAsync(reqJson.AsMemory(), ct).ConfigureAwait(false);
+            await _writeLock.WaitAsync(ct).ConfigureAwait(false);
+            try
+            {
+                await _writer.WriteLineAsync(reqJson.AsMemory(), ct).ConfigureAwait(false);
+            }
+            finally
+            {
+                _writeLock.Release();
+            }
+
+            using var reg = ct.Register(() => tcs.TrySetCanceled(ct));
+            resp = await tcs.Task.ConfigureAwait(false);
         }
         finally
         {
-            _writeLock.Release();
+            // A cancelled or timed-out call never gets its response routed
+            // here; drop the entry so it does not accumulate.
+            _pending.TryRemove(id, out _);
         }
-
-        using var reg = ct.Register(() => tcs.TrySetCanceled(ct));
-        var resp = await tcs.Task.ConfigureAwait(false);
 
         if (resp.Error is { } err)
         {
