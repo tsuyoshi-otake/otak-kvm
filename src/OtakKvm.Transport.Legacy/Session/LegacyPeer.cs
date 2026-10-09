@@ -385,6 +385,7 @@ public sealed class LegacyPeer : IPeer
         try
         {
             var errors = new PacketErrorCounter();
+            var skippedPackets = 0;
             errors.MarkHandshakeCompleted();
 
             while (!ct.IsCancellationRequested)
@@ -401,6 +402,11 @@ public sealed class LegacyPeer : IPeer
                         return;
                     case FrameReadOutcome.InvalidMagic:
                     case FrameReadOutcome.InvalidChecksum:
+                        skippedPackets++;
+                        _logger.LogDebug(
+                            KvmLogEvents.PacketSkipped,
+                            "Peer {PeerId} ({Kind}) skipped a packet: {Outcome}",
+                            Id, PeerKind.Legacy, frame.Outcome);
                         if (errors.MarkInvalidPacket())
                         {
                             _logger.LogWarning(
@@ -426,6 +432,24 @@ public sealed class LegacyPeer : IPeer
                     if (clip is not null)
                     {
                         await _incoming.Writer.WriteAsync(clip, ct).ConfigureAwait(false);
+                    }
+                    else if (frame.Packet.Type == LegacyPackageType.ClipboardDataEnd
+                        && _clipboardReassembler.LastDrop is { } drop)
+                    {
+                        var tooLarge = drop.Failure == MwbClipboardDecodeFailure.TooLarge;
+                        _logger.LogWarning(
+                            KvmLogEvents.ClipboardDropped,
+                            "Clipboard text from peer {PeerId} dropped: {Direction} {Reason}, {Size} bytes "
+                                + "({Failure}; {Chunks} chunks, first Src {FirstSrc:X8} Id {FirstPacketId}, "
+                                + "{IdGaps} Id gaps, {ForeignSrcChunks} foreign-Src chunks, {SkippedPackets} skipped packets)",
+                            Id, "Inbound", tooLarge ? "TooLarge" : "Undecodable", drop.Bytes,
+                            drop.Failure, drop.Chunks, drop.FirstSrc, drop.FirstPacketId,
+                            drop.IdGaps, drop.ForeignSrcChunks, skippedPackets);
+                    }
+
+                    if (frame.Packet.Type == LegacyPackageType.ClipboardDataEnd)
+                    {
+                        skippedPackets = 0;
                     }
 
                     continue;
@@ -481,6 +505,14 @@ public sealed class LegacyPeer : IPeer
                             _context.SelfId,
                             clip.Target,
                             () => Interlocked.Increment(ref _outgoingSeq));
+                        if (packets.Count == 0)
+                        {
+                            _logger.LogWarning(
+                                KvmLogEvents.ClipboardDropped,
+                                "Clipboard text to peer {PeerId} dropped: {Direction} {Reason}, {Size} chars",
+                                Id, "Outbound", "TooLarge", clip.Text.Length);
+                            continue;
+                        }
                         foreach (var p in packets)
                         {
                             await _writer.WriteAsync(p, ct).ConfigureAwait(false);

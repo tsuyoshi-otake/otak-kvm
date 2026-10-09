@@ -10,4 +10,17 @@ public static class OtakKvmIpcConstants
     /// the documented path <c>\\.\pipe\otak-kvm.service</c>.
     /// </summary>
     public const string PipeName = "otak-kvm.service";
+
+    /// <summary>
+    /// Service → App notification with clipboard text from a peer:
+    /// <c>{ "text": string }</c>.
+    /// </summary>
+    public const string ClipboardTextNotification = "clipboardText";
+
+    /// <summary>
+    /// App → Service method with local clipboard text,
+    /// <c>{ "text": string }</c>; returns <c>true</c> when it was sent to the
+    /// peers, <c>false</c> when the Service refused it.
+    /// </summary>
+    public const string PublishClipboardTextMethod = "publishClipboardText";
 }

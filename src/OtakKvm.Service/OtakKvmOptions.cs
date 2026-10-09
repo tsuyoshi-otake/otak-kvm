@@ -49,6 +49,12 @@ public sealed class OtakKvmOptions
     /// <summary>TCP port for the MWB clipboard / file-transfer subconnection.</summary>
     public int LegacyClipboardPort { get; set; } = 15100;
 
+    /// <summary>
+    /// MWB "Share clipboard": exchange clipboard text with the peers through
+    /// the tray app. False refuses both directions.
+    /// </summary>
+    public bool ShareClipboard { get; set; } = true;
+
     /// <summary>UDP port for the native QUIC listener.</summary>
     public int NativeListenPort { get; set; } = 15201;
 

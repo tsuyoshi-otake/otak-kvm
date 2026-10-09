@@ -1,5 +1,4 @@
 using System.Buffers;
-using System.Text;
 using OtakKvm.Core;
 using OtakKvm.Transport.Legacy.Bridge;
 using OtakKvm.Transport.Legacy.Protocol;
@@ -16,13 +15,15 @@ namespace OtakKvm.Transport.Legacy.Clipboard;
 /// <para>
 /// MWB's "small data" clipboard path streams these packets on the
 /// <b>control</b> TCP connection (port 15101) — no separate clipboard port
-/// hand-shake is needed for payloads under ~1MB. See
+/// hand-shake is needed for payloads up to
+/// <see cref="MwbClipboardTextCodec.MaxInlineCompressedBytes"/>. See
 /// <c>Core/Receiver.cs:361-379</c>.
 /// </para>
 /// <para>
-/// Text is encoded as raw UTF-16LE bytes. The final content chunk is
-/// zero-padded to <see cref="LegacyDATA.ClipboardChunkSize"/>, so receivers
-/// must trim trailing UTF-16 NUL code units when decoding.
+/// The chunked payload is <see cref="MwbClipboardTextCodec"/>'s Deflate
+/// stream. The final chunk is zero-padded to
+/// <see cref="LegacyDATA.ClipboardChunkSize"/>; the Deflate end-of-stream
+/// marker makes the padding harmless.
 /// </para>
 /// </remarks>
 public static class LegacyClipboardFraming
@@ -37,7 +38,11 @@ public static class LegacyClipboardFraming
     /// <param name="target">Recipient; <see cref="MachineId.None"/> for broadcast.</param>
     /// <param name="nextPacketId">Callback that returns a fresh monotonic
     /// packet id per packet.</param>
-    /// <returns>Sequence of packets in wire order.</returns>
+    /// <returns>
+    /// Packets in wire order, or an empty list when the compressed text
+    /// exceeds <see cref="MwbClipboardTextCodec.MaxInlineCompressedBytes"/>
+    /// (MWB's pull path for large data is not implemented).
+    /// </returns>
     public static IReadOnlyList<LegacyDATA> Encode(
         string text,
         MachineId selfId,
@@ -47,24 +52,22 @@ public static class LegacyClipboardFraming
         ArgumentNullException.ThrowIfNull(text);
         ArgumentNullException.ThrowIfNull(nextPacketId);
 
-        var bytes = Encoding.Unicode.GetBytes(text);
-        var chunkCount = Math.Max(1, (bytes.Length + LegacyDATA.ClipboardChunkSize - 1) / LegacyDATA.ClipboardChunkSize);
+        var bytes = MwbClipboardTextCodec.Encode(text);
+        if (bytes.Length > MwbClipboardTextCodec.MaxInlineCompressedBytes)
+        {
+            return [];
+        }
+
+        var chunkCount = (bytes.Length + LegacyDATA.ClipboardChunkSize - 1) / LegacyDATA.ClipboardChunkSize;
         var packets = new List<LegacyDATA>(chunkCount + 1);
         var des = target == MachineId.None ? (uint)LegacyIdReserved.All : target.Value;
 
-        // Always emit at least one ClipboardText packet so the receiver sees
-        // a non-empty header → payload → end sequence; empty payload still
-        // rides on a single zero-filled chunk.
         Span<byte> chunk = stackalloc byte[LegacyDATA.ClipboardChunkSize];
-        var offset = 0;
-        do
+        for (var offset = 0; offset < bytes.Length; offset += LegacyDATA.ClipboardChunkSize)
         {
             var len = Math.Min(LegacyDATA.ClipboardChunkSize, bytes.Length - offset);
             chunk.Clear();
-            if (len > 0)
-            {
-                bytes.AsSpan(offset, len).CopyTo(chunk);
-            }
+            bytes.AsSpan(offset, len).CopyTo(chunk);
 
             var packet = new LegacyDATA
             {
@@ -75,9 +78,7 @@ public static class LegacyClipboardFraming
             };
             packet.WriteClipboardChunk(chunk);
             packets.Add(packet);
-            offset += Math.Max(len, LegacyDATA.ClipboardChunkSize);
         }
-        while (offset < bytes.Length);
 
         packets.Add(new LegacyDATA
         {
@@ -96,8 +97,10 @@ public static class LegacyClipboardFraming
     /// order, optionally terminated by a
     /// <see cref="LegacyPackageType.ClipboardDataEnd"/>. The terminator is
     /// ignored if present; decoding always uses every non-terminator chunk.
+    /// Returns <see langword="null"/> when the payload does not decode
+    /// (see <see cref="MwbClipboardTextCodec.Decode"/>).
     /// </summary>
-    public static string Decode(IEnumerable<LegacyDATA> packets)
+    public static string? Decode(IEnumerable<LegacyDATA> packets)
     {
         ArgumentNullException.ThrowIfNull(packets);
 
@@ -126,19 +129,6 @@ public static class LegacyClipboardFraming
             ArrayPool<byte>.Shared.Return(chunk);
         }
 
-        return DecodeUtf16Trimmed(buffer.GetBuffer().AsSpan(0, (int)buffer.Length));
-    }
-
-    internal static string DecodeUtf16Trimmed(ReadOnlySpan<byte> bytes)
-    {
-        // Trim trailing UTF-16 NUL code units introduced by chunk padding.
-        // Each UTF-16 code unit is 2 bytes.
-        var end = bytes.Length;
-        while (end >= 2 && bytes[end - 1] == 0 && bytes[end - 2] == 0)
-        {
-            end -= 2;
-        }
-
-        return Encoding.Unicode.GetString(bytes[..end]);
+        return MwbClipboardTextCodec.Decode(buffer.GetBuffer().AsSpan(0, (int)buffer.Length));
     }
 }

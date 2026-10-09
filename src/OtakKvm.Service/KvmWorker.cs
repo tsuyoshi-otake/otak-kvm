@@ -174,6 +174,15 @@ internal sealed class KvmWorker(
         var localPinnedPeers = pinnedPeers;
         var localPairing = pairing;
         ipcServer.RegisterMethod<string>("ping", (_, _) => Task.FromResult("pong"));
+        var clipboardRelay = new ClipboardRelay(
+            router.SelfId,
+            opts.ShareClipboard,
+            dispatch: (evt, innerCt) => router.DispatchLocalAsync(evt, innerCt),
+            notify: (method, payload) => ipcServer.NotifyAsync(method, payload, stoppingToken),
+            hasUserSession: () => ipcServer.HasClients,
+            clock,
+            logger);
+        ipcServer.RegisterMethod<bool>(OtakKvmIpcConstants.PublishClipboardTextMethod, clipboardRelay.HandlePublishRequestAsync);
         ipcServer.RegisterMethod<IReadOnlyList<PairedPeerSnapshot>>("listPairedPeers", (_, _) =>
         {
             var snapshot = localPinnedPeers.Snapshot()
@@ -529,7 +538,13 @@ internal sealed class KvmWorker(
             EnsurePeerInMatrix,
             logger);
         bridge.PeerDetached += sessionLoss.OnPeerDetached;
-        router.DeliverLocal = (_, evt) => RemoteInputDelivery.Deliver(evt, router.SelfId, engine.Inject);
+        router.DeliverLocal = (_, evt) =>
+        {
+            if (!clipboardRelay.TryDeliverRemote(evt))
+            {
+                RemoteInputDelivery.Deliver(evt, router.SelfId, engine.Inject);
+            }
+        };
 
         OtakKvm.Input.Switching.ScreenSaverGuard? screenSaverGuard = null;
         if (opts.BlockScreenSaverOnOtherMachines)

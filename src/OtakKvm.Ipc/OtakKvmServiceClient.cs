@@ -40,9 +40,34 @@ public sealed class OtakKvmServiceClient : IAsyncDisposable
     /// </summary>
     public event EventHandler<HotkeyFiredEventArgs>? HotkeyFired;
 
+    /// <summary>
+    /// Raised when the service pushes clipboard text received from a peer.
+    /// The handler owns applying it to the user clipboard.
+    /// </summary>
+    public event EventHandler<ClipboardTextReceivedEventArgs>? ClipboardTextReceived;
+
     private void OnNotificationReceived(object? sender, RpcNotificationEventArgs e)
     {
-        if (e.Method != "hotkeyFired" || e.Params is not { } p)
+        if (e.Params is not { } p)
+        {
+            return;
+        }
+
+        if (e.Method == OtakKvmIpcConstants.ClipboardTextNotification)
+        {
+            try
+            {
+                if (p.TryGetProperty("text", out var textProp) && textProp.GetString() is { } text)
+                {
+                    ClipboardTextReceived?.Invoke(this, new ClipboardTextReceivedEventArgs(text));
+                }
+            }
+            catch { }
+
+            return;
+        }
+
+        if (e.Method != "hotkeyFired")
         {
             return;
         }
@@ -118,6 +143,16 @@ public sealed class OtakKvmServiceClient : IAsyncDisposable
             throw new TimeoutException(
                 $"IPC call '{method}' did not complete within {limit.TotalSeconds:0.###} s.", ex);
         }
+    }
+
+    /// <summary>
+    /// Send local clipboard text to every peer. Returns false when the
+    /// service refused it (clipboard sharing off, or the text is too large).
+    /// </summary>
+    public Task<bool> PublishClipboardTextAsync(string text, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(text);
+        return CallAsync<bool>(OtakKvmIpcConstants.PublishClipboardTextMethod, new { text }, ct);
     }
 
     /// <summary>Service health check. Returns "pong".</summary>
@@ -244,4 +279,15 @@ public sealed class HotkeyFiredEventArgs : EventArgs
     }
 
     public string Action { get; }
+}
+
+public sealed class ClipboardTextReceivedEventArgs : EventArgs
+{
+    public ClipboardTextReceivedEventArgs(string text)
+    {
+        Text = text;
+    }
+
+    /// <summary>Clipboard text from a peer. Never log it.</summary>
+    public string Text { get; }
 }

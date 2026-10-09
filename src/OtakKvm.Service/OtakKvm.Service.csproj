@@ -5,6 +5,7 @@
     <OutputType>Exe</OutputType>
     <RootNamespace>OtakKvm.Service</RootNamespace>
     <AssemblyName>OtakKvm.Service</AssemblyName>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <UserSecretsId>dotnet-OtakKvm.Service-846dfe12-98cd-40af-81f2-8e67b710339f</UserSecretsId>
   </PropertyGroup>
 
