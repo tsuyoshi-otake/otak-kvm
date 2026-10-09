@@ -224,3 +224,7 @@
 - Fix: Program.cs now has three roles. Installed service = SessionAgentLauncher only; it starts the same exe as SYSTEM in the console session (WtsSessionAgentHost: DuplicateTokenEx + TokenSessionId + CreateProcessAsUser on winsta0\default) with --agent-stop-event/--agent-parent, restarts with AgentRestartPolicy (1 s doubling to 30 s, +/-20% jitter, reset after 60 s healthy), moves the agent on console session change, stops it gracefully then by force. Agent = full KVM + AgentLifetimeWatcher (stop event / launcher exit) + Global\otak-kvm-agent mutex. EventIds 9005/9006 added.
 - Verification: 750/750 tests (new SessionAgentLauncherTests, SessionAgentArgumentsTests); MSI 0.1.3 installed (exit 0); launcher pid 7360 session 0, agent pid 12764 session 1, peer <remote-PC> reconnected, App started. Live switching: user replied "OK" to the switch test on 0.1.3 (2026-10-09).
 - Not done: secure desktop (UAC / Winlogon) following. Uncommitted.
+
+## 2026-10-09 release v0.1.3
+- Commit 814a01a (session agent, MSI installer, IPC PipeAccess, clipboard text, tray) tagged v0.1.3 locally. No remote, so no push / GitHub release; the deliverable is build/installer/output/otak-kvm-0.1.3.msi (built from the same code; only docs changed after the build) and it is installed on this PC.
+- Learning: git has no user identity on this box; commit with `-c user.name=tsuyoshi-otake -c user.email=otak@odangoo.com` to match history instead of changing config.
