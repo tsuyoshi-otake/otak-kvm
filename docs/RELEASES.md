@@ -4,6 +4,30 @@
 Velopack の `vpk` で `publish/releases/` に Setup.exe + nupkg が生成されて
 GitHub Releases に自動アップロードされる。
 
+## v0.1.3 (ローカル MSI)
+
+リモート未設定のため GitHub Releases ではなく、`build/installer/build-msi.ps1
+-Version 0.1.3` が作る MSI をローカル配布物とする。タグ `v0.1.3`。
+
+### 追加・変更
+
+- **Windows Service + セッションエージェント** — インストール版の Service は
+  セッション 0 で起動役に徹し、コンソールセッションに SYSTEM で自分自身を
+  エージェントとして起動する (MWB と同じ構成)。入力のキャプチャ/送信と通信は
+  エージェント側。ユーザー切替・ログオフ後は新セッションへ移動し、異常終了時は
+  1〜30 秒のバックオフで再起動。
+- **MSI インストーラ** (WiX v5) — Program Files 配置、LocalSystem 自動起動、
+  プログラム単位のファイアウォール例外、スタートメニュー。
+- **IPC パイプのアクセス制御** — Service (LocalSystem) と App (ユーザー) の
+  アカウント差に対応する明示 DACL + 所有者検証。
+- **クリップボード テキスト共有** — PowerToys MWB v0.101 と双方向。
+- **トレイ** — ロゴ + 状態バッジのアイコン、メニュー先頭の状態行。
+- **PC 名の自動取得**、App のメモリ削減 (SoftwareOnly 描画)。
+
+### 既知の制限
+
+- UAC / ログオン画面 (secure desktop) にはまだ入力が届かない。
+
 ## v0.1.0 (未リリース)
 
 最初のリリース候補。M1〜M7 完了、M8 配布パイプライン構築。
@@ -35,8 +59,13 @@ GitHub Releases に自動アップロードされる。
   後方互換保持のまま後で差し替え予定。
 - **クリップボード**: 小データ (<1MB) のインバンド path のみ。15100
   サブコネクションは未実装。
-- **Windows Service インストーラ**: Setup.exe は user session 起動のみ。
-  `sc create otak-kvm` で LocalSystem 登録する手順は今リリースでは手動。
+- **Windows Service インストーラ**: Velopack の Setup.exe は user session 起動のみ。
+  Service 込みのローカル配布は `build/installer/build-msi.ps1` が作る MSI
+  (Program Files に配置、LocalSystem 自動起動、ファイアウォール例外、スタートメニュー)。
+  Service 本体はセッション 0 で起動役に徹し、入力処理と通信はコンソール
+  セッションに SYSTEM で起動したエージェントが担う (UAC / ログオン画面の
+  secure desktop にはまだ追従しない)。
+  framework-dependent なので .NET 10 Desktop Runtime が必要。
 
 ### ビルド要件
 

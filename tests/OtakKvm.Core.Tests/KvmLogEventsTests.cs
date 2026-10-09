@@ -18,6 +18,7 @@ public partial class KvmLogEventsTests
         (3000, 3999, "switching / ownership / edge"),
         (4000, 4999, "matrix"),
         (5000, 5999, "IPC"),
+        (6000, 6999, "clipboard"),
         (9000, 9999, "health"),
     ];
 

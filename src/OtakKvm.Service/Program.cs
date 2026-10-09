@@ -1,10 +1,18 @@
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Hosting.WindowsServices;
 using Microsoft.Extensions.Logging;
 using OtakKvm.Core;
 using OtakKvm.Service;
+using OtakKvm.Service.SessionAgent;
 using Serilog;
 
+// One executable, three roles:
+//   * installed Windows Service (session 0): only the session-agent launcher,
+//     because hooks and SendInput cannot reach a user desktop from session 0;
+//   * session agent (started by that launcher as SYSTEM in the console
+//     session, recognised by its --agent-* arguments): the whole KVM;
+//   * anything else (dotnet run during development): the whole KVM directly.
 var logDir = DiagnosticsLogging.DefaultLogDirectory;
 Directory.CreateDirectory(logDir);
 
@@ -18,29 +26,72 @@ Log.Logger = new LoggerConfiguration()
         shared: true)
     .CreateLogger();
 
+const string AgentMutexName = @"Global\otak-kvm-agent";
+
 try
 {
-    var builder = Host.CreateApplicationBuilder(args);
-    builder.Services.AddWindowsService(options =>
+    var agent = AgentCommandLine.Extract(args, out var hostArgs);
+    if (agent is null && WindowsServiceHelpers.IsWindowsService())
     {
-        options.ServiceName = "otak-kvm";
-    });
+        await RunLauncherAsync(hostArgs);
+        return 0;
+    }
 
-    // Diagnostics settings come from appsettings / environment only (read before
-    // the active profile is layered on). The bootstrap logger above is replaced
-    // by the full pipeline (console, service-*.log and, when enabled, diag-*.jsonl)
-    // before anything else logs. AddSerilog() routes MEL through Log.Logger and
-    // bypasses the "Logging:LogLevel" filters, so only the Serilog levels matter.
-    var diagnostics = builder.Configuration
-        .GetSection(DiagnosticsOptions.SectionPath)
-        .Get<DiagnosticsOptions>() ?? new DiagnosticsOptions();
+    if (agent is null)
+    {
+        await RunKvmAsync(hostArgs, agent: null);
+        return 0;
+    }
+
+    // A previous agent may still be releasing the ports after a session move;
+    // two agents must never run at once.
+    using var single = new Mutex(initiallyOwned: false, AgentMutexName);
+    bool owned;
+    try
+    {
+        owned = single.WaitOne(TimeSpan.FromSeconds(15));
+    }
+    catch (AbandonedMutexException)
+    {
+        owned = true; // The previous agent died without releasing it.
+    }
+
+    if (!owned)
+    {
+        Log.Error("Another otak-kvm session agent is still running; this one exits");
+        return 2;
+    }
+
+    // Never released explicitly: a Mutex is thread-affine and the host resumes
+    // on another thread. Closing the handle at exit abandons it, which the
+    // next agent treats as acquired (above).
+    await RunKvmAsync(hostArgs, agent);
+    return 0;
+}
+catch (Exception ex)
+{
+    Log.Fatal(ex, "otak-kvm service terminated unexpectedly");
+    throw;
+}
+finally
+{
     await Log.CloseAndFlushAsync();
-    Log.Logger = DiagnosticsLogging
-        .Configure(new LoggerConfiguration(), logDir, diagnostics)
-        .CreateLogger();
+}
 
-    builder.Logging.ClearProviders();
-    builder.Services.AddSerilog();
+static async Task RunLauncherAsync(string[] args)
+{
+    var builder = Host.CreateApplicationBuilder(args);
+    builder.Services.AddWindowsService(options => options.ServiceName = "otak-kvm");
+    await UseDiagnosticsLoggingAsync(builder);
+    builder.Services.AddSingleton<ISessionAgentHost, WtsSessionAgentHost>();
+    builder.Services.AddHostedService<SessionAgentLauncher>();
+    await builder.Build().RunAsync();
+}
+
+static async Task RunKvmAsync(string[] args, AgentCommandLine? agent)
+{
+    var builder = Host.CreateApplicationBuilder(args);
+    await UseDiagnosticsLoggingAsync(builder);
 
     // Layer the active named profile (if any) on top of appsettings.json.
     // Profile values override appsettings, so later-added layers win.
@@ -74,17 +125,32 @@ try
     builder.Services.AddSingleton<IOtakKvmClock, SystemClock>();
     builder.Services.AddSingleton<PacketRouter>();
     builder.Services.AddHostedService<KvmWorker>();
+    if (agent is not null)
+    {
+        builder.Services.AddSingleton(agent);
+        builder.Services.AddHostedService<AgentLifetimeWatcher>();
+    }
 
     await builder.Build().RunAsync();
 }
-catch (Exception ex)
+
+// Diagnostics settings come from appsettings / environment only (read before
+// the active profile is layered on). The bootstrap logger is replaced by the
+// full pipeline (console, service-*.log and, when enabled, diag-*.jsonl)
+// before anything else logs. AddSerilog() routes MEL through Log.Logger and
+// bypasses the "Logging:LogLevel" filters, so only the Serilog levels matter.
+static async Task UseDiagnosticsLoggingAsync(HostApplicationBuilder builder)
 {
-    Log.Fatal(ex, "otak-kvm service terminated unexpectedly");
-    throw;
-}
-finally
-{
+    var diagnostics = builder.Configuration
+        .GetSection(DiagnosticsOptions.SectionPath)
+        .Get<DiagnosticsOptions>() ?? new DiagnosticsOptions();
     await Log.CloseAndFlushAsync();
+    Log.Logger = DiagnosticsLogging
+        .Configure(new LoggerConfiguration(), DiagnosticsLogging.DefaultLogDirectory, diagnostics)
+        .CreateLogger();
+
+    builder.Logging.ClearProviders();
+    builder.Services.AddSerilog();
 }
 
 static string WrapProfileAsSectionedJson(string profilePath)

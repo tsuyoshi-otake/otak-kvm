@@ -1,4 +1,6 @@
 using System.Windows;
+using System.Windows.Interop;
+using System.Windows.Media;
 using System.Windows.Threading;
 using H.NotifyIcon;
 using OtakKvm.App.ViewModels;
@@ -26,6 +28,14 @@ public partial class App : Application
         // `dotnet run` (not packed) it is a no-op that swallows its own
         // exception — see OtakKvmUpdaterService.AppBootstrap.
         OtakKvmUpdaterService.AppBootstrap();
+
+        // Render in software. This is a mostly idle tray app with a static
+        // settings window; hardware rendering loads the GPU's Direct3D
+        // driver, which keeps ~70 MB of private memory for the life of the
+        // process (measured 132 MB -> 64 MB idle on an NVIDIA box). Mica
+        // falls back to a flat dark background, which is the only visible
+        // difference.
+        RenderOptions.ProcessRenderMode = RenderMode.SoftwareOnly;
 
         AppDomain.CurrentDomain.UnhandledException += (_, args) =>
         {
@@ -59,8 +69,7 @@ public partial class App : Application
             Timeout.Infinite,
             executeOnlyOnce: false);
 
-        _mainWindow = new MainWindow();
-        _tray = new TrayHost(this, _mainWindow);
+        _tray = new TrayHost(this);
 
         // Nothing starts this app automatically, so a launch is always the
         // user asking for it: show the window rather than only a tray icon
@@ -74,11 +83,18 @@ public partial class App : Application
         });
     }
 
-    internal void ShowMainWindow()
+    /// <summary>
+    /// Show (creating it if needed) and activate the settings window. The
+    /// window lives only while it is open: closing it releases its pages,
+    /// view models and visuals, so the app sits in the tray without keeping
+    /// the whole UI loaded.
+    /// </summary>
+    internal MainWindow ShowMainWindow()
     {
         if (_mainWindow is null)
         {
-            return;
+            _mainWindow = new MainWindow();
+            _mainWindow.Closed += OnMainWindowClosed;
         }
 
         if (!_mainWindow.IsVisible)
@@ -92,6 +108,21 @@ public partial class App : Application
         }
 
         _mainWindow.Activate();
+        return _mainWindow;
+    }
+
+    private void OnMainWindowClosed(object? sender, EventArgs e)
+    {
+        if (ReferenceEquals(sender, _mainWindow))
+        {
+            _mainWindow = null;
+        }
+
+        // The closed window is garbage now. Collect once the dispatcher is
+        // idle (after WPF finishes tearing it down) so its memory goes back
+        // to the OS instead of waiting for the next allocation-driven GC.
+        Dispatcher.BeginInvoke(DispatcherPriority.ApplicationIdle, static () =>
+            GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true));
     }
 
     internal void ExitApplication()

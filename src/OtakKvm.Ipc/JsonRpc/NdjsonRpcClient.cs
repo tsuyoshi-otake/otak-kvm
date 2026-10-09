@@ -58,7 +58,7 @@ public sealed class NdjsonRpcClient : IAsyncDisposable
             serverName: ".",
             pipeName: pipeName,
             PipeDirection.InOut,
-            PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
+            PipeOptions.Asynchronous);
 
         using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         if (connectTimeout is { } to)
@@ -69,6 +69,7 @@ public sealed class NdjsonRpcClient : IAsyncDisposable
         try
         {
             await pipe.ConnectAsync(timeoutCts.Token).ConfigureAwait(false);
+            PipeAccess.VerifyServerOwner(pipe);
         }
         catch
         {

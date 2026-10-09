@@ -71,12 +71,15 @@ public sealed class NdjsonRpcServer : IAsyncDisposable
             NamedPipeServerStream? pipe = null;
             try
             {
-                pipe = new NamedPipeServerStream(
+                pipe = NamedPipeServerStreamAcl.Create(
                     _pipeName,
                     PipeDirection.InOut,
                     maxNumberOfServerInstances: NamedPipeServerStream.MaxAllowedServerInstances,
                     PipeTransmissionMode.Byte,
-                    PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
+                    PipeOptions.Asynchronous,
+                    inBufferSize: 0,
+                    outBufferSize: 0,
+                    PipeAccess.CreateServerSecurity());
                 await pipe.WaitForConnectionAsync(ct).ConfigureAwait(false);
 
                 // Fire-and-forget: serve this client on its own task so the
@@ -203,6 +206,9 @@ public sealed class NdjsonRpcServer : IAsyncDisposable
             }
         }
     }
+
+    /// <summary>True while at least one client is connected.</summary>
+    public bool HasClients => !_clients.IsEmpty;
 
     /// <summary>
     /// Push a JSON-RPC 2.0 notification to every currently connected

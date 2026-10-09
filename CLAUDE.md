@@ -35,6 +35,14 @@ dotnet run --project src/OtakKvm.App
 dotnet run --project src/OtakKvm.Service
 ```
 
+Installer (per-machine MSI with the Service registered as LocalSystem;
+needs WiX v5 + Firewall/Util 5.0.2 extensions, output under
+`build/installer/output/`, bump `-Version` for each reinstall):
+
+```bash
+pwsh -NoProfile -ExecutionPolicy Bypass -File build/installer/build-msi.ps1 -Version 0.1.2
+```
+
 The service installs as a real Windows Service via
 `Microsoft.Extensions.Hosting.WindowsServices`; during development just run it
 from the console. Logs go to `%ProgramData%\otak-kvm\logs\service-*.log`.
@@ -70,9 +78,20 @@ without an explicit design decision.
 
 ### Process topology
 
-- **`OtakKvm.Service`** runs as a Windows Service under `LocalSystem` so
-  input injection works across UAC prompts / secure desktop. It owns
-  `PacketRouter`, input hooks, transports, and the named-pipe IPC.
+- **`OtakKvm.Service`** is one exe with three roles (`Program.cs`):
+  - installed Windows Service (`LocalSystem`, session 0): only
+    `SessionAgent/SessionAgentLauncher`. Session 0 hooks see no user input
+    and `SendInput` reaches no user desktop, so it starts a copy of itself
+    as SYSTEM in the console session (`WtsSessionAgentHost`: duplicated
+    token + `TokenSessionId` + `CreateProcessAsUser` on `winsta0\default`,
+    MWB's design), restarts it with backoff, and moves it on a console
+    session change;
+  - session agent (`--agent-stop-event=` / `--agent-parent=` args): owns
+    `PacketRouter`, input hooks, transports and the named-pipe IPC; stops
+    when the launcher signals or exits (`AgentLifetimeWatcher`); one at a
+    time via `Global\otak-kvm-agent`;
+  - plain console (`dotnet run`): the whole KVM directly, as before.
+  Secure desktop (UAC / Winlogon) input is not followed yet.
 - **`OtakKvm.App`** is the WPF tray/UI process that runs in the user session
   and talks to the service via `OtakKvm.Ipc`. It does not touch transports
   or input hooks directly.
@@ -111,7 +130,8 @@ bind error); dev builds move clipboard to 15198 to avoid the collision.
 The WPF App uses **WPF-UI (Wpf.Ui)** for Fluent-styled controls and
 **H.NotifyIcon.Wpf** for the tray icon. `TrayHost` owns a single persistent
 `TaskbarIcon` for the app lifetime (MWB's `frmScreen` pattern). Closing
-`MainWindow` hides it rather than exiting — exit is driven by the tray
+`MainWindow` destroys it (the app stays in the tray; the window is rebuilt on
+next open so its memory is released) — exit is driven by the tray
 context menu. When the user wants a specific page, call
 `MainWindow.NavigateTo(nameof(Views.PagesXxxView))`.
 

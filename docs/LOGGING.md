@@ -129,7 +129,7 @@ Ids are an external contract: never renumbered, never reused (retire instead).
 `tests/OtakKvm.Core.Tests/KvmLogEventsTests.cs` keeps this table, the code
 (`src/OtakKvm.Core/Diagnostics/KvmLogEvents.cs`) and the ranges in sync.
 Ranges: 1xxx session and transport, 2xxx routing, 3xxx switching / ownership /
-edge, 4xxx matrix, 5xxx IPC, 9xxx health.
+edge, 4xxx matrix, 5xxx IPC, 6xxx clipboard, 9xxx health.
 
 The Exception property, when listed, is the top-level `Exception` string.
 
@@ -157,6 +157,7 @@ The Exception property, when listed, is the top-level `Exception` string.
 | 1022 | PumpFailed | Warning | A transport pump failed or gave up. | PeerId, Kind, Pump (Read / Write / KeepAlive), Reason (Exception / InvalidPacketThreshold), Exception when Reason is Exception |
 | 1023 | PeerTeardownStepFailed | Debug | A best-effort teardown step failed or timed out. | PeerId, Kind, Step, Exception when it threw |
 | 1024 | ControlPacketSendFailed | Debug | A keep-alive or hello control packet could not be sent. | PeerId, Kind, PacketType, Exception |
+| 1025 | PacketSkipped | Debug | A received legacy packet failed its magic or checksum check and was skipped. Clipboard drops (6003) count these per transfer. | PeerId, Kind, Outcome (InvalidMagic, InvalidChecksum) |
 | 1030 | SendFailed | Warning (rate-limited per peer) | Sending one event to a peer failed; that event is lost for that peer (reconnecting is the transport's job). | PeerId, Type (event type name), Suppressed, Exception |
 | 1031 | SendFailuresSuppressed | Warning | Send failures after the last 1030 that were never reported individually. | PeerId, Suppressed, WindowSeconds |
 
@@ -199,6 +200,16 @@ The Exception property, when listed, is the top-level `Exception` string.
 | 5002 | IpcClientDisconnected | Debug | An IPC client disconnected. | Reason (Closed / Cancelled / Failed), RemainingClients, Exception when Failed |
 | 5003 | IpcSwitchRequested | Information | An IPC client sent switchActiveMachine. The request is accepted but not acted on (no switcher is bound to IPC), so no switch follows. | Target |
 
+### 6xxx clipboard
+
+Clipboard content is never logged: only its size.
+
+| Id | Name | Level | Meaning | Properties |
+|---|---|---|---|---|
+| 6001 | ClipboardReceived | Information | Remote clipboard text was handed to the user session (tray app), which sets the clipboard. | Origin, Chars |
+| 6002 | ClipboardPublished | Information | Local clipboard text from the user session was sent to the peers. | Chars |
+| 6003 | ClipboardDropped | Warning | Clipboard text was not shared. | Direction (Inbound / Outbound), Reason (Disabled / TooLarge / Undecodable / NoUserSession), Size (chars; payload bytes for TooLarge / Undecodable on the wire) |
+
 ### 9xxx health
 
 | Id | Name | Level | Meaning | Properties |
@@ -207,6 +218,8 @@ The Exception property, when listed, is the top-level `Exception` string.
 | 9002 | HealthSnapshotFailed | Warning | Producing a health snapshot failed (the loop keeps running). | Exception |
 | 9003 | DiagnosticsConfigured | Information (Warning when MinimumLevel is not a known level name) | Diagnostics settings in effect, logged once at startup. | Enabled, Directory, MinimumLevel, MinimumLevelValid, HealthIntervalSeconds, RetainedFileCount, MaxFileSizeMegabytes |
 | 9004 | DuplicatePeerSessions | Warning (once per health snapshot while it holds) | Two or more live (not Lost) sessions share one display name, compared case-insensitively. Typically one machine connected both inbound and outbound under different MWB ids, so broadcast input can arrive twice. | Name, SessionCount, Sessions[] (Id, Name, Kind, State, Direction, Endpoint) |
+| 9005 | SessionAgentLauncher | Information (Warning when the agent exits or cannot start, Error when it survives termination) | The installed Service's session-agent supervision: launcher start/stop, agent started / stopped / exited and the restart delay, console session changes. | Pid, Session, From, To, ExitCode, RanForMs, DelayMs, Failures, GraceMs, Reason; Exception when a start or stop fails |
+| 9006 | SessionAgentLifetime | Information (Error when the stop event or the launcher process cannot be opened) | The session agent's own lifetime: started under the launcher, or stopping because the Service asked (StopRequested) or the launcher exited (LauncherExited). | ParentPid, Session, Reason |
 
 ## Privacy rules
 

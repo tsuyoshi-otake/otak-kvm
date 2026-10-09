@@ -12,7 +12,8 @@ namespace OtakKvm.Core.Diagnostics;
 /// </summary>
 /// <remarks>
 /// <para>Ranges: 1xxx session lifecycle and transport, 2xxx routing,
-/// 3xxx switching / ownership / edge, 4xxx matrix, 5xxx IPC, 9xxx health.</para>
+/// 3xxx switching / ownership / edge, 4xxx matrix, 5xxx IPC, 6xxx clipboard,
+/// 9xxx health.</para>
 /// <para>Log through <c>logger.LogXxx(KvmLogEvents.Foo, "template {Prop}", value)</c>
 /// with named template properties - never string interpolation - so the JSON
 /// sink carries each value as a property. The comment on every field names
@@ -83,6 +84,9 @@ public static class KvmLogEvents
 
     /// <summary>Debug. A keep-alive or hello control packet could not be sent. PeerId, Kind, PacketType, Exception.</summary>
     public static readonly EventId ControlPacketSendFailed = new(1024, nameof(ControlPacketSendFailed));
+
+    /// <summary>Debug. A received legacy packet failed its magic or checksum check and was skipped. PeerId, Kind, Outcome (InvalidMagic|InvalidChecksum).</summary>
+    public static readonly EventId PacketSkipped = new(1025, nameof(PacketSkipped));
 
     /// <summary>Warning (rate-limited per peer). Sending to a peer failed. PeerId, Type, Suppressed (failures since the last report), Exception.</summary>
     public static readonly EventId SendFailed = new(1030, nameof(SendFailed));
@@ -155,6 +159,17 @@ public static class KvmLogEvents
     /// <summary>Information. An IPC client sent switchActiveMachine. Target. The request is accepted but not acted on (no switcher is bound to IPC), so no switch follows.</summary>
     public static readonly EventId IpcSwitchRequested = new(5003, nameof(IpcSwitchRequested));
 
+    // ---- 6xxx: clipboard ---------------------------------------------------
+
+    /// <summary>Information. Remote clipboard text was handed to the user session. Origin, Chars. Never the text.</summary>
+    public static readonly EventId ClipboardReceived = new(6001, nameof(ClipboardReceived));
+
+    /// <summary>Information. Local clipboard text from the user session was sent to the peers. Chars. Never the text.</summary>
+    public static readonly EventId ClipboardPublished = new(6002, nameof(ClipboardPublished));
+
+    /// <summary>Warning. Clipboard text was not shared. Direction (Inbound | Outbound), Reason (Disabled | TooLarge | Undecodable | NoUserSession), Size (chars, or payload bytes for TooLarge / Undecodable on the wire). Never the text.</summary>
+    public static readonly EventId ClipboardDropped = new(6003, nameof(ClipboardDropped));
+
     // ---- 9xxx: health ------------------------------------------------------
 
     /// <summary>Information. Periodic health snapshot; counters are cumulative since start. UptimeSeconds, SelfId, ActiveMachine, PeerCount, OccupiedSlots, RoutedIn, RoutedLocal, RoutedOut, EchoDropped, UnknownTargetDropped, DeliveredLocal, DeliveryFailures, SendFailures, CommittedSwitches, RefusedSwitchAttempts, Peers[] (Id, Name, Kind, State, Direction, Endpoint), Matrix[] (X, Y, Id, Name).</summary>
@@ -168,4 +183,10 @@ public static class KvmLogEvents
 
     /// <summary>Warning (once per health snapshot while it holds). Two or more live (not Lost) sessions share one display name, compared case-insensitively - typically one machine connected both inbound and outbound under different MWB ids, so broadcast input can arrive twice. Name, SessionCount, Sessions[] (Id, Name, Kind, State, Direction, Endpoint).</summary>
     public static readonly EventId DuplicatePeerSessions = new(9004, nameof(DuplicatePeerSessions));
+
+    /// <summary>Information (Warning when the agent exits or cannot start, Error when it survives termination). The installed Service's session-agent supervision: launcher start/stop, agent started / stopped / exited / restart delay, console session changes. Pid, Session, From, To, ExitCode, RanForMs, DelayMs, Failures, GraceMs, Reason; Exception when a start or stop fails.</summary>
+    public static readonly EventId SessionAgentLauncher = new(9005, nameof(SessionAgentLauncher));
+
+    /// <summary>Information (Error when the stop event or the launcher process cannot be opened). The session agent's own lifetime: started under launcher ParentPid, or stopping because the Service asked (Reason=StopRequested) or the launcher exited (Reason=LauncherExited). ParentPid, Session, Reason.</summary>
+    public static readonly EventId SessionAgentLifetime = new(9006, nameof(SessionAgentLifetime));
 }

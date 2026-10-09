@@ -1,4 +1,3 @@
-using System.ComponentModel;
 using System.Windows.Controls;
 using OtakKvm.App.Views;
 using Wpf.Ui.Controls;
@@ -44,13 +43,5 @@ public partial class MainWindow : FluentWindow
                 return;
             }
         }
-    }
-
-    protected override void OnClosing(CancelEventArgs e)
-    {
-        // Closing the window only hides it — user exits via tray menu.
-        e.Cancel = true;
-        Hide();
-        base.OnClosing(e);
     }
 }

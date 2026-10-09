@@ -60,6 +60,10 @@ public static class LegacyPackageTypeExtensions
     /// True if MWB serializes this packet type as 64 bytes (PACKAGE_SIZE_EX),
     /// otherwise 32 bytes (PACKAGE_SIZE). Mirrors <c>DATA.IsBigPackage</c>
     /// from MWB <c>Core/DATA.cs:124-133</c>.
+    /// Only <c>Heartbeat_ex</c> (51) is big; <c>Heartbeat_ex_l2</c> / <c>_l3</c>
+    /// (52, 53) are 32 bytes. Treating them as 64 swallowed the head of the
+    /// next packet (observed: the first chunk of a PowerToys clipboard
+    /// transfer, so the text could not be inflated).
     /// </summary>
     public static bool IsBigPackage(this LegacyPackageType type) =>
         type switch
@@ -68,8 +72,6 @@ public static class LegacyPackageTypeExtensions
                 or LegacyPackageType.Awake
                 or LegacyPackageType.Heartbeat
                 or LegacyPackageType.HeartbeatEx
-                or LegacyPackageType.HeartbeatExL2
-                or LegacyPackageType.HeartbeatExL3
                 or LegacyPackageType.Handshake
                 or LegacyPackageType.HandshakeAck
                 or LegacyPackageType.ClipboardPush

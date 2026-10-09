@@ -44,7 +44,7 @@ public class LegacyClipboardTests
     }
 
     [Fact]
-    public void Encode_EmptyString_StillEmitsOneChunkAndTerminator()
+    public void Encode_EmptyString_RoundTrips()
     {
         var packets = LegacyClipboardFraming.Encode(
             string.Empty,
@@ -52,28 +52,46 @@ public class LegacyClipboardTests
             MachineId.None,
             FakePacketIdProvider());
 
-        packets.Count.ShouldBe(2);
         packets[0].Type.ShouldBe(LegacyPackageType.ClipboardText);
-        packets[1].Type.ShouldBe(LegacyPackageType.ClipboardDataEnd);
+        packets[^1].Type.ShouldBe(LegacyPackageType.ClipboardDataEnd);
         LegacyClipboardFraming.Decode(packets).ShouldBe(string.Empty);
     }
 
     [Fact]
-    public void Encode_LongText_ProducesExpectedChunkCount()
+    public void Encode_ChunksTheDeflatePayloadInto48ByteBodies()
     {
-        // 48 bytes per chunk = 24 UTF-16 code units. 100 ASCII chars = 200 UTF-16
-        // bytes → ceil(200 / 48) = 5 ClipboardText + 1 ClipboardDataEnd.
-        var text = new string('a', 100);
+        // The chunk bodies, concatenated, are the codec payload followed by
+        // zero padding up to a multiple of 48 bytes.
+        var text = string.Concat(Enumerable.Range(0, 400).Select(i => (char)(0x3041 + (i * 7 % 80))));
+        var expected = MwbClipboardTextCodec.Encode(text);
         var packets = LegacyClipboardFraming.Encode(
             text,
             new MachineId(0x1u),
             MachineId.None,
             FakePacketIdProvider());
 
-        packets.Count.ShouldBe(6);
-        packets.Count(p => p.Type == LegacyPackageType.ClipboardText).ShouldBe(5);
-        packets[^1].Type.ShouldBe(LegacyPackageType.ClipboardDataEnd);
+        var chunks = packets.Where(p => p.Type == LegacyPackageType.ClipboardText).ToArray();
+        chunks.Length.ShouldBe((expected.Length + 47) / 48);
+        var body = new byte[chunks.Length * 48];
+        for (var i = 0; i < chunks.Length; i++)
+        {
+            chunks[i].ReadClipboardChunk(body.AsSpan(i * 48, 48));
+        }
+
+        body.AsSpan(0, expected.Length).ToArray().ShouldBe(expected);
+        body.AsSpan(expected.Length).ToArray().ShouldAllBe(b => b == 0);
         LegacyClipboardFraming.Decode(packets).ShouldBe(text);
+    }
+
+    [Fact]
+    public void Encode_TextOverTheInlineLimit_ReturnsNoPackets()
+    {
+        // Random text barely compresses, so 2 MiB of UTF-16 stays over 1 MiB.
+        var rng = new Random(7);
+        var text = new string(Enumerable.Range(0, 1024 * 1024).Select(_ => (char)rng.Next(0x4E00, 0x9FFF)).ToArray());
+
+        LegacyClipboardFraming.Encode(text, new MachineId(0x1u), MachineId.None, FakePacketIdProvider())
+            .ShouldBeEmpty();
     }
 
     [Fact]
@@ -122,6 +140,82 @@ public class LegacyClipboardTests
             0).ShouldBeNull();
         reassembler.TryConsume(packets[1], 0).ShouldNotBeNull()
             .Text.ShouldBe("xyz");
+    }
+
+    [Fact]
+    public void Reassembler_UndecodablePayload_DropsItAndReportsTheSize()
+    {
+        var garbage = new LegacyDATA { Type = LegacyPackageType.ClipboardText, Src = 0x7u };
+        Span<byte> body = stackalloc byte[LegacyDATA.ClipboardChunkSize];
+        body.Fill(0xFF);
+        garbage.WriteClipboardChunk(body);
+
+        var reassembler = new LegacyClipboardReassembler();
+        reassembler.TryConsume(garbage, 0).ShouldBeNull();
+        reassembler.TryConsume(new LegacyDATA { Type = LegacyPackageType.ClipboardDataEnd }, 0).ShouldBeNull();
+
+        reassembler.LastDroppedBytes.ShouldBe(LegacyDATA.ClipboardChunkSize);
+        reassembler.LastDrop.ShouldNotBeNull().Failure.ShouldBe(MwbClipboardDecodeFailure.InvalidDeflate);
+        reassembler.HasPartial.ShouldBeFalse();
+    }
+
+    [Fact]
+    public void Reassembler_Drop_ReportsChunkHeaders_WithoutContent()
+    {
+        // Two chunks from the sender (Id 10, 11), then one from another Src
+        // with an Id jump: the drop record names the misassembly.
+        LegacyDATA Chunk(uint src, int id)
+        {
+            var p = new LegacyDATA { Type = LegacyPackageType.ClipboardText, Src = src, Id = id };
+            Span<byte> body = stackalloc byte[LegacyDATA.ClipboardChunkSize];
+            body.Fill(0xFF);
+            p.WriteClipboardChunk(body);
+            return p;
+        }
+
+        var reassembler = new LegacyClipboardReassembler();
+        reassembler.TryConsume(Chunk(0x7u, 10), 0);
+        reassembler.TryConsume(Chunk(0x7u, 11), 0);
+        reassembler.TryConsume(Chunk(0x9u, 20), 0);
+        reassembler.TryConsume(new LegacyDATA { Type = LegacyPackageType.ClipboardDataEnd }, 0).ShouldBeNull();
+
+        reassembler.LastDrop.ShouldBe(new LegacyClipboardDrop(
+            Bytes: 3 * LegacyDATA.ClipboardChunkSize,
+            Chunks: 3,
+            Failure: MwbClipboardDecodeFailure.InvalidDeflate,
+            FirstSrc: 0x7u,
+            FirstPacketId: 10,
+            IdGaps: 1,
+            ForeignSrcChunks: 1));
+    }
+
+    [Fact]
+    public void Reassembler_TransferOverTheInlineLimit_IsDroppedWithoutUnboundedBuffering()
+    {
+        var chunk = new LegacyDATA { Type = LegacyPackageType.ClipboardText, Src = 0x7u };
+        var reassembler = new LegacyClipboardReassembler();
+        var chunksPastLimit = (MwbClipboardTextCodec.MaxInlineCompressedBytes / LegacyDATA.ClipboardChunkSize) + 10;
+        for (var i = 0; i < chunksPastLimit; i++)
+        {
+            reassembler.TryConsume(chunk, 0).ShouldBeNull();
+        }
+
+        reassembler.TryConsume(new LegacyDATA { Type = LegacyPackageType.ClipboardDataEnd }, 0).ShouldBeNull();
+        reassembler.LastDroppedBytes.ShouldBeGreaterThanOrEqualTo(MwbClipboardTextCodec.MaxInlineCompressedBytes);
+        reassembler.LastDroppedBytes.ShouldBeLessThan(MwbClipboardTextCodec.MaxInlineCompressedBytes + LegacyDATA.ClipboardChunkSize);
+        reassembler.LastDrop.ShouldNotBeNull().Failure.ShouldBe(MwbClipboardDecodeFailure.TooLarge);
+
+        // The next transfer starts clean.
+        var next = LegacyClipboardFraming.Encode("after", new MachineId(0x7u), MachineId.None, FakePacketIdProvider());
+        ClipboardTextEvent? done = null;
+        foreach (var p in next)
+        {
+            done ??= reassembler.TryConsume(p, 0);
+        }
+
+        done.ShouldNotBeNull().Text.ShouldBe("after");
+        reassembler.LastDroppedBytes.ShouldBe(0);
+        reassembler.LastDrop.ShouldBeNull();
     }
 
     [Fact]
