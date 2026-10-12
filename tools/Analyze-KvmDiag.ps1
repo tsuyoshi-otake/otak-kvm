@@ -178,7 +178,7 @@ if ($Since) {
 
 # Everything below this set is skipped by a cheap substring test, without parsing JSON.
 $relevantIds = [System.Collections.Generic.HashSet[int]]::new([int[]](
-        1001, 1003, 1005, 1007, 1010, 1013, 1014, 1015, 1016, 1017, 1018, 1021, 1022, 1028, 1029, 1030, 1031, 1032,
+        1001, 1003, 1005, 1007, 1010, 1013, 1014, 1015, 1016, 1017, 1018, 1021, 1022, 1028, 1029, 1030, 1031, 1032, 1033, 1034,
         2002, 2003, 2004, 2005, 3001, 3002, 3003, 3004, 3010, 3020, 4001, 4002, 4003, 5003, 9001, 9002, 9003, 9004))
 $levelCounts = [ordered]@{ Verbose = 0; Debug = 0; Information = 0; Warning = 0; Error = 0; Fatal = 0 }
 $events = [System.Collections.Generic.List[DiagEvent]]::new()
@@ -684,6 +684,27 @@ foreach ($h in $hostEvents.Keys) {
 
     Write-Timeline $items
 }
+
+# ---- inbound legacy connections
+Write-Section 'Inbound legacy connections (accepted / rejected, with reasons)'
+$items = [System.Collections.Generic.List[object]]::new()
+$n = 0
+foreach ($e in (Select-ById @(1033, 1034))) {
+    $n++
+    if ($e.Id -eq 1034) {
+        $text = 'accepted         {0} as {1} ({2}) after {3} ms' -f $e.P['Endpoint'], (Format-Machine $e.P['PeerId']), $e.P['Compat'], $e.P['ElapsedMs']
+        $key = "u$n"
+    }
+    else {
+        # One client retrying for the same reason collapses into one line; only the port differs.
+        $text = 'REJECTED         {0}: {1} after {2} ms' -f $e.P['Endpoint'], $e.P['Reason'], $e.P['ElapsedMs']
+        $key = '1033|{0}|{1}' -f $e.P['Reason'], ([string]$e.P['Endpoint'] -replace ':\d+$', '')
+    }
+
+    $items.Add((New-Entry $e.T $key ('{0}  [{1}]' -f $text, $e.Id)))
+}
+
+Write-Timeline $items
 
 # ---- power and network
 Write-Section 'Power and network events (line them up with the drops above)'

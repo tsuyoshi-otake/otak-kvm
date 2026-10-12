@@ -132,8 +132,10 @@ internal sealed class KvmWorker(
                     opts.LegacyCompat, SendKeepAlive: true,
                     InboundIpValidator: inboundValidator,
                     Liveness: LegacyLivenessFrom(opts));
+                // The IPv6 wildcard listens dual-mode (IPv4 and IPv6), like
+                // the QUIC listener; the clipboard listener does the same.
                 legacyServer = new LegacyTcpServer(
-                    legacyCtx, new IPEndPoint(IPAddress.Any, opts.LegacyListenPort), logger);
+                    legacyCtx, new IPEndPoint(IPAddress.IPv6Any, opts.LegacyListenPort), logger);
                 legacyServer.Start();
                 _ = PumpAcceptedAsync(legacyServer.AcceptedPeers, attachment, stoppingToken);
                 logger.LogInformation(
@@ -165,7 +167,7 @@ internal sealed class KvmWorker(
                 var clipCtx = new OtakKvm.Transport.Legacy.Clipboard.LegacyPeerLite(
                     router.SelfId, selfName, opts.LegacySecurityCode!, opts.LegacyCompat);
                 clipboardServer = new OtakKvm.Transport.Legacy.Clipboard.LegacyClipboardChannelServer(
-                    clipCtx, new IPEndPoint(IPAddress.Any, opts.LegacyClipboardPort), logger);
+                    clipCtx, new IPEndPoint(IPAddress.IPv6Any, opts.LegacyClipboardPort), logger);
                 clipboardServer.Start();
                 _ = RunClipboardAcceptLoopAsync(clipboardServer, stoppingToken);
                 logger.LogInformation(

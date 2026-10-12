@@ -171,6 +171,8 @@ The Exception property, when listed, is the top-level `Exception` string.
 | 1030 | SendFailed | Warning (rate-limited per peer) | Sending one event to a peer failed; that event is lost for that peer (reconnecting is the transport's job). | PeerId, Type (event type name), Suppressed, Exception |
 | 1031 | SendFailuresSuppressed | Warning | Send failures after the last 1030 that were never reported individually. | PeerId, Suppressed, WindowSeconds |
 | 1032 | SendQueueBackedUp | Warning (once per episode) | A legacy session's send queue holds 256 events: the connection is not keeping up. Mouse moves now merge into the last queued move (the cursor still ends in the right place) until half the queue is written; keys, buttons and everything else are always queued. If the writes stay stuck, 1022 WriteTimeout ends the session. | PeerId, Kind, Capacity |
+| 1033 | InboundRejected | Warning (SubnetPolicy, Error) / Information (the rest) | The legacy listener closed an inbound connection before it became a session. | Endpoint, Reason (SubnetPolicy: refused by the same-subnet policy / DetectTimeout: too few bytes to identify the encryption scheme within 10 s / UnknownScheme: no scheme decoded the first packet, so a different shared key or not MWB / ClosedDuringSetup: the client closed or reset during setup / HandshakeTimeout: detected but did not finish the handshake within 10 s / PeerClosed, NonceMismatch, TooManyInvalidPackets: the handshake failed / Error: unexpected, with Exception), ElapsedMs (since the TCP accept), Exception |
+| 1034 | InboundAccepted | Information | The legacy listener finished the handshake with an inbound client; the session goes to the bridge next (1001, or 1007 when rejected). | Endpoint, PeerId, Name, Compat (detected scheme), ElapsedMs |
 
 ### 2xxx routing
 
@@ -323,6 +325,7 @@ script for a full day.)
 | Switching does nothing | 3002 Reason: NoLiveSession (session is down), EasyMouseBlocked, NoNeighbour (no machine on that edge), NoMatrixSlot |
 | Input arrives twice on a remote machine | 9004 and the two 1001 lines (Direction, Endpoint) |
 | A peer connects but never gets input | 1007 (the bridge rejected the session; Outcome Redial means the reconnector dials again), 4003 (no matrix slot was saved) |
+| A peer cannot connect to this machine | 1033 Reason for its address (SubnetPolicy, UnknownScheme, HandshakeTimeout); no 1033 or 1034 at all means the connection never reached the listener (firewall, port, address) |
 | A peer keeps reconnecting | 1015 Error text, 1016 DelayMs, 1021 / 1022 for the previous session |
 | Sessions dropped all at once | 1029 Mode Suspend / Resume and 1028 NetworkChanged just before the 1003 lines |
 | Input is slow or lost to one peer | 1030 / 1031 counts per peer, 1032 (the connection fell behind), 1022 Pump |

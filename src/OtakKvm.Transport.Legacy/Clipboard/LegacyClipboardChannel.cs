@@ -4,6 +4,7 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using OtakKvm.Core;
 using OtakKvm.Transport.Legacy.Crypto;
+using OtakKvm.Transport.Legacy.Server;
 
 namespace OtakKvm.Transport.Legacy.Clipboard;
 
@@ -98,7 +99,7 @@ public sealed class LegacyClipboardChannelServer : IAsyncDisposable
     {
         ArgumentNullException.ThrowIfNull(endpoint);
         _context = context ?? throw new ArgumentNullException(nameof(context));
-        _listener = new TcpListener(endpoint);
+        _listener = LegacyListener.Create(endpoint);
         _logger = logger ?? NullLogger.Instance;
     }
 

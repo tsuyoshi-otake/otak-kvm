@@ -112,6 +112,12 @@ public static class KvmLogEvents
     /// <summary>Warning. A legacy peer's send queue is full (the connection is not keeping up): mouse moves merge into the last queued one until half the queue is written; keys and buttons are never dropped. Once per episode. PeerId, Kind, Capacity.</summary>
     public static readonly EventId SendQueueBackedUp = new(1032, nameof(SendQueueBackedUp));
 
+    /// <summary>Warning for SubnetPolicy and Error, Information otherwise. The legacy listener closed an inbound connection before it became a session. Endpoint, Reason (SubnetPolicy | DetectTimeout | UnknownScheme | ClosedDuringSetup | HandshakeTimeout | PeerClosed | NonceMismatch | TooManyInvalidPackets | Error), ElapsedMs, Exception (Error only).</summary>
+    public static readonly EventId InboundRejected = new(1033, nameof(InboundRejected));
+
+    /// <summary>Information. The legacy listener finished the handshake with an inbound client; the session goes to the bridge next. Endpoint, PeerId, Name, Compat, ElapsedMs.</summary>
+    public static readonly EventId InboundAccepted = new(1034, nameof(InboundAccepted));
+
     // ---- 2xxx: routing -----------------------------------------------------
 
     /// <summary>Information. Peer added to the router. PeerId, Kind.</summary>
