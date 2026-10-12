@@ -22,6 +22,12 @@ public static class NativeQuicClient
     /// <see cref="PeerHelloEvent"/> messages. On any failure the underlying
     /// connection is disposed and an exception is thrown.
     /// </summary>
+    /// <param name="handshakeTimeout">
+    /// Time for the hello exchange once QUIC is connected (default
+    /// <see cref="NativeQuicConstants.DefaultHandshakeTimeout"/>); a server
+    /// that has not answered by then fails the call with
+    /// <see cref="TimeoutException"/>.
+    /// </param>
     public static async Task<QuicPeer> ConnectAsync(
         EndPoint remote,
         X509Certificate2 clientCertificate,
@@ -29,10 +35,12 @@ public static class NativeQuicClient
         string selfName,
         ILogger? logger = null,
         CancellationToken ct = default,
-        PeerCertificateStore? pinnedPeers = null)
+        PeerCertificateStore? pinnedPeers = null,
+        TimeSpan? handshakeTimeout = null)
     {
         ArgumentNullException.ThrowIfNull(remote);
         ArgumentNullException.ThrowIfNull(clientCertificate);
+        var timeout = ResolveHandshakeTimeout(handshakeTimeout);
 
         if (!QuicConnection.IsSupported)
         {
@@ -74,32 +82,41 @@ public static class NativeQuicClient
         };
 
         var connection = await QuicConnection.ConnectAsync(options, ct).ConfigureAwait(false);
+        QuicStream? stream = null;
         try
         {
-            var stream = await connection.OpenOutboundStreamAsync(
-                QuicStreamType.Bidirectional, ct).ConfigureAwait(false);
-
-            var hello = new PeerHelloEvent
+            var peerHello = await WithHandshakeDeadlineAsync(timeout, ct, async deadline =>
             {
-                Origin = selfId,
-                Target = MachineId.None,
-                TimestampUnixNs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() * 1_000_000L,
-                DisplayName = selfName,
-                Version = "otak-kvm/1",
-            };
-            await stream.WriteAsync(NativeEventCodec.Encode(hello), ct).ConfigureAwait(false);
-            await stream.FlushAsync(ct).ConfigureAwait(false);
+                stream = await connection.OpenOutboundStreamAsync(
+                    QuicStreamType.Bidirectional, deadline).ConfigureAwait(false);
 
-            var peerHello = (await NativeEventCodec.DecodeAsync(stream, ct).ConfigureAwait(false))
-                as PeerHelloEvent
-                ?? throw new InvalidOperationException(
-                    "Server did not respond with PeerHelloEvent.");
+                var hello = new PeerHelloEvent
+                {
+                    Origin = selfId,
+                    Target = MachineId.None,
+                    TimestampUnixNs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() * 1_000_000L,
+                    DisplayName = selfName,
+                    Version = "otak-kvm/1",
+                };
+                await stream.WriteAsync(NativeEventCodec.Encode(hello), deadline).ConfigureAwait(false);
+                await stream.FlushAsync(deadline).ConfigureAwait(false);
+
+                return await DecodeReplyAsync(stream, deadline).ConfigureAwait(false)
+                    as PeerHelloEvent
+                    ?? throw new InvalidOperationException(
+                        "Server did not respond with PeerHelloEvent.");
+            }).ConfigureAwait(false);
 
             return QuicPeer.FromEstablishedConnection(
-                connection, stream, peerHello.Origin, peerHello.DisplayName, logger, PeerDirection.Outbound);
+                connection, stream!, peerHello.Origin, peerHello.DisplayName, logger, PeerDirection.Outbound);
         }
         catch
         {
+            if (stream is not null)
+            {
+                try { await stream.DisposeAsync().ConfigureAwait(false); } catch { /* best-effort */ }
+            }
+
             await connection.DisposeAsync().ConfigureAwait(false);
             throw;
         }
@@ -114,6 +131,12 @@ public static class NativeQuicClient
     /// connection is torn down after the handshake — callers should
     /// reconnect in pinning mode for ongoing traffic.
     /// </summary>
+    /// <param name="handshakeTimeout">
+    /// Time for the request and its answer once QUIC is connected (default
+    /// <see cref="NativeQuicConstants.DefaultHandshakeTimeout"/>); an inviter
+    /// that has not answered by then fails the call with
+    /// <see cref="TimeoutException"/>.
+    /// </param>
     public static async Task<PairingOutcome> PairAsync(
         EndPoint remote,
         X509Certificate2 clientCertificate,
@@ -121,12 +144,14 @@ public static class NativeQuicClient
         string selfName,
         string pin,
         PeerCertificateStore localStore,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        TimeSpan? handshakeTimeout = null)
     {
         ArgumentNullException.ThrowIfNull(remote);
         ArgumentNullException.ThrowIfNull(clientCertificate);
         ArgumentException.ThrowIfNullOrEmpty(pin);
         ArgumentNullException.ThrowIfNull(localStore);
+        var timeout = ResolveHandshakeTimeout(handshakeTimeout);
 
         if (!QuicConnection.IsSupported)
         {
@@ -156,24 +181,27 @@ public static class NativeQuicClient
                 ?? throw new InvalidOperationException(
                     "Server did not present a certificate; cannot pair.");
 
-            var stream = await connection.OpenOutboundStreamAsync(
-                QuicStreamType.Bidirectional, ct).ConfigureAwait(false);
-
-            var request = new PairingRequestEvent
+            var response = await WithHandshakeDeadlineAsync(timeout, ct, async deadline =>
             {
-                Origin = selfId,
-                Target = MachineId.None,
-                TimestampUnixNs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() * 1_000_000L,
-                Pin = pin,
-                DisplayName = selfName,
-            };
-            await stream.WriteAsync(NativeEventCodec.Encode(request), ct).ConfigureAwait(false);
-            await stream.FlushAsync(ct).ConfigureAwait(false);
+                var stream = await connection.OpenOutboundStreamAsync(
+                    QuicStreamType.Bidirectional, deadline).ConfigureAwait(false);
 
-            var response = (await NativeEventCodec.DecodeAsync(stream, ct).ConfigureAwait(false))
-                as PairingResponseEvent
-                ?? throw new InvalidOperationException(
-                    "Server did not respond with PairingResponseEvent.");
+                var request = new PairingRequestEvent
+                {
+                    Origin = selfId,
+                    Target = MachineId.None,
+                    TimestampUnixNs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() * 1_000_000L,
+                    Pin = pin,
+                    DisplayName = selfName,
+                };
+                await stream.WriteAsync(NativeEventCodec.Encode(request), deadline).ConfigureAwait(false);
+                await stream.FlushAsync(deadline).ConfigureAwait(false);
+
+                return await DecodeReplyAsync(stream, deadline).ConfigureAwait(false)
+                    as PairingResponseEvent
+                    ?? throw new InvalidOperationException(
+                        "Server did not respond with PairingResponseEvent.");
+            }).ConfigureAwait(false);
 
             if (!response.Accepted)
             {
@@ -198,6 +226,36 @@ public static class NativeQuicClient
             }
             catch { /* best-effort */ }
             await connection.DisposeAsync().ConfigureAwait(false);
+        }
+    }
+
+    private static TimeSpan ResolveHandshakeTimeout(TimeSpan? handshakeTimeout)
+    {
+        var timeout = handshakeTimeout ?? NativeQuicConstants.DefaultHandshakeTimeout;
+        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(timeout, TimeSpan.Zero, nameof(handshakeTimeout));
+        return timeout;
+    }
+
+    // The answer comes before the server knows this client is a peer: it is
+    // a small frame, never a clipboard-sized one.
+    private static ValueTask<InputEvent?> DecodeReplyAsync(QuicStream stream, CancellationToken ct) =>
+        NativeEventCodec.DecodeAsync(stream, NativeQuicConstants.MaxHandshakeFrameBytes, onUnknownType: null, ct);
+
+    // QUIC bounds its own handshake; this bounds the exchange after it, so a
+    // server that accepts and never answers cannot hold the caller (#30).
+    private static async Task<T> WithHandshakeDeadlineAsync<T>(
+        TimeSpan timeout, CancellationToken ct, Func<CancellationToken, Task<T>> exchange)
+    {
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        deadline.CancelAfter(timeout);
+        try
+        {
+            return await exchange(deadline.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException ex) when (!ct.IsCancellationRequested)
+        {
+            throw new TimeoutException(
+                $"The peer did not answer within {timeout.TotalMilliseconds:0} ms.", ex);
         }
     }
 }

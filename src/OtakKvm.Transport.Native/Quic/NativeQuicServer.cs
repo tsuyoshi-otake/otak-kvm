@@ -1,13 +1,17 @@
 #pragma warning disable CA2252   // System.Net.Quic is marked Preview in net10.0 RC
 
+using System.Diagnostics;
 using System.Net;
 using System.Net.Quic;
 using System.Net.Security;
+using System.Security.Authentication;
 using System.Security.Cryptography.X509Certificates;
+using System.Text.Json;
 using System.Threading.Channels;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using OtakKvm.Core;
+using OtakKvm.Core.Diagnostics;
 using OtakKvm.Transport.Native.Codec;
 using OtakKvm.Transport.Native.Pairing;
 
@@ -19,10 +23,18 @@ namespace OtakKvm.Transport.Native.Quic;
 /// <see cref="AcceptedPeers"/> channel.
 /// </summary>
 /// <remarks>
-/// TLS validation is deliberately permissive at this stage of M5 — any
-/// self-signed client cert is accepted. M5-next replaces this with SPKI
-/// pinning against the <c>peers.json</c> store populated by the PIN
-/// pairing flow.
+/// <para>Without a <see cref="PeerCertificateStore"/> any self-signed client
+/// certificate is accepted; with one, only pinned SPKIs (or any while a
+/// pairing invitation is open).</para>
+/// <para>What a client can hold before it is a session is bounded (#30):
+/// the same-subnet policy refuses it before this host presents its
+/// certificate, its first frame must arrive within
+/// <see cref="NativeQuicServerLimits.HandshakeTimeout"/> and fit in
+/// <see cref="NativeQuicConstants.MaxHandshakeFrameBytes"/>, and at most
+/// <see cref="NativeQuicServerLimits.MaxPendingHandshakes"/> accepted
+/// connections wait for it. A failed handshake never stops the accept
+/// loop. Each refusal logs 1036 NativeInboundRejected, once per reason and
+/// minute.</para>
 /// </remarks>
 public sealed class NativeQuicServer : IAsyncDisposable
 {
@@ -31,6 +43,8 @@ public sealed class NativeQuicServer : IAsyncDisposable
     /// waiting for the joiner to read the answer and close the connection.
     /// </summary>
     private static readonly TimeSpan PairingCloseGrace = TimeSpan.FromSeconds(5);
+
+    private static readonly TimeSpan RejectLogInterval = TimeSpan.FromSeconds(60);
 
     private readonly X509Certificate2 _serverCertificate;
     private readonly MachineId _selfId;
@@ -45,6 +59,15 @@ public sealed class NativeQuicServer : IAsyncDisposable
     private readonly PeerCertificateStore? _pinnedPeers;
     private readonly PairingService? _pairing;
     private readonly Func<IPAddress, bool>? _inboundValidator;
+    private readonly NativeQuicServerLimits _limits;
+    private readonly LogRateLimiter<string> _rejectLog = new(RejectLogInterval);
+
+    // Only for accept failures that are not a client's failed handshake, so
+    // an error that repeats does not spin the loop.
+    private readonly ExponentialBackoff _acceptErrorBackoff = new(
+        TimeSpan.FromMilliseconds(50), TimeSpan.FromSeconds(2));
+
+    private int _pendingHandshakes;
 
     public NativeQuicServer(
         X509Certificate2 serverCertificate,
@@ -54,7 +77,8 @@ public sealed class NativeQuicServer : IAsyncDisposable
         ILogger? logger = null,
         PeerCertificateStore? pinnedPeers = null,
         PairingService? pairing = null,
-        Func<IPAddress, bool>? inboundValidator = null)
+        Func<IPAddress, bool>? inboundValidator = null,
+        NativeQuicServerLimits? limits = null)
     {
         _serverCertificate = serverCertificate ?? throw new ArgumentNullException(nameof(serverCertificate));
         _selfId = selfId;
@@ -64,16 +88,24 @@ public sealed class NativeQuicServer : IAsyncDisposable
         _pinnedPeers = pinnedPeers;
         _pairing = pairing;
         _inboundValidator = inboundValidator;
+        _limits = limits ?? NativeQuicServerLimits.Default;
+        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(_limits.HandshakeTimeout, TimeSpan.Zero, nameof(limits));
+        ArgumentOutOfRangeException.ThrowIfLessThan(_limits.MaxPendingHandshakes, 1, nameof(limits));
+
+        // Every connection handler writes its peer: many writers.
         _peers = Channel.CreateUnbounded<QuicPeer>(new UnboundedChannelOptions
         {
             SingleReader = true,
-            SingleWriter = true,
+            SingleWriter = false,
         });
     }
 
     public ChannelReader<QuicPeer> AcceptedPeers => _peers.Reader;
 
     public IPEndPoint? LocalEndPoint => _listener?.LocalEndPoint;
+
+    /// <summary>Accepted connections that have not become a session or been closed yet.</summary>
+    internal int PendingHandshakes => Volatile.Read(ref _pendingHandshakes);
 
     public async Task StartAsync(CancellationToken ct = default)
     {
@@ -89,38 +121,75 @@ public sealed class NativeQuicServer : IAsyncDisposable
         {
             ListenEndPoint = _endpoint,
             ApplicationProtocols = NativeQuicConstants.AlpnProtocols(),
-            ConnectionOptionsCallback = (_, _, _) => ValueTask.FromResult(new QuicServerConnectionOptions
+            ConnectionOptionsCallback = (connection, _, _) =>
             {
-                DefaultStreamErrorCode = 0x0A,
-                DefaultCloseErrorCode = 0x0B,
-                ServerAuthenticationOptions = new SslServerAuthenticationOptions
+                // Runs on the client's first packet, before this host sends
+                // its certificate: a refused client gets nothing (the
+                // listener disposes the connection and AcceptConnectionAsync
+                // reports the exception).
+                if (_inboundValidator is not null && !_inboundValidator(connection.RemoteEndPoint.Address))
                 {
-                    ServerCertificate = _serverCertificate,
-                    ApplicationProtocols = NativeQuicConstants.AlpnProtocols(),
-                    ClientCertificateRequired = _pinnedPeers is not null,
-                    RemoteCertificateValidationCallback = ValidateClientCertificate,
-                },
-            }),
+                    throw new InboundRefusedException(connection.RemoteEndPoint);
+                }
+
+                return ValueTask.FromResult(new QuicServerConnectionOptions
+                {
+                    DefaultStreamErrorCode = 0x0A,
+                    DefaultCloseErrorCode = 0x0B,
+                    ServerAuthenticationOptions = new SslServerAuthenticationOptions
+                    {
+                        ServerCertificate = _serverCertificate,
+                        ApplicationProtocols = NativeQuicConstants.AlpnProtocols(),
+                        ClientCertificateRequired = _pinnedPeers is not null,
+                        RemoteCertificateValidationCallback = ValidateClientCertificate,
+                    },
+                });
+            },
         };
 
-        _listener = await QuicListener.ListenAsync(listenerOptions, _cts.Token).ConfigureAwait(false);
-        _acceptLoop = Task.Run(() => RunAcceptLoopAsync(_cts.Token));
+        var listener = await QuicListener.ListenAsync(listenerOptions, _cts.Token).ConfigureAwait(false);
+        _listener = listener;
+        var token = _cts.Token;
+        _acceptLoop = Task.Run(() => RunAcceptLoopAsync(listener, token));
     }
 
-    private async Task RunAcceptLoopAsync(CancellationToken ct)
+    private async Task RunAcceptLoopAsync(QuicListener listener, CancellationToken ct)
     {
         try
         {
-            while (!ct.IsCancellationRequested && _listener is not null)
+            while (!ct.IsCancellationRequested)
             {
                 QuicConnection connection;
                 try
                 {
-                    connection = await _listener.AcceptConnectionAsync(ct).ConfigureAwait(false);
+                    connection = await listener.AcceptConnectionAsync(ct).ConfigureAwait(false);
                 }
-                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                catch (Exception) when (ct.IsCancellationRequested)
                 {
                     return;
+                }
+                catch (Exception ex) when (ex is ObjectDisposedException or ChannelClosedException)
+                {
+                    return;   // the listener is gone
+                }
+                catch (Exception ex)
+                {
+                    // One client's failed handshake: refuse it, keep listening.
+                    if (!await OnAcceptFailedAsync(ex, ct).ConfigureAwait(false))
+                    {
+                        return;
+                    }
+
+                    continue;
+                }
+
+                _acceptErrorBackoff.Reset();
+                if (Interlocked.Increment(ref _pendingHandshakes) > _limits.MaxPendingHandshakes)
+                {
+                    Interlocked.Decrement(ref _pendingHandshakes);
+                    LogRejected(LogLevel.Information, connection.RemoteEndPoint, RejectReason.ServerBusy);
+                    _ = CloseQuietlyAsync(connection, stream: null);
+                    continue;
                 }
 
                 _ = Task.Run(() => HandleConnectionAsync(connection, ct), CancellationToken.None);
@@ -132,30 +201,74 @@ public sealed class NativeQuicServer : IAsyncDisposable
         }
     }
 
-    private async Task HandleConnectionAsync(QuicConnection connection, CancellationToken ct)
+    /// <summary>
+    /// The Reason an accept failure is logged with: SubnetPolicy, HandshakeFailed
+    /// (a client's failed QUIC or TLS handshake, routine) or Error (anything
+    /// else; the loop backs off before the next accept).
+    /// </summary>
+    internal static string ClassifyAcceptFailure(Exception ex) => ex switch
     {
+        QuicException { InnerException: InboundRefusedException } => RejectReason.SubnetPolicy,
+        QuicException or AuthenticationException => RejectReason.HandshakeFailed,
+        _ => RejectReason.Error,
+    };
+
+    /// <returns>False when the server is shutting down.</returns>
+    private async Task<bool> OnAcceptFailedAsync(Exception ex, CancellationToken ct)
+    {
+        switch (ClassifyAcceptFailure(ex))
+        {
+            case RejectReason.SubnetPolicy when ex.InnerException is InboundRefusedException refused:
+                LogRejected(LogLevel.Warning, refused.Remote, RejectReason.SubnetPolicy);
+                return true;
+
+            case RejectReason.HandshakeFailed:
+                LogHandshakeFailed(LogLevel.Information, RejectReason.HandshakeFailed, ex, exception: null);
+                return true;
+        }
+
+        LogHandshakeFailed(LogLevel.Warning, RejectReason.Error, ex, ex);
         try
         {
-            if (_inboundValidator is not null
-                && connection.RemoteEndPoint is IPEndPoint remoteEp
-                && !_inboundValidator(remoteEp.Address))
+            await Task.Delay(_acceptErrorBackoff.NextDelay(), ct).ConfigureAwait(false);
+            return true;
+        }
+        catch (OperationCanceledException)
+        {
+            return false;
+        }
+    }
+
+    // Owns the connection until it becomes a QuicPeer; holds one pending
+    // handshake slot until then.
+    private async Task HandleConnectionAsync(QuicConnection connection, CancellationToken ct)
+    {
+        var acceptedAt = Stopwatch.GetTimestamp();
+        var remote = connection.RemoteEndPoint;
+        QuicStream? stream = null;
+        var handedOver = false;
+        try
+        {
+            // The first envelope decides the connection mode: a
+            // PairingRequest means the client is trying to be added to our
+            // peers.json via a PIN we minted earlier; a PeerHello means "I am
+            // already paired, please set me up as a normal peer".
+            InputEvent? firstEnvelope;
+            using (var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct))
             {
-                _logger.LogWarning(
-                    "Rejecting native QUIC inbound from {Remote}: subnet policy",
-                    remoteEp.Address);
-                try { await connection.CloseAsync(0x0B).ConfigureAwait(false); }
-                catch { }
-                await connection.DisposeAsync().ConfigureAwait(false);
-                return;
+                deadline.CancelAfter(_limits.HandshakeTimeout);
+                try
+                {
+                    stream = await connection.AcceptInboundStreamAsync(deadline.Token).ConfigureAwait(false);
+                    firstEnvelope = await NativeEventCodec.DecodeAsync(
+                        stream, NativeQuicConstants.MaxHandshakeFrameBytes, onUnknownType: null, deadline.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+                {
+                    LogRejected(LogLevel.Information, remote, RejectReason.HandshakeTimeout, acceptedAt);
+                    return;
+                }
             }
-
-            var stream = await connection.AcceptInboundStreamAsync(ct).ConfigureAwait(false);
-
-            // First envelope decides the connection mode: a PairingRequest
-            // means the client is trying to be added to our peers.json via
-            // a PIN we minted earlier; a PeerHello means "I am already
-            // paired — please set me up as a normal peer".
-            var firstEnvelope = await NativeEventCodec.DecodeAsync(stream, ct).ConfigureAwait(false);
 
             switch (firstEnvelope)
             {
@@ -177,24 +290,133 @@ public sealed class NativeQuicServer : IAsyncDisposable
 
                     var peer = QuicPeer.FromEstablishedConnection(
                         connection, stream, peerHello.Origin, peerHello.DisplayName, _logger, PeerDirection.Inbound);
-                    await _peers.Writer.WriteAsync(peer, ct).ConfigureAwait(false);
+                    handedOver = true;
+                    if (!_peers.Writer.TryWrite(peer))
+                    {
+                        await peer.DisposeAsync().ConfigureAwait(false);   // the server is shutting down
+                    }
+
+                    return;
+
+                case null:
+                    LogRejected(LogLevel.Information, remote, RejectReason.ClosedDuringSetup, acceptedAt);
                     return;
 
                 default:
-                    throw new InvalidOperationException(
-                        $"First native envelope must be PairingRequestEvent or PeerHelloEvent; got {firstEnvelope?.GetType().Name ?? "(null)"}.");
+                    LogRejected(LogLevel.Information, remote, RejectReason.InvalidHello, acceptedAt);
+                    return;
             }
+        }
+        catch (Exception) when (ct.IsCancellationRequested)
+        {
+            // The server is shutting down.
         }
         catch (Exception ex)
         {
-            _logger.LogWarning(ex, "Native QUIC inbound handler failed");
-            try
+            switch (ex)
             {
-                await connection.CloseAsync(0x0B).ConfigureAwait(false);
+                case InvalidDataException or NotSupportedException or JsonException:
+                    LogRejected(LogLevel.Information, remote, RejectReason.InvalidHello, acceptedAt);
+                    break;
+                case QuicException or EndOfStreamException or IOException:
+                    LogRejected(LogLevel.Information, remote, RejectReason.ClosedDuringSetup, acceptedAt);
+                    break;
+                default:
+                    LogRejected(LogLevel.Warning, remote, RejectReason.Error, acceptedAt, ex);
+                    break;
             }
-            catch { /* best-effort */ }
-            await connection.DisposeAsync().ConfigureAwait(false);
         }
+        finally
+        {
+            if (!handedOver)
+            {
+                await CloseQuietlyAsync(connection, stream).ConfigureAwait(false);
+            }
+
+            Interlocked.Decrement(ref _pendingHandshakes);
+        }
+    }
+
+    private static async Task CloseQuietlyAsync(QuicConnection connection, QuicStream? stream)
+    {
+        try
+        {
+            await connection.CloseAsync(0x0B).ConfigureAwait(false);
+        }
+        catch { /* best-effort: already closed or disposed */ }
+
+        if (stream is not null)
+        {
+            try { await stream.DisposeAsync().ConfigureAwait(false); } catch { /* best-effort */ }
+        }
+
+        try { await connection.DisposeAsync().ConfigureAwait(false); } catch { /* best-effort */ }
+    }
+
+    // One line per Reason and RejectLogInterval; NotLogged counts the
+    // rejections of that Reason left out since its previous line.
+    private void LogRejected(
+        LogLevel level, IPEndPoint? remote, string reason, long? acceptedAt = null, Exception? exception = null)
+    {
+        var gate = _rejectLog.Check(reason);
+        if (!gate.Emit)
+        {
+            return;
+        }
+
+        if (acceptedAt is { } startedAt)
+        {
+            _logger.Log(
+                level,
+                KvmLogEvents.NativeInboundRejected,
+                exception,
+                "Rejected inbound native client {Endpoint}: {Reason} after {ElapsedMs} ms ({NotLogged} not logged before)",
+                EndpointText.Format(remote), reason, (long)Stopwatch.GetElapsedTime(startedAt).TotalMilliseconds, gate.Suppressed);
+        }
+        else
+        {
+            _logger.Log(
+                level,
+                KvmLogEvents.NativeInboundRejected,
+                "Rejected inbound native client {Endpoint}: {Reason} ({NotLogged} not logged before)",
+                EndpointText.Format(remote), reason, gate.Suppressed);
+        }
+    }
+
+    // The listener reports a failed handshake without the client's address.
+    private void LogHandshakeFailed(LogLevel level, string reason, Exception failure, Exception? exception)
+    {
+        var gate = _rejectLog.Check(reason);
+        if (!gate.Emit)
+        {
+            return;
+        }
+
+        var error = failure is QuicException quic ? $"Quic{quic.QuicError}" : failure.GetType().Name;
+        _logger.Log(
+            level,
+            KvmLogEvents.NativeInboundRejected,
+            exception,
+            "Rejected inbound native client: {Reason} ({Error}) ({NotLogged} not logged before)",
+            reason, error, gate.Suppressed);
+    }
+
+    private static class RejectReason
+    {
+        public const string SubnetPolicy = nameof(SubnetPolicy);
+        public const string HandshakeFailed = nameof(HandshakeFailed);
+        public const string ServerBusy = nameof(ServerBusy);
+        public const string HandshakeTimeout = nameof(HandshakeTimeout);
+        public const string ClosedDuringSetup = nameof(ClosedDuringSetup);
+        public const string InvalidHello = nameof(InvalidHello);
+        public const string Error = nameof(Error);
+    }
+
+    /// <summary>The same-subnet policy refused a client in the connection options callback.</summary>
+    private sealed class InboundRefusedException(IPEndPoint remote)
+        : Exception("Refused by the same-subnet policy.")
+    {
+        public IPEndPoint Remote { get; } = remote;
     }
 
     private async Task HandlePairingAsync(
@@ -266,13 +488,12 @@ public sealed class NativeQuicServer : IAsyncDisposable
             // QuicException: the joiner closed the connection (the normal end).
         }
 
-        // The joiner will reconnect in pinning mode.
+        // The joiner will reconnect in pinning mode. The caller disposes.
         try
         {
             await connection.CloseAsync(0x00).ConfigureAwait(false);
         }
         catch { /* best-effort */ }
-        await connection.DisposeAsync().ConfigureAwait(false);
     }
 
     private bool ValidateClientCertificate(

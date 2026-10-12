@@ -119,4 +119,129 @@ public class NativeEventCodecTests
         using var ms = new MemoryStream(bytes, 0, bytes.Length - 2);
         await Should.ThrowAsync<EndOfStreamException>(async () => await NativeEventCodec.DecodeAsync(ms));
     }
+
+    // #30: the length is checked before the payload is read, so a prefix
+    // with nothing behind it is refused as too long, not as truncated.
+    [Theory]
+    [InlineData(4097u, 4096)]
+    [InlineData((uint)NativeEventCodec.MaxFrameBytes + 1, NativeEventCodec.MaxFrameBytes)]
+    [InlineData(uint.MaxValue, NativeEventCodec.MaxFrameBytes)]
+    public async Task LengthOverTheLimit_IsRefusedBeforeThePayloadIsRead(uint length, int limit)
+    {
+        using var ms = new MemoryStream(LengthPrefix(length));
+
+        var ex = await Should.ThrowAsync<InvalidDataException>(async () =>
+            await NativeEventCodec.DecodeAsync(ms, limit, onUnknownType: null));
+
+        ex.Message.ShouldContain($"limit {limit}");
+    }
+
+    // An envelope is never empty: a zero length prefix is malformed, not a
+    // frame whose empty payload then fails as JSON.
+    [Theory]
+    [InlineData(4096)]
+    [InlineData(NativeEventCodec.MaxFrameBytes)]
+    public async Task ZeroLength_IsRefusedAsOutOfRange(int limit)
+    {
+        using var ms = new MemoryStream(LengthPrefix(0));
+
+        var ex = await Should.ThrowAsync<InvalidDataException>(async () =>
+            await NativeEventCodec.DecodeAsync(ms, limit, onUnknownType: null));
+
+        ex.Message.ShouldContain($"length 0 out of range (limit {limit})");
+    }
+
+    [Fact]
+    public async Task DefaultDecode_RefusesAFrameOverMaxFrameBytes()
+    {
+        using var ms = new MemoryStream(LengthPrefix((uint)NativeEventCodec.MaxFrameBytes + 1));
+
+        await Should.ThrowAsync<InvalidDataException>(async () => await NativeEventCodec.DecodeAsync(ms));
+    }
+
+    [Fact]
+    public async Task FrameAtTheLimit_IsRead()
+    {
+        var bytes = NativeEventCodec.Encode(Heartbeat(7u));
+        using var ms = new MemoryStream(bytes);
+
+        var decoded = await NativeEventCodec.DecodeAsync(ms, bytes.Length - 4, onUnknownType: null);
+
+        decoded.ShouldBeOfType<PeerHeartbeatEvent>().Origin.Value.ShouldBe(7u);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(NativeEventCodec.MaxFrameBytes + 1)]
+    public async Task LimitOutOfRange_Throws(int limit)
+    {
+        using var ms = new MemoryStream();
+
+        await Should.ThrowAsync<ArgumentOutOfRangeException>(async () =>
+            await NativeEventCodec.DecodeAsync(ms, limit, onUnknownType: null));
+    }
+
+    [Fact]
+    public async Task UnknownType_WithACallback_IsSkipped_AndTheNextEventIsReturned()
+    {
+        using var ms = new MemoryStream([.. RawFrame("""{"type":"FutureEvent","body":{"x":1}}"""), .. NativeEventCodec.Encode(Heartbeat(9u))]);
+        var skipped = new List<string>();
+
+        var decoded = await NativeEventCodec.DecodeAsync(ms, NativeEventCodec.MaxFrameBytes, skipped.Add);
+
+        decoded.ShouldBeOfType<PeerHeartbeatEvent>().Origin.Value.ShouldBe(9u);
+        skipped.ShouldBe(["FutureEvent"]);
+    }
+
+    [Fact]
+    public async Task UnknownTypeAtTheEnd_WithACallback_IsACleanEnd()
+    {
+        using var ms = new MemoryStream(RawFrame("""{"type":"FutureEvent","body":{}}"""));
+        var skipped = new List<string>();
+
+        (await NativeEventCodec.DecodeAsync(ms, NativeEventCodec.MaxFrameBytes, skipped.Add)).ShouldBeNull();
+        skipped.ShouldBe(["FutureEvent"]);
+    }
+
+    [Fact]
+    public async Task UnknownType_WithoutACallback_Throws()
+    {
+        using var ms = new MemoryStream(RawFrame("""{"type":"FutureEvent","body":{}}"""));
+
+        await Should.ThrowAsync<NotSupportedException>(async () => await NativeEventCodec.DecodeAsync(ms));
+    }
+
+    [Theory]
+    [InlineData("""{"body":{}}""")]
+    [InlineData("""{"type":null,"body":{}}""")]
+    [InlineData("""{"type":"","body":{}}""")]
+    public async Task EnvelopeWithoutAType_IsMalformed_EvenWithACallback(string json)
+    {
+        using var ms = new MemoryStream(RawFrame(json));
+        var skipped = new List<string>();
+
+        await Should.ThrowAsync<InvalidDataException>(async () =>
+            await NativeEventCodec.DecodeAsync(ms, NativeEventCodec.MaxFrameBytes, skipped.Add));
+        skipped.ShouldBeEmpty();
+    }
+
+    private static PeerHeartbeatEvent Heartbeat(uint origin) => new()
+    {
+        Origin = new MachineId(origin),
+        Target = MachineId.None,
+        TimestampUnixNs = 0,
+    };
+
+    private static byte[] LengthPrefix(uint length)
+    {
+        var prefix = new byte[4];
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(prefix, length);
+        return prefix;
+    }
+
+    private static byte[] RawFrame(string json)
+    {
+        var payload = System.Text.Encoding.UTF8.GetBytes(json);
+        return [.. LengthPrefix((uint)payload.Length), .. payload];
+    }
 }

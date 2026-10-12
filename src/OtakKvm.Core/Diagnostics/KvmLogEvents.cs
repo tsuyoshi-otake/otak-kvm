@@ -121,6 +121,12 @@ public static class KvmLogEvents
     /// <summary>Warning. A legacy reconnect outage is still going on; logged every 10 minutes of it while the quiet rounds log at Trace. Host, Attempt (failed rounds so far), DownForSeconds (since the outage's first failed round started), Reason (of the latest round), Error.</summary>
     public static readonly EventId ReconnectStillFailing = new(1035, nameof(ReconnectStillFailing));
 
+    /// <summary>Warning for SubnetPolicy and Error, Information otherwise. The native QUIC listener closed an inbound connection before it became a session. One line per Reason and 60 s. Endpoint (none when the handshake itself failed: HandshakeFailed, or an Error from the accept), Reason (SubnetPolicy | HandshakeFailed | ServerBusy | HandshakeTimeout | ClosedDuringSetup | InvalidHello | Error), Error (HandshakeFailed: what failed), ElapsedMs (after the accept: the last four), NotLogged (rejections of that Reason left out since its previous line), Exception (Error only).</summary>
+    public static readonly EventId NativeInboundRejected = new(1036, nameof(NativeInboundRejected));
+
+    /// <summary>Warning, once per session. A native peer sent an event type this build does not know; it and later ones of any unknown type are skipped and the session goes on. PeerId, Kind, Type (at most 64 characters).</summary>
+    public static readonly EventId UnknownEventSkipped = new(1037, nameof(UnknownEventSkipped));
+
     // ---- 2xxx: routing -----------------------------------------------------
 
     /// <summary>Information. Peer added to the router. PeerId, Kind.</summary>

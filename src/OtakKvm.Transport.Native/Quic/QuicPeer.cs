@@ -24,9 +24,16 @@ public sealed class QuicPeer : IPeer
     private readonly PeerSendQueue _outgoing = new(SendQueueCapacity);
     private readonly CancellationTokenSource _cts = new();
     private readonly ILogger _logger;
+    private readonly Action<string> _onUnknownType;
     private Task? _readPump;
     private Task? _writePump;
     private PeerState _state = PeerState.Discovered;
+
+    // 1 once the session has ended: a pump stopped or DisposeAsync ran. The
+    // first pump failure is the reason it ended (Warning); later ones are
+    // consequences (Debug).
+    private int _ended;
+    private int _unknownTypeReported;
 
     private QuicPeer(
         QuicConnection connection,
@@ -43,6 +50,7 @@ public sealed class QuicPeer : IPeer
         DisplayName = remoteName;
         Direction = direction;
         RemoteEndpoint = TryFormatRemoteEndpoint(connection);
+        _onUnknownType = ReportUnknownType;
 
         _incoming = Channel.CreateUnbounded<InputEvent>(new UnboundedChannelOptions
         {
@@ -163,15 +171,20 @@ public sealed class QuicPeer : IPeer
         _writePump = Task.Run(() => RunWritePumpAsync(_cts.Token));
     }
 
+    // Either pump stopping ends the session once (#30): the other pump is
+    // stopped, Incoming completes (the bridge detaches the peer on that) and
+    // the state becomes Lost.
     private async Task RunReadPumpAsync(CancellationToken ct)
     {
         try
         {
             while (!ct.IsCancellationRequested)
             {
-                var evt = await NativeEventCodec.DecodeAsync(_stream, ct).ConfigureAwait(false);
+                var evt = await NativeEventCodec.DecodeAsync(
+                    _stream, NativeEventCodec.MaxFrameBytes, _onUnknownType, ct).ConfigureAwait(false);
                 if (evt is null)
                 {
+                    TryClaimEnd();
                     return;
                 }
 
@@ -180,19 +193,17 @@ public sealed class QuicPeer : IPeer
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
-            // Graceful dispose.
+            // The session ended elsewhere (write pump or dispose).
         }
         catch (Exception ex)
         {
-            _logger.LogWarning(
-                KvmLogEvents.PumpFailed,
-                ex, "Peer {PeerId} ({Kind}) {Pump} pump failed ({Reason})",
-                Id, PeerKind.Native, "Read", "Exception");
+            ReportPumpFailure("Read", ex);
         }
         finally
         {
             State = PeerState.Lost;
             _incoming.Writer.TryComplete();
+            EndSession();
         }
     }
 
@@ -209,26 +220,70 @@ public sealed class QuicPeer : IPeer
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
-            // Graceful dispose.
+            // The session ended elsewhere (read pump or dispose).
         }
         catch (Exception ex)
+        {
+            ReportPumpFailure("Write", ex);
+        }
+        finally
+        {
+            EndSession();
+        }
+    }
+
+    private bool TryClaimEnd() => Interlocked.Exchange(ref _ended, 1) == 0;
+
+    private void ReportPumpFailure(string pump, Exception ex)
+    {
+        if (TryClaimEnd())
         {
             _logger.LogWarning(
                 KvmLogEvents.PumpFailed,
                 ex, "Peer {PeerId} ({Kind}) {Pump} pump failed ({Reason})",
-                Id, PeerKind.Native, "Write", "Exception");
-            State = PeerState.Lost;
+                Id, PeerKind.Native, pump, "Exception");
+        }
+        else
+        {
+            _logger.LogDebug(
+                KvmLogEvents.PumpEnded,
+                ex, "Peer {PeerId} ({Kind}) {Pump} pump ended ({Reason})",
+                Id, PeerKind.Native, pump, "AfterSessionEnded");
         }
     }
 
-    public async ValueTask DisposeAsync()
+    // Stops both pumps; safe to call any number of times, from either pump.
+    private void EndSession()
     {
+        TryClaimEnd();
+        _outgoing.Complete();
         if (!_cts.IsCancellationRequested)
         {
             _cts.Cancel();
         }
+    }
 
-        _outgoing.Complete();
+    // A newer peer may send an event this build does not know: skip it and
+    // keep the session, saying so once.
+    private void ReportUnknownType(string type)
+    {
+        if (Interlocked.Exchange(ref _unknownTypeReported, 1) != 0)
+        {
+            return;
+        }
+
+        _logger.LogWarning(
+            KvmLogEvents.UnknownEventSkipped,
+            "Peer {PeerId} ({Kind}) sent an event type this build does not know ({Type}); skipping it and any later unknown ones",
+            Id, PeerKind.Native, type.Length > MaxLoggedTypeLength ? type[..MaxLoggedTypeLength] : type);
+    }
+
+    private const int MaxLoggedTypeLength = 64;
+
+    public async ValueTask DisposeAsync()
+    {
+        // A pump failing because of the dispose is not why the session ended.
+        EndSession();
 
         if (_readPump is not null)
         {

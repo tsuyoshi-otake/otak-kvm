@@ -269,6 +269,8 @@ message Envelope {
 }
 ```
 
+**実装上の上限 (#30)**: 現行 MVP の封筒は `[uint32-LE 長さ][JSON]` (`NativeEventCodec`)。1 フレームは 16 MiB 以内。最初の Hello / ペアリング要求は 4 KiB 以内で、accept から 10 秒以内に届かなければ切断する。ハンドシェイク待ちは同時 16 本まで (`NativeQuicServerLimits`)。知らない type のイベントは読み飛ばし、セッションは続ける (1037)。
+
 **再接続戦略**:
 - QUIC の connection migration で NIC 変更 / ローミングは透過
 - 相手側ピアが応答しなくなったら指数バックオフ (100ms → 200 → 400 → ... 上限 30s) で再接続

@@ -81,12 +81,22 @@ internal sealed class KvmWorker(
         var pinnedPeers = new PeerCertificateStore();
         try
         {
-            await pinnedPeers.LoadAsync(stoppingToken).ConfigureAwait(false);
-            logger.LogInformation("Loaded {Count} paired peers from {Path}",
-                pinnedPeers.Snapshot().Count, pinnedPeers.FilePath);
+            var movedAside = await pinnedPeers.LoadAsync(stoppingToken).ConfigureAwait(false);
+            if (movedAside is not null)
+            {
+                logger.LogWarning(
+                    "Paired peers file {Path} is not valid JSON; moved it to {MovedTo} and starting with no paired peers",
+                    pinnedPeers.FilePath, movedAside);
+            }
+            else
+            {
+                logger.LogInformation("Loaded {Count} paired peers from {Path}",
+                    pinnedPeers.Snapshot().Count, pinnedPeers.FilePath);
+            }
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
+            // The file stays; the first save keeps it as peers.json.bak.
             logger.LogWarning(ex, "Could not load paired peers from {Path}", pinnedPeers.FilePath);
         }
 
@@ -204,8 +214,12 @@ internal sealed class KvmWorker(
         MdnsAdvertiser? mdns = null;
         if (opts.AdvertiseMdns && nativeServer is not null)
         {
+            // A failure to advertise only costs discovery (#30).
             mdns = new MdnsAdvertiser(logger);
-            mdns.Start(router.SelfId, selfName, (ushort)opts.NativeListenPort);
+            if (!mdns.Start(router.SelfId, selfName, (ushort)opts.NativeListenPort))
+            {
+                mdns = null;
+            }
         }
 
         // ---- IPC ----
@@ -274,19 +288,24 @@ internal sealed class KvmWorker(
                     "native transport is not initialized");
             }
 
-            var host = p.Value.GetProperty("host").GetString() ?? string.Empty;
-            var port = p.Value.GetProperty("port").GetInt32();
-            var pin = p.Value.GetProperty("pin").GetString() ?? string.Empty;
-            var displayName = p.Value.GetProperty("displayName").GetString()
-                ?? selfName;
+            JoinRequest request;
+            try
+            {
+                request = IpcPayloadReader.ReadJoinRequest(p.Value, selfName);
+            }
+            catch (ArgumentException ex)
+            {
+                // A bad host or port is the caller's mistake, not a failed pairing (#30).
+                return new JoinResult(false, null, null, ex.Message);
+            }
 
             try
             {
                 var outcome = await NativeQuicClient.PairAsync(
-                    new IPEndPoint(IPAddress.Parse(host), port),
+                    request.Remote,
                     localNativeCert,
-                    router.SelfId, displayName,
-                    pin,
+                    router.SelfId, request.DisplayName,
+                    request.Pin,
                     localPinnedPeers,
                     innerCt).ConfigureAwait(false);
                 return new JoinResult(

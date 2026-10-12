@@ -73,52 +73,103 @@ public static class NativeEventCodec
     }
 
     /// <summary>
-    /// Read exactly one length-prefixed event from <paramref name="stream"/>.
-    /// Returns <see langword="null"/> on clean end-of-stream (zero bytes for
-    /// the length prefix).
+    /// Largest envelope <see cref="DecodeAsync(Stream, CancellationToken)"/>
+    /// accepts: room for a clipboard image.
     /// </summary>
+    public const int MaxFrameBytes = 16 * 1024 * 1024;
+
+    /// <summary>
+    /// Read exactly one length-prefixed event from <paramref name="stream"/>,
+    /// up to <see cref="MaxFrameBytes"/>. Returns <see langword="null"/> on
+    /// clean end-of-stream (zero bytes for the length prefix). An envelope of
+    /// a type this build does not know throws <see cref="NotSupportedException"/>.
+    /// </summary>
+    public static ValueTask<InputEvent?> DecodeAsync(
+        Stream stream, CancellationToken ct = default) =>
+        DecodeAsync(stream, MaxFrameBytes, onUnknownType: null, ct);
+
+    /// <summary>
+    /// Read one length-prefixed event from <paramref name="stream"/>. An
+    /// envelope longer than <paramref name="maxFrameBytes"/> throws
+    /// <see cref="InvalidDataException"/> before any of its payload is read
+    /// or allocated. Returns <see langword="null"/> on clean end-of-stream.
+    /// </summary>
+    /// <param name="maxFrameBytes">1 to <see cref="MaxFrameBytes"/>.</param>
+    /// <param name="onUnknownType">
+    /// <see langword="null"/>: an envelope of a type this build does not know
+    /// throws <see cref="NotSupportedException"/>. Otherwise such an envelope
+    /// is skipped, its type name passed here, and the next one read, so an
+    /// event a newer peer adds does not end the session. An envelope with no
+    /// type is malformed either way (<see cref="InvalidDataException"/>).
+    /// </param>
     public static async ValueTask<InputEvent?> DecodeAsync(
-        Stream stream, CancellationToken ct = default)
+        Stream stream, int maxFrameBytes, Action<string>? onUnknownType, CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(stream);
+        ArgumentOutOfRangeException.ThrowIfLessThan(maxFrameBytes, 1);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(maxFrameBytes, MaxFrameBytes);
 
         var lenBuf = new byte[4];
-        var first = await stream.ReadAsync(lenBuf.AsMemory(0, 1), ct).ConfigureAwait(false);
-        if (first == 0)
+        while (true)
         {
-            return null;
-        }
-
-        if (first < 4)
-        {
-            var rest = await ReadExactAsync(stream, lenBuf.AsMemory(first, 4 - first), ct).ConfigureAwait(false);
-            if (rest != 4 - first)
+            var first = await stream.ReadAsync(lenBuf.AsMemory(0, 1), ct).ConfigureAwait(false);
+            if (first == 0)
             {
-                throw new EndOfStreamException("Native envelope length prefix truncated.");
-            }
-        }
-
-        var length = BinaryPrimitives.ReadUInt32LittleEndian(lenBuf);
-        if (length == 0 || length > 16 * 1024 * 1024)
-        {
-            throw new InvalidDataException($"Native envelope length {length} out of range.");
-        }
-
-        var rent = ArrayPool<byte>.Shared.Rent((int)length);
-        try
-        {
-            var read = await ReadExactAsync(stream, rent.AsMemory(0, (int)length), ct).ConfigureAwait(false);
-            if (read != length)
-            {
-                throw new EndOfStreamException("Native envelope payload truncated.");
+                return null;
             }
 
-            var env = JsonSerializer.Deserialize<Envelope>(rent.AsSpan(0, (int)length), JsonOptions);
-            return DeserializeBody(env.Type, env.Body);
-        }
-        finally
-        {
-            ArrayPool<byte>.Shared.Return(rent);
+            if (first < 4)
+            {
+                var rest = await ReadExactAsync(stream, lenBuf.AsMemory(first, 4 - first), ct).ConfigureAwait(false);
+                if (rest != 4 - first)
+                {
+                    throw new EndOfStreamException("Native envelope length prefix truncated.");
+                }
+            }
+
+            var length = BinaryPrimitives.ReadUInt32LittleEndian(lenBuf);
+            if (length == 0 || length > (uint)maxFrameBytes)
+            {
+                throw new InvalidDataException(
+                    $"Native envelope length {length} out of range (limit {maxFrameBytes}).");
+            }
+
+            InputEvent? evt;
+            string type;
+            var rent = ArrayPool<byte>.Shared.Rent((int)length);
+            try
+            {
+                var read = await ReadExactAsync(stream, rent.AsMemory(0, (int)length), ct).ConfigureAwait(false);
+                if (read != length)
+                {
+                    throw new EndOfStreamException("Native envelope payload truncated.");
+                }
+
+                var env = JsonSerializer.Deserialize<Envelope>(rent.AsSpan(0, (int)length), JsonOptions);
+                if (string.IsNullOrEmpty(env.Type))
+                {
+                    throw new InvalidDataException("Native envelope has no type.");
+                }
+
+                type = env.Type;
+                evt = DeserializeBody(type, env.Body);
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(rent);
+            }
+
+            if (evt is not null)
+            {
+                return evt;
+            }
+
+            if (onUnknownType is null)
+            {
+                throw new NotSupportedException($"Unknown native envelope type: {type}");
+            }
+
+            onUnknownType(type);
         }
     }
 
@@ -140,7 +191,8 @@ public static class NativeEventCodec
         return total;
     }
 
-    private static InputEvent DeserializeBody(string type, JsonElement body) => type switch
+    /// <summary>The event in <paramref name="body"/>; <see langword="null"/> for a type this build does not know.</summary>
+    private static InputEvent? DeserializeBody(string type, JsonElement body) => type switch
     {
         nameof(MouseMoveEvent) => Deserialize<MouseMoveEvent>(body),
         nameof(MouseButtonEvent) => Deserialize<MouseButtonEvent>(body),
@@ -155,7 +207,7 @@ public static class NativeEventCodec
         nameof(MatrixUpdateEvent) => Deserialize<MatrixUpdateEvent>(body),
         nameof(PairingRequestEvent) => Deserialize<PairingRequestEvent>(body),
         nameof(PairingResponseEvent) => Deserialize<PairingResponseEvent>(body),
-        _ => throw new NotSupportedException($"Unknown native envelope type: {type}"),
+        _ => null,
     };
 
     private static T Deserialize<T>(JsonElement body) where T : InputEvent =>

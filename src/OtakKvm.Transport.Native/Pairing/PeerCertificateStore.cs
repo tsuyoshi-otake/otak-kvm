@@ -30,6 +30,13 @@ public sealed record PairedPeer(
 /// fingerprint in this store. That matches how MFi / WebAuthn / SSH host
 /// keys are typically pinned, and sidesteps the usual PKI rotation dance.
 /// </para>
+/// <para>
+/// A save never leaves a half-written file (#30): saves run one at a
+/// time, each writes <c>peers.json.tmp</c>, flushes it to disk and swaps
+/// it in, keeping the previous file as <c>peers.json.bak</c>. A file that
+/// is not valid JSON is moved aside on load rather than overwritten by the
+/// next save.
+/// </para>
 /// </remarks>
 public sealed class PeerCertificateStore
 {
@@ -39,12 +46,22 @@ public sealed class PeerCertificateStore
     };
 
     private readonly Lock _gate = new();
+    private readonly SemaphoreSlim _saveGate = new(1, 1);
     private readonly string _path;
+    private readonly Func<string, Stream> _openTemp;
     private Dictionary<string, PairedPeer> _peers = new(StringComparer.OrdinalIgnoreCase);
 
     public PeerCertificateStore(string? path = null)
+        : this(path ?? DefaultPath, static tempPath => new FileStream(tempPath, FileMode.Create, FileAccess.Write, FileShare.None))
     {
-        _path = path ?? DefaultPath;
+    }
+
+    /// <param name="openTemp">Opens the temporary file a save writes; tests replace it to fail mid-write.</param>
+    internal PeerCertificateStore(string path, Func<string, Stream> openTemp)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(path);
+        _path = path;
+        _openTemp = openTemp ?? throw new ArgumentNullException(nameof(openTemp));
     }
 
     /// <summary>
@@ -57,39 +74,133 @@ public sealed class PeerCertificateStore
 
     public string FilePath => _path;
 
-    public async Task LoadAsync(CancellationToken ct = default)
+    private string TempPath => _path + ".tmp";
+
+    private string BackupPath => _path + ".bak";
+
+    /// <summary>
+    /// Replace the in-memory peers with the file's. A missing file leaves
+    /// the store empty. Entries without a fingerprint are skipped; of two
+    /// with the same fingerprint the later wins.
+    /// </summary>
+    /// <returns>
+    /// <see langword="null"/>, or where a file that was not valid JSON was
+    /// moved (<c>peers.json.&lt;UTC yyyyMMdd-HHmmss-fff&gt;.unreadable</c>);
+    /// the store is then empty and the next save does not overwrite it.
+    /// </returns>
+    /// <exception cref="IOException">The file exists but could not be read or moved aside.</exception>
+    public async Task<string?> LoadAsync(CancellationToken ct = default)
     {
         if (!File.Exists(_path))
         {
-            return;
+            return null;
         }
 
-        await using var stream = File.OpenRead(_path);
-        var peers = await JsonSerializer.DeserializeAsync<List<PairedPeer>>(stream, Options, ct)
-            .ConfigureAwait(false);
+        List<PairedPeer?>? peers;
+        try
+        {
+            await using var stream = File.OpenRead(_path);
+            peers = await JsonSerializer.DeserializeAsync<List<PairedPeer?>>(stream, Options, ct)
+                .ConfigureAwait(false);
+        }
+        catch (JsonException)
+        {
+            var aside = $"{_path}.{DateTime.UtcNow:yyyyMMdd-HHmmss-fff}.unreadable";
+            File.Move(_path, aside);
+            lock (_gate)
+            {
+                _peers = new(StringComparer.OrdinalIgnoreCase);
+            }
+
+            return aside;
+        }
+
+        var loaded = new Dictionary<string, PairedPeer>(StringComparer.OrdinalIgnoreCase);
+        foreach (var peer in peers ?? [])
+        {
+            if (peer is not null && !string.IsNullOrEmpty(peer.FingerprintHex))
+            {
+                loaded[peer.FingerprintHex] = peer;
+            }
+        }
+
         lock (_gate)
         {
-            _peers = peers?.ToDictionary(p => p.FingerprintHex, p => p, StringComparer.OrdinalIgnoreCase)
-                ?? new(StringComparer.OrdinalIgnoreCase);
+            _peers = loaded;
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// Write the current peers to the file. On failure the previous file is
+    /// unchanged and the exception propagates.
+    /// </summary>
+    public async Task SaveAsync(CancellationToken ct = default)
+    {
+        await _saveGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            var dir = System.IO.Path.GetDirectoryName(_path);
+            if (!string.IsNullOrEmpty(dir))
+            {
+                Directory.CreateDirectory(dir);
+            }
+
+            // Taken inside the save gate, so the last save writes the latest peers.
+            List<PairedPeer> snapshot;
+            lock (_gate)
+            {
+                snapshot = _peers.Values.ToList();
+            }
+
+            var bytes = JsonSerializer.SerializeToUtf8Bytes(snapshot, Options);
+            try
+            {
+                await using (var stream = _openTemp(TempPath))
+                {
+                    await stream.WriteAsync(bytes, ct).ConfigureAwait(false);
+                    if (stream is FileStream file)
+                    {
+                        file.Flush(flushToDisk: true);
+                    }
+                    else
+                    {
+                        await stream.FlushAsync(ct).ConfigureAwait(false);
+                    }
+                }
+
+                if (File.Exists(_path))
+                {
+                    File.Replace(TempPath, _path, BackupPath, ignoreMetadataErrors: true);
+                }
+                else
+                {
+                    File.Move(TempPath, _path);
+                }
+            }
+            catch
+            {
+                TryDeleteTemp();
+                throw;
+            }
+        }
+        finally
+        {
+            _saveGate.Release();
         }
     }
 
-    public async Task SaveAsync(CancellationToken ct = default)
+    private void TryDeleteTemp()
     {
-        var dir = System.IO.Path.GetDirectoryName(_path);
-        if (!string.IsNullOrEmpty(dir))
+        try
         {
-            Directory.CreateDirectory(dir);
+            File.Delete(TempPath);
         }
-
-        List<PairedPeer> snapshot;
-        lock (_gate)
+        catch (Exception)
         {
-            snapshot = _peers.Values.ToList();
+            // The next save truncates it anyway.
         }
-
-        await using var stream = File.Create(_path);
-        await JsonSerializer.SerializeAsync(stream, snapshot, Options, ct).ConfigureAwait(false);
     }
 
     public bool Contains(string fingerprintHex)
