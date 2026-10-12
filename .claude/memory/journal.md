@@ -355,3 +355,12 @@
 - Verification: old body failed in round 17 of a 60-round loop (30,002 ms); new test 60/60; mutant "skip the reconnector's dispose" killed; full suite 1,410/1,410, no runner left.
 - Residual: the same race can make a remote otak-kvm's inbound throttle (#33) count our post-handshake bridge rejection as a failed setup; needs 3 within 30 s from one source; left as a follow-up.
 - Learning: add timing/outcome probes before blaming load; a test must not assume the server hands over a session the client completed and closed at once.
+
+## 2026-10-13 #31 subnet gate (b9698cc)
+- Symptom: with SameSubnetOnly on, every IPv6 peer was rejected; any IPv6 link-local peer passed whatever link it came from; QUIC tests returned early (passed) without msquic.
+- Root cause: SubnetValidator compared through `UnicastIPAddressInformation.IPv4Mask`, which Windows reports as 0.0.0.0 for IPv6 addresses; link-local remotes were matched by prefix (fe80::/64 is the same on every link).
+- Fix: compare over `PrefixLength` (1..address size, else no match); map ::ffff: remotes to IPv4; link-local only against a local link-local with the same ScopeId, a remote without one rejected; NIC list cached in LocalAddressSnapshot until NetworkChange (generation counter so a list read during a change is not kept); fail-open on no interface kept. QUIC tests skip through QuicTestSupport; client-side pinning tests added.
+- Verification: NIC probe (IPv6 mask 0.0.0.0, PrefixLength /64 /128 /24 /20, local link-local ScopeId = interface index); QUIC probe (msquic gives plain IPv4 for IPv4 peers, TCP dual-mode gives mapped; link-local remotes carry ScopeId on accept); 13/13 mutants killed (one re-run in buildable form); forced-skip run 10 skipped / 0 failed; full suite 1,435/1,435; rubric-verifier 9/9 pass.
+- Residual: the NetworkChange subscription is composition, not unit-tested.
+- Found for #30: one failed TLS handshake (client rejects server cert) ends NativeQuicServer's accept loop; a second valid client then hangs in ReadAsync.
+- Learning: read Windows NIC prefix data from PrefixLength, never IPv4Mask; msquic reports IPv4 peers unmapped while dual-mode TCP maps them.
