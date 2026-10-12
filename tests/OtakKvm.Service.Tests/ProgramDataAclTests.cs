@@ -49,6 +49,79 @@ public sealed class ProgramDataAclTests : IDisposable
     }
 
     [Fact]
+    public void Classify_KeepsTrustedOwners_TakesOverAdministrators_MovesTheRestAndLinksAside()
+    {
+        var current = CurrentUser();
+        var admin = new SecurityIdentifier("S-1-5-21-1-2-3-1001");
+        var stranger = new SecurityIdentifier("S-1-5-21-1-2-3-1002");
+        var members = new HashSet<SecurityIdentifier> { admin };
+
+        ProgramDataAcl.Classify(false, LocalSystem, current, members).ShouldBe(ProgramDataAcl.EntryAction.Keep);
+        ProgramDataAcl.Classify(false, Administrators, current, members).ShouldBe(ProgramDataAcl.EntryAction.Keep);
+        ProgramDataAcl.Classify(false, current, current, members).ShouldBe(ProgramDataAcl.EntryAction.Keep);
+        ProgramDataAcl.Classify(false, admin, current, members).ShouldBe(ProgramDataAcl.EntryAction.Reclaim);
+        ProgramDataAcl.Classify(false, stranger, current, members).ShouldBe(ProgramDataAcl.EntryAction.Quarantine);
+        ProgramDataAcl.Classify(false, Users, current, members).ShouldBe(ProgramDataAcl.EntryAction.Quarantine);
+        ProgramDataAcl.Classify(false, null, current, members).ShouldBe(ProgramDataAcl.EntryAction.Quarantine);
+        ProgramDataAcl.Classify(false, admin, current, new HashSet<SecurityIdentifier>()).ShouldBe(ProgramDataAcl.EntryAction.Quarantine);
+        ProgramDataAcl.Classify(true, LocalSystem, current, members).ShouldBe(ProgramDataAcl.EntryAction.Quarantine);
+        ProgramDataAcl.Classify(true, admin, current, members).ShouldBe(ProgramDataAcl.EntryAction.Quarantine);
+    }
+
+    [Fact]
+    public void LocalAdministratorMembers_ListsTheGroup()
+    {
+        // Every Windows install has at least the built-in Administrator
+        // account in the group, even when it is disabled.
+        ProgramDataAcl.LocalAdministratorMembers().ShouldNotBeEmpty();
+    }
+
+    [Fact]
+    public void Reclaim_File_KeepsOnlyInheritedRules_AndStaysReadable()
+    {
+        var current = CurrentUser();
+        ProgramDataAcl.Secure(_root, Path.Combine(_root, "logs")).AclError.ShouldBeNull();
+        var file = new FileInfo(Path.Combine(_root, "matrix.json"));
+        File.WriteAllText(file.FullName, "{}");
+        var planted = file.GetAccessControl();
+        planted.AddAccessRule(new FileSystemAccessRule(Everyone, FileSystemRights.Modify, AccessControlType.Allow));
+        file.SetAccessControl(planted);
+
+        ProgramDataAcl.Reclaim(file, current);
+
+        var rules = new FileInfo(file.FullName).GetAccessControl();
+        rules.GetOwner(typeof(SecurityIdentifier)).ShouldBe(current);
+        rules.AreAccessRulesProtected.ShouldBeFalse();
+        rules.GetAccessRules(includeExplicit: true, includeInherited: false, typeof(SecurityIdentifier)).Count.ShouldBe(0);
+        Grantees(rules).ShouldBe(new[] { LocalSystem, Administrators, current }.Distinct(), ignoreOrder: true);
+        File.ReadAllText(file.FullName).ShouldBe("{}");
+    }
+
+    [Fact]
+    public void Reclaim_Folder_KeepsOnlyInheritedRules_AndItsFilesStayReadable()
+    {
+        var current = CurrentUser();
+        ProgramDataAcl.Secure(_root, Path.Combine(_root, "logs")).AclError.ShouldBeNull();
+        var folder = new DirectoryInfo(Path.Combine(_root, "profiles"));
+        folder.Create();
+        File.WriteAllText(Path.Combine(folder.FullName, "home.json"), "{}");
+        var planted = folder.GetAccessControl();
+        planted.AddAccessRule(new FileSystemAccessRule(
+            Everyone, FileSystemRights.Modify, InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
+            PropagationFlags.None, AccessControlType.Allow));
+        folder.SetAccessControl(planted);
+
+        ProgramDataAcl.Reclaim(folder, current);
+
+        var rules = new DirectoryInfo(folder.FullName).GetAccessControl();
+        rules.GetOwner(typeof(SecurityIdentifier)).ShouldBe(current);
+        rules.GetAccessRules(includeExplicit: true, includeInherited: false, typeof(SecurityIdentifier)).Count.ShouldBe(0);
+        Grantees(rules).ShouldNotContain(Everyone);
+        Grantees(new FileInfo(Path.Combine(folder.FullName, "home.json")).GetAccessControl()).ShouldNotContain(Everyone);
+        File.ReadAllText(Path.Combine(folder.FullName, "home.json")).ShouldBe("{}");
+    }
+
+    [Fact]
     public void RootSecurity_IsProtected_AndGrantsNobodyElse()
     {
         var current = CurrentUser();
@@ -177,7 +250,7 @@ public sealed class ProgramDataAclTests : IDisposable
         return identity.User!;
     }
 
-    private static IEnumerable<SecurityIdentifier> Grantees(DirectorySecurity security) =>
+    private static IEnumerable<SecurityIdentifier> Grantees(FileSystemSecurity security) =>
         security.GetAccessRules(includeExplicit: true, includeInherited: true, typeof(SecurityIdentifier))
             .Cast<FileSystemAccessRule>()
             .Where(r => r.AccessControlType == AccessControlType.Allow)

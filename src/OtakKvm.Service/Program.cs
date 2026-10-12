@@ -163,9 +163,15 @@ static void SecureDataDirectory()
         Log.Warning(result.AclError, "Could not restrict access to {Directory}; it keeps its current permissions", root);
     }
 
+    foreach (var file in result.Reclaimed)
+    {
+        Log.Information("{File} in {Directory} was owned by an administrator account; the Service took it over and it now has the folder's permissions",
+            file, root);
+    }
+
     foreach (var file in result.Quarantined)
     {
-        Log.Warning("{File} in {Directory} is a link or is owned by another account; it was renamed with {Suffix} and is not loaded",
+        Log.Warning("{File} in {Directory} is a link or is owned by an account outside SYSTEM and Administrators; it was renamed with {Suffix} and is not loaded",
             file, root, ProgramDataAcl.QuarantineSuffix);
     }
 }

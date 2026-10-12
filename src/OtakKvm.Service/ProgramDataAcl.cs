@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using System.Security.AccessControl;
 using System.Security.Principal;
 
@@ -19,11 +20,16 @@ namespace OtakKvm.Service;
 /// (<c>launcher-status.json</c>) while the pipe is down, and neither log
 /// templates nor that file contain secrets.</para>
 /// <para>A user who created a file or folder before the root was hardened
-/// still owns it, and an owner can always rewrite its DACL, so such entries
-/// (and any link) are moved aside (<c>*.untrusted</c>) instead of being
-/// loaded.</para>
+/// still owns it, and an owner can always rewrite its DACL. An entry owned
+/// by a member of the local Administrators group (a console run during
+/// development, a file an administrator copied in) is taken over instead:
+/// the process becomes its owner and its own rules are dropped, so it has
+/// only the root's. An administrator can change the folder anyway, so its
+/// content is no less trusted than the folder's. Entries owned by anyone
+/// else (and any link) are moved aside (<c>*.untrusted</c>) instead of
+/// being loaded.</para>
 /// </remarks>
-internal static class ProgramDataAcl
+internal static partial class ProgramDataAcl
 {
     private static readonly SecurityIdentifier LocalSystem = new(WellKnownSidType.LocalSystemSid, null);
     private static readonly SecurityIdentifier Administrators = new(WellKnownSidType.BuiltinAdministratorsSid, null);
@@ -61,19 +67,21 @@ internal static class ProgramDataAcl
         }
         catch (Exception ex) when (ex is UnauthorizedAccessException or IOException)
         {
-            return new SecureResult(ex, quarantined);
+            return new SecureResult(ex, quarantined, []);
         }
 
         rootInfo.Refresh();
         logInfo.Refresh();
         if (IsLink(rootInfo) || IsLink(logInfo))
         {
-            return new SecureResult(new IOException("A link replaced the data folder while it was being secured."), quarantined);
+            return new SecureResult(new IOException("A link replaced the data folder while it was being secured."), quarantined, []);
         }
 
         using var self = WindowsIdentity.GetCurrent();
         var current = self.User!;
-        Quarantine(rootInfo, logInfo, current, quarantined);
+        var administrators = LocalAdministratorMembers();
+        var reclaimed = new List<string>();
+        Quarantine(rootInfo, logInfo, current, administrators, quarantined, reclaimed);
 
         Exception? aclError = null;
         try
@@ -87,16 +95,23 @@ internal static class ProgramDataAcl
             aclError = ex;
         }
 
-        Quarantine(rootInfo, logInfo, current, quarantined);
-        return new SecureResult(aclError, quarantined);
+        Quarantine(rootInfo, logInfo, current, administrators, quarantined, reclaimed);
+        return new SecureResult(aclError, quarantined, reclaimed);
     }
 
     /// <summary>
     /// Renames links and entries owned by an untrusted account (a folder as
-    /// a whole) without entering them. <c>logs</c> is skipped: the Service
-    /// only writes there and nothing in it is loaded.
+    /// a whole) without entering them, and takes over entries an
+    /// administrator owns (<see cref="Classify"/>). <c>logs</c> is skipped:
+    /// the Service only writes there and nothing in it is loaded.
     /// </summary>
-    private static void Quarantine(DirectoryInfo root, DirectoryInfo logs, SecurityIdentifier current, List<string> quarantined)
+    private static void Quarantine(
+        DirectoryInfo root,
+        DirectoryInfo logs,
+        SecurityIdentifier current,
+        IReadOnlySet<SecurityIdentifier> administrators,
+        List<string> quarantined,
+        List<string> reclaimed)
     {
         var options = new EnumerationOptions { RecurseSubdirectories = false, IgnoreInaccessible = true, AttributesToSkip = 0 };
         var logPath = Path.TrimEndingDirectorySeparator(logs.FullName);
@@ -114,7 +129,14 @@ internal static class ProgramDataAcl
 
                 try
                 {
-                    if (IsLink(entry) || !IsTrustedOwner(OwnerOf(entry), current))
+                    var action = Classify(IsLink(entry), OwnerOf(entry), current, administrators);
+                    if (action == EntryAction.Reclaim)
+                    {
+                        Reclaim(entry, current);
+                        reclaimed.Add(Path.GetRelativePath(root.FullName, entry.FullName));
+                    }
+
+                    if (action == EntryAction.Quarantine)
                     {
                         var target = entry.FullName + "."
                             + DateTime.UtcNow.ToString("yyyyMMddHHmmss", System.Globalization.CultureInfo.InvariantCulture)
@@ -185,12 +207,137 @@ internal static class ProgramDataAcl
     }
 
     /// <summary>
-    /// Whether a file owned by <paramref name="owner"/> may be loaded by a
-    /// process running as <paramref name="currentUser"/>: SYSTEM,
+    /// Whether a file owned by <paramref name="owner"/> may be loaded as it
+    /// is by a process running as <paramref name="currentUser"/>: SYSTEM,
     /// Administrators, or the process's own account.
     /// </summary>
     public static bool IsTrustedOwner(SecurityIdentifier? owner, SecurityIdentifier currentUser) =>
         owner is not null && (owner == LocalSystem || owner == Administrators || owner == currentUser);
+
+    /// <summary>What <see cref="Secure"/> does with one entry under the root.</summary>
+    internal enum EntryAction
+    {
+        /// <summary>Owned by a trusted account (<see cref="IsTrustedOwner"/>): left as it is.</summary>
+        Keep,
+
+        /// <summary>Owned by a member of the local Administrators group: taken over (<see cref="Reclaim"/>) and loaded.</summary>
+        Reclaim,
+
+        /// <summary>A link, or owned by anyone else: renamed and not loaded.</summary>
+        Quarantine,
+    }
+
+    /// <summary>
+    /// The decision for an entry; <paramref name="administratorMembers"/> are
+    /// the direct members of the local Administrators group.
+    /// </summary>
+    internal static EntryAction Classify(
+        bool isLink,
+        SecurityIdentifier? owner,
+        SecurityIdentifier currentUser,
+        IReadOnlySet<SecurityIdentifier> administratorMembers)
+    {
+        if (isLink)
+        {
+            return EntryAction.Quarantine;
+        }
+
+        if (IsTrustedOwner(owner, currentUser))
+        {
+            return EntryAction.Keep;
+        }
+
+        return owner is not null && administratorMembers.Contains(owner) ? EntryAction.Reclaim : EntryAction.Quarantine;
+    }
+
+    /// <summary>
+    /// Makes <paramref name="owner"/> the owner of <paramref name="entry"/>
+    /// and drops its own access rules, so it keeps only what it inherits.
+    /// </summary>
+    internal static void Reclaim(FileSystemInfo entry, SecurityIdentifier owner)
+    {
+        switch (entry)
+        {
+            case DirectoryInfo directory:
+                var directorySecurity = new DirectorySecurity();
+                directorySecurity.SetOwner(owner);
+                directorySecurity.SetAccessRuleProtection(isProtected: false, preserveInheritance: false);
+                directory.SetAccessControl(directorySecurity);
+                break;
+            case FileInfo file:
+                var fileSecurity = new FileSecurity();
+                fileSecurity.SetOwner(owner);
+                fileSecurity.SetAccessRuleProtection(isProtected: false, preserveInheritance: false);
+                file.SetAccessControl(fileSecurity);
+                break;
+        }
+    }
+
+    /// <summary>
+    /// The direct members of the local Administrators group. Empty when the
+    /// group cannot be read, so its members' entries are then moved aside
+    /// like anyone else's. Members of a nested (domain) group are not listed.
+    /// </summary>
+    internal static IReadOnlySet<SecurityIdentifier> LocalAdministratorMembers()
+    {
+        var members = new HashSet<SecurityIdentifier>();
+        string groupName;
+        try
+        {
+            // The group's local name ("BUILTIN\Administrators" minus the domain), localized on some systems.
+            var account = Administrators.Translate(typeof(NTAccount)).Value;
+            groupName = account[(account.IndexOf('\\') + 1)..];
+        }
+        catch (SystemException)
+        {
+            return members;   // includes IdentityNotMappedException
+        }
+
+        var status = NetLocalGroupGetMembers(
+            null, groupName, 0, out var buffer, MaxPreferredLength, out var read, out _, IntPtr.Zero);
+        try
+        {
+            if (status != 0)
+            {
+                return members;
+            }
+
+            // LOCALGROUP_MEMBERS_INFO_0 is a single PSID.
+            for (var i = 0; i < read; i++)
+            {
+                var sid = Marshal.ReadIntPtr(buffer, i * IntPtr.Size);
+                if (sid != IntPtr.Zero)
+                {
+                    members.Add(new SecurityIdentifier(sid));
+                }
+            }
+
+            return members;
+        }
+        finally
+        {
+            if (buffer != IntPtr.Zero)
+            {
+                _ = NetApiBufferFree(buffer);
+            }
+        }
+    }
+
+    private const int MaxPreferredLength = -1;
+
+    [LibraryImport("netapi32.dll", StringMarshalling = StringMarshalling.Utf16)]
+    private static partial int NetLocalGroupGetMembers(
+        string? serverName,
+        string groupName,
+        int level,
+        out IntPtr buffer,
+        int preferredMaxLength,
+        out int entriesRead,
+        out int totalEntries,
+        IntPtr resumeHandle);
+
+    [LibraryImport("netapi32.dll")]
+    private static partial int NetApiBufferFree(IntPtr buffer);
 
     /// <summary>The protected root DACL.</summary>
     internal static DirectorySecurity CreateRootSecurity(SecurityIdentifier current)
@@ -229,4 +376,5 @@ internal static class ProgramDataAcl
 /// <summary>What <see cref="ProgramDataAcl.Secure"/> did.</summary>
 /// <param name="AclError">Why the DACL could not be applied, or null.</param>
 /// <param name="Quarantined">Entries (relative to the root) moved aside because they are links or another user owns them.</param>
-internal sealed record SecureResult(Exception? AclError, IReadOnlyList<string> Quarantined);
+/// <param name="Reclaimed">Entries (relative to the root) an administrator owned, now owned by the process with the root's rules.</param>
+internal sealed record SecureResult(Exception? AclError, IReadOnlyList<string> Quarantined, IReadOnlyList<string> Reclaimed);
