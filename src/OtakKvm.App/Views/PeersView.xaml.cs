@@ -6,9 +6,33 @@ namespace OtakKvm.App.Views;
 
 public partial class PeersView : Page
 {
+    private bool _wheelHooked;
+
     public PeersView()
     {
         InitializeComponent();
+    }
+
+    private void OnLoaded(object sender, RoutedEventArgs e)
+    {
+        if (!_wheelHooked && Content is ScrollViewer sv)
+        {
+            WheelScrollHelper.Attach(sv);
+            _wheelHooked = true;
+        }
+
+        if (DataContext is IAutoRefreshable r)
+        {
+            r.StartAutoRefresh();
+        }
+    }
+
+    private void OnUnloaded(object sender, RoutedEventArgs e)
+    {
+        if (DataContext is IAutoRefreshable r)
+        {
+            r.StopAutoRefresh();
+        }
     }
 
     private void FileDropZone_DragOver(object sender, DragEventArgs e)
@@ -27,7 +51,11 @@ public partial class PeersView : Page
             return;
         }
 
-        var paths = (string[])e.Data.GetData(DataFormats.FileDrop);
+        if (e.Data.GetData(DataFormats.FileDrop) is not string[] paths)
+        {
+            return;
+        }
+
         await vm.UploadFilesAsync(paths);
     }
 }

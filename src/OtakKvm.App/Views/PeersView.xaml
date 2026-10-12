@@ -4,152 +4,471 @@
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
     xmlns:ui="http://schemas.lepo.co/wpfui/2022/xaml"
     xmlns:vm="clr-namespace:OtakKvm.App.ViewModels"
-    Title="ピア">
+    Title="ペアリング"
+    ScrollViewer.CanContentScroll="False"
+    Foreground="{DynamicResource TextFillColorPrimaryBrush}"
+    Loaded="OnLoaded"
+    Unloaded="OnUnloaded">
     <Page.DataContext>
         <vm:PeersViewModel />
     </Page.DataContext>
-    <ScrollViewer Padding="24">
-        <StackPanel Orientation="Vertical">
-            <ui:TextBlock
-                FontTypography="TitleLarge"
-                Foreground="{DynamicResource TextFillColorPrimaryBrush}"
-                Text="ピア" />
-            <ui:TextBlock
-                Margin="0,4,0,24"
-                Appearance="Secondary"
-                Text="otak-kvm 他ホストとのペアリングと接続状態。" />
+    <ScrollViewer Padding="24" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+        <StackPanel>
 
-            <ui:CardExpander IsExpanded="True" Margin="0,0,0,12">
-                <ui:CardExpander.Header>
-                    <StackPanel>
-                        <ui:TextBlock FontTypography="BodyStrong" Text="招待 (PIN を表示)" />
-                        <ui:TextBlock Appearance="Secondary" Text="相手に PIN を伝えて Join してもらう" />
-                    </StackPanel>
-                </ui:CardExpander.Header>
+            <!-- The Service could not be read: nothing below is current. -->
+            <StackPanel
+                Margin="0,0,0,16"
+                Visibility="{Binding HasRefreshError, Converter={StaticResource BooleanToVisibilityConverter}}">
+                <ui:InfoBar
+                    IsClosable="False"
+                    IsOpen="{Binding HasRefreshError, Mode=OneWay}"
+                    Severity="Error"
+                    Title="{Binding RefreshErrorTitle}"
+                    Message="{Binding RefreshError}" />
+                <ui:Button
+                    Margin="0,8,0,0"
+                    Appearance="Primary"
+                    Command="{Binding RefreshPeersCommand}"
+                    Content="再試行"
+                    Icon="{ui:SymbolIcon ArrowSync24}" />
+            </StackPanel>
+
+            <!-- Invite: this PC mints a PIN, the other PC types it in -->
+            <ui:TextBlock
+                Margin="4,0,0,8"
+                FontTypography="BodyStrong"
+                Text="この PC に招待する（PIN を発行）" />
+
+            <ui:Card Margin="0,0,0,16" Padding="20">
                 <StackPanel>
-                    <StackPanel Orientation="Horizontal">
+                    <ui:TextBlock Appearance="Tertiary" FontTypography="Caption" Text="この PC の名前" />
+                    <ui:TextBlock FontTypography="TitleLarge" Text="{Binding SelfName}" />
+
+                    <ui:TextBlock
+                        Margin="0,12,0,0"
+                        Appearance="Secondary"
+                        FontSize="12"
+                        TextWrapping="Wrap"
+                        Text="相手の PC の「ほかの PC に参加する」に、次のアドレスと、下で発行する PIN を入力してもらいます。" />
+
+                    <ui:TextBlock
+                        Margin="0,12,0,4"
+                        Appearance="Tertiary"
+                        FontTypography="Caption"
+                        Text="この PC のアドレス" />
+                    <ItemsControl ItemsSource="{Binding LanAddresses}">
+                        <ItemsControl.ItemTemplate>
+                            <DataTemplate>
+                                <StackPanel Orientation="Horizontal" Margin="0,0,0,4">
+                                    <ui:TextBlock
+                                        VerticalAlignment="Center"
+                                        FontFamily="Consolas"
+                                        FontSize="16"
+                                        Text="{Binding}" />
+                                    <ui:Button
+                                        Margin="12,0,0,0"
+                                        Appearance="Secondary"
+                                        AutomationProperties.Name="アドレスをコピー"
+                                        Command="{Binding DataContext.CopyAddressCommand, RelativeSource={RelativeSource AncestorType=ItemsControl}}"
+                                        CommandParameter="{Binding}"
+                                        Icon="{ui:SymbolIcon Copy24}"
+                                        ToolTip="アドレスをコピー" />
+                                </StackPanel>
+                            </DataTemplate>
+                        </ItemsControl.ItemTemplate>
+                    </ItemsControl>
+                    <ui:TextBlock
+                        Appearance="Secondary"
+                        FontSize="12"
+                        TextWrapping="Wrap"
+                        Text="{Binding LanAddressNote}"
+                        Visibility="{Binding HasLanAddressNote, Converter={StaticResource BooleanToVisibilityConverter}}" />
+                    <ui:TextBlock
+                        Margin="0,2,0,0"
+                        Foreground="{x:Static vm:PeerStatePresentation.OkBrush}"
+                        FontSize="12"
+                        Text="{Binding CopyStatus}" />
+
+                    <StackPanel Margin="0,8,0,0">
+                        <ui:TextBlock Appearance="Secondary" FontSize="12" Text="{Binding NativePortText}" />
+                        <ui:TextBlock Appearance="Secondary" FontSize="12" Text="{Binding LegacyPortText}" />
+                    </StackPanel>
+
+                    <StackPanel Margin="0,16,0,0" Orientation="Horizontal">
                         <ui:Button
+                            Appearance="Primary"
                             Command="{Binding BeginInviteCommand}"
                             Content="PIN を発行"
                             Icon="{ui:SymbolIcon Key24}" />
-                        <ui:TextBlock
-                            Margin="16,0,0,0"
-                            Text="{Binding InvitePin}"
-                            FontFamily="Consolas"
-                            FontSize="24"
-                            VerticalAlignment="Center" />
-                        <ui:TextBlock
-                            Margin="16,0,0,0"
-                            Text="{Binding InviteExpiry}"
-                            Appearance="Secondary"
-                            VerticalAlignment="Center" />
-                    </StackPanel>
-                </StackPanel>
-            </ui:CardExpander>
-
-            <ui:CardExpander IsExpanded="True" Margin="0,0,0,12">
-                <ui:CardExpander.Header>
-                    <StackPanel>
-                        <ui:TextBlock FontTypography="BodyStrong" Text="参加 (PIN を入力)" />
-                        <ui:TextBlock Appearance="Secondary" Text="相手の IP と PIN を入れてペアリング" />
-                    </StackPanel>
-                </ui:CardExpander.Header>
-                <StackPanel>
-                    <StackPanel Orientation="Horizontal" Margin="0,0,0,8">
-                        <ui:TextBox
-                            Width="200"
-                            PlaceholderText="相手ホスト (IP)"
-                            Text="{Binding JoinHost, UpdateSourceTrigger=PropertyChanged}" />
-                        <ui:TextBox
-                            Width="80"
-                            Margin="8,0,0,0"
-                            PlaceholderText="port"
-                            Text="{Binding JoinPort, UpdateSourceTrigger=PropertyChanged}" />
-                        <ui:TextBox
-                            Width="120"
-                            Margin="8,0,0,0"
-                            PlaceholderText="6 桁 PIN"
-                            Text="{Binding JoinPin, UpdateSourceTrigger=PropertyChanged}" />
                         <ui:Button
                             Margin="8,0,0,0"
+                            Command="{Binding CancelInviteCommand}"
+                            Content="PIN を取り消す"
+                            Icon="{ui:SymbolIcon Dismiss24}"
+                            Visibility="{Binding HasInvite, Converter={StaticResource BooleanToVisibilityConverter}}" />
+                    </StackPanel>
+
+                    <ui:TextBlock
+                        Margin="0,8,0,0"
+                        Appearance="Secondary"
+                        Text="PIN を発行しています…"
+                        Visibility="{Binding IsInviting, Converter={StaticResource BooleanToVisibilityConverter}}" />
+
+                    <Border
+                        Margin="0,12,0,0"
+                        Padding="16,10"
+                        HorizontalAlignment="Left"
+                        CornerRadius="6"
+                        Background="{DynamicResource ControlFillColorDefaultBrush}"
+                        Visibility="{Binding HasInvite, Converter={StaticResource BooleanToVisibilityConverter}}">
+                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                            <ui:TextBlock
+                                AutomationProperties.Name="招待用の PIN"
+                                FontFamily="Consolas"
+                                FontSize="28"
+                                FontWeight="Bold"
+                                Text="{Binding InvitePin}" />
+                            <ui:TextBlock
+                                Margin="24,0,0,0"
+                                VerticalAlignment="Center"
+                                Appearance="Secondary"
+                                Text="{Binding InviteExpiry}" />
+                        </StackPanel>
+                    </Border>
+
+                    <ui:TextBlock
+                        Margin="0,12,0,0"
+                        Foreground="{x:Static vm:PeerStatePresentation.WarningBrush}"
+                        TextWrapping="Wrap"
+                        Text="{x:Static vm:PeersViewModel.InviteExpiredMessage}"
+                        Visibility="{Binding PinExpired, Converter={StaticResource BooleanToVisibilityConverter}}" />
+
+                    <ui:InfoBar
+                        Margin="0,12,0,0"
+                        IsClosable="True"
+                        IsOpen="{Binding InviteNotice.IsOpen, Mode=TwoWay}"
+                        Severity="{Binding InviteNotice.Severity}"
+                        Message="{Binding InviteNotice.Text}" />
+                </StackPanel>
+            </ui:Card>
+
+            <!-- Join: type the other PC's address and the PIN it shows -->
+            <ui:TextBlock
+                Margin="4,8,0,8"
+                FontTypography="BodyStrong"
+                Text="ほかの PC に参加する" />
+
+            <ui:Card Margin="0,0,0,16" Padding="16">
+                <StackPanel>
+                    <ui:TextBlock
+                        Appearance="Secondary"
+                        FontSize="12"
+                        TextWrapping="Wrap"
+                        Text="相手の PC で「PIN を発行」を押し、表示されたアドレスと 6 桁の PIN を入力してください。otak-kvm (QUIC) で相手の UDP 15201 に接続します。" />
+
+                    <Grid Margin="0,12,0,0">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="90" />
+                            <ColumnDefinition Width="130" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="Auto" />
+                        </Grid.RowDefinitions>
+
+                        <ui:TextBlock Grid.Row="0" Grid.Column="0" Appearance="Secondary" FontSize="12" Text="相手の PC のアドレス" />
+                        <ui:TextBlock Grid.Row="0" Grid.Column="1" Margin="8,0,0,0" Appearance="Secondary" FontSize="12" Text="ポート" />
+                        <ui:TextBlock Grid.Row="0" Grid.Column="2" Margin="8,0,0,0" Appearance="Secondary" FontSize="12" Text="PIN（6 桁）" />
+
+                        <ui:TextBox
+                            Grid.Row="1"
+                            Grid.Column="0"
+                            Margin="0,4,0,0"
+                            AutomationProperties.Name="相手の PC のアドレス"
+                            PlaceholderText="例: 192.168.1.20"
+                            Text="{Binding JoinHost, UpdateSourceTrigger=PropertyChanged}">
+                            <ui:TextBox.InputBindings>
+                                <KeyBinding Key="Return" Command="{Binding JoinCommand}" />
+                            </ui:TextBox.InputBindings>
+                        </ui:TextBox>
+                        <ui:TextBox
+                            Grid.Row="1"
+                            Grid.Column="1"
+                            Margin="8,4,0,0"
+                            AutomationProperties.Name="相手のポート番号"
+                            Text="{Binding JoinPort, UpdateSourceTrigger=PropertyChanged}">
+                            <ui:TextBox.InputBindings>
+                                <KeyBinding Key="Return" Command="{Binding JoinCommand}" />
+                            </ui:TextBox.InputBindings>
+                        </ui:TextBox>
+                        <ui:TextBox
+                            Grid.Row="1"
+                            Grid.Column="2"
+                            Margin="8,4,0,0"
+                            AutomationProperties.Name="相手の PC に表示されている PIN"
+                            PlaceholderText="123456"
+                            Text="{Binding JoinPin, UpdateSourceTrigger=PropertyChanged}">
+                            <ui:TextBox.InputBindings>
+                                <KeyBinding Key="Return" Command="{Binding JoinCommand}" />
+                            </ui:TextBox.InputBindings>
+                        </ui:TextBox>
+                        <ui:Button
+                            Grid.Row="1"
+                            Grid.Column="3"
+                            Margin="8,4,0,0"
+                            Appearance="Primary"
                             Command="{Binding JoinCommand}"
                             Content="参加"
                             Icon="{ui:SymbolIcon PlugConnected24}" />
-                    </StackPanel>
-                    <ui:TextBlock
-                        Text="{Binding JoinResult}"
-                        Appearance="Secondary"
-                        TextWrapping="Wrap" />
-                </StackPanel>
-            </ui:CardExpander>
 
-            <ui:Card Margin="0,0,0,12">
+                        <ui:TextBlock
+                            Grid.Row="2"
+                            Grid.Column="0"
+                            Margin="0,4,0,0"
+                            FontSize="12"
+                            Foreground="{x:Static vm:PeerStatePresentation.ErrorBrush}"
+                            TextWrapping="Wrap"
+                            Text="{Binding JoinHostError}"
+                            Visibility="{Binding HasJoinHostError, Converter={StaticResource BooleanToVisibilityConverter}}" />
+                        <ui:TextBlock
+                            Grid.Row="2"
+                            Grid.Column="1"
+                            Margin="8,4,0,0"
+                            FontSize="12"
+                            Foreground="{x:Static vm:PeerStatePresentation.ErrorBrush}"
+                            TextWrapping="Wrap"
+                            Text="{Binding JoinPortError}"
+                            Visibility="{Binding HasJoinPortError, Converter={StaticResource BooleanToVisibilityConverter}}" />
+                        <ui:TextBlock
+                            Grid.Row="2"
+                            Grid.Column="2"
+                            Margin="8,4,0,0"
+                            FontSize="12"
+                            Foreground="{x:Static vm:PeerStatePresentation.ErrorBrush}"
+                            TextWrapping="Wrap"
+                            Text="{Binding JoinPinError}"
+                            Visibility="{Binding HasJoinPinError, Converter={StaticResource BooleanToVisibilityConverter}}" />
+                    </Grid>
+
+                    <ProgressBar
+                        Margin="0,12,0,0"
+                        IsIndeterminate="True"
+                        Visibility="{Binding IsJoining, Converter={StaticResource BooleanToVisibilityConverter}}" />
+
+                    <ui:InfoBar
+                        Margin="0,12,0,0"
+                        IsClosable="True"
+                        IsOpen="{Binding JoinNotice.IsOpen, Mode=TwoWay}"
+                        Severity="{Binding JoinNotice.Severity}"
+                        Message="{Binding JoinNotice.Text}" />
+                </StackPanel>
+            </ui:Card>
+
+            <!-- Attached PCs (live link state) -->
+            <ui:TextBlock
+                Margin="4,8,0,8"
+                FontTypography="BodyStrong"
+                Text="接続中の PC" />
+
+            <ui:Card Margin="0,0,0,16" Padding="0">
                 <StackPanel>
-                    <ui:TextBlock FontTypography="BodyStrong" Margin="0,0,0,8" Text="ファイル転送 (D&amp;D)" />
-                    <StackPanel Orientation="Horizontal" Margin="0,0,0,8">
-                        <ui:TextBlock Width="60" VerticalAlignment="Center" Text="宛先" />
+                    <ItemsControl ItemsSource="{Binding ConnectedPeers}">
+                        <ItemsControl.ItemTemplate>
+                            <DataTemplate>
+                                <Grid Margin="16,10,16,10">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="Auto" />
+                                        <ColumnDefinition Width="*" />
+                                    </Grid.ColumnDefinitions>
+
+                                    <Ellipse
+                                        Grid.Column="0"
+                                        Width="10"
+                                        Height="10"
+                                        VerticalAlignment="Center"
+                                        Fill="{Binding StateBrush}" />
+
+                                    <StackPanel Grid.Column="1" Margin="14,0,0,0">
+                                        <StackPanel Orientation="Horizontal">
+                                            <ui:TextBlock FontTypography="BodyStrong" Text="{Binding Name}" />
+                                            <ui:TextBlock
+                                                Margin="10,0,0,0"
+                                                VerticalAlignment="Center"
+                                                FontSize="12"
+                                                Foreground="{Binding StateBrush}"
+                                                Text="{Binding StateLabel}" />
+                                        </StackPanel>
+                                        <ui:TextBlock
+                                            Margin="0,2,0,0"
+                                            Appearance="Tertiary"
+                                            FontSize="11"
+                                            Text="{Binding KindLabel}" />
+                                    </StackPanel>
+                                </Grid>
+                            </DataTemplate>
+                        </ItemsControl.ItemTemplate>
+                    </ItemsControl>
+                    <ui:TextBlock
+                        Margin="16,12"
+                        Appearance="Secondary"
+                        Text="接続中の PC はありません。"
+                        Visibility="{Binding ShowNoConnected, Converter={StaticResource BooleanToVisibilityConverter}}" />
+                </StackPanel>
+            </ui:Card>
+
+            <!-- Paired PCs (stored pairings) -->
+            <StackPanel Orientation="Horizontal" Margin="4,8,0,8">
+                <ui:TextBlock
+                    VerticalAlignment="Center"
+                    FontTypography="BodyStrong"
+                    Text="ペアリング済みの PC" />
+                <Border
+                    Margin="8,0,0,0"
+                    Padding="6,1"
+                    CornerRadius="8"
+                    Background="{DynamicResource ControlFillColorDefaultBrush}"
+                    VerticalAlignment="Center">
+                    <ui:TextBlock Appearance="Secondary" FontSize="11" Text="{Binding PairedCount}" />
+                </Border>
+                <ui:Button
+                    Margin="16,0,0,0"
+                    Appearance="Secondary"
+                    AutomationProperties.Name="今すぐ再読み込み"
+                    Command="{Binding RefreshPeersCommand}"
+                    Icon="{ui:SymbolIcon ArrowSync24}"
+                    ToolTip="今すぐ再読み込み" />
+            </StackPanel>
+
+            <ui:InfoBar
+                Margin="0,0,0,8"
+                IsClosable="True"
+                IsOpen="{Binding PairedNotice.IsOpen, Mode=TwoWay}"
+                Severity="{Binding PairedNotice.Severity}"
+                Message="{Binding PairedNotice.Text}" />
+
+            <ui:Card Margin="0,0,0,16" Padding="0">
+                <StackPanel>
+                    <ItemsControl ItemsSource="{Binding PairedPeers}">
+                        <ItemsControl.ItemTemplate>
+                            <DataTemplate>
+                                <Grid Margin="16,10,16,10">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="Auto" />
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+
+                                    <Ellipse
+                                        Grid.Column="0"
+                                        Width="10"
+                                        Height="10"
+                                        VerticalAlignment="Center"
+                                        Fill="{Binding StateBrush}" />
+
+                                    <StackPanel Grid.Column="1" Margin="14,0,0,0">
+                                        <StackPanel Orientation="Horizontal">
+                                            <ui:TextBlock FontTypography="BodyStrong" Text="{Binding Name}" />
+                                            <ui:TextBlock
+                                                Margin="10,0,0,0"
+                                                VerticalAlignment="Center"
+                                                FontSize="12"
+                                                Foreground="{Binding StateBrush}"
+                                                Text="{Binding StateLabel}" />
+                                        </StackPanel>
+                                        <StackPanel Orientation="Horizontal" Margin="0,2,0,0">
+                                            <ui:TextBlock
+                                                Appearance="Tertiary"
+                                                FontFamily="Consolas"
+                                                FontSize="11"
+                                                Text="{Binding IdHex}" />
+                                            <ui:TextBlock
+                                                Margin="12,0,0,0"
+                                                Appearance="Tertiary"
+                                                FontFamily="Consolas"
+                                                FontSize="11"
+                                                Text="{Binding FingerprintShort}"
+                                                ToolTip="{Binding FingerprintHex}" />
+                                            <ui:TextBlock
+                                                Margin="12,0,0,0"
+                                                Appearance="Tertiary"
+                                                FontSize="11"
+                                                Text="{Binding PairedAt, StringFormat='ペアリング日: {0}'}" />
+                                        </StackPanel>
+                                    </StackPanel>
+
+                                    <ui:Button
+                                        Grid.Column="2"
+                                        Margin="8,0,0,0"
+                                        Appearance="Secondary"
+                                        AutomationProperties.Name="{Binding RemoveLabel}"
+                                        Command="{Binding DataContext.RemovePeerCommand, RelativeSource={RelativeSource AncestorType=ItemsControl}}"
+                                        CommandParameter="{Binding}"
+                                        Icon="{ui:SymbolIcon Delete24}"
+                                        ToolTip="{Binding RemoveLabel}" />
+                                </Grid>
+                            </DataTemplate>
+                        </ItemsControl.ItemTemplate>
+                    </ItemsControl>
+                    <ui:TextBlock
+                        Margin="16,12"
+                        Appearance="Secondary"
+                        TextWrapping="Wrap"
+                        Text="ペアリング済みの PC はありません。上の「この PC に招待する」か「ほかの PC に参加する」で追加できます。"
+                        Visibility="{Binding ShowNoPaired, Converter={StaticResource BooleanToVisibilityConverter}}" />
+                </StackPanel>
+            </ui:Card>
+
+            <!-- File transfer (MWB-compatible clipboard channel) -->
+            <ui:TextBlock
+                Margin="4,8,0,8"
+                FontTypography="BodyStrong"
+                Text="ファイルを送る（ドラッグ＆ドロップ）" />
+
+            <ui:Card Padding="16">
+                <StackPanel>
+                    <ui:TextBlock
+                        Appearance="Secondary"
+                        FontSize="12"
+                        TextWrapping="Wrap"
+                        Text="MWB 互換 (TCP 15100) で受信できる PC に、ファイルを送ります。" />
+                    <StackPanel Orientation="Horizontal" Margin="0,10,0,10">
+                        <ui:TextBlock VerticalAlignment="Center" Text="送信先" />
                         <ui:TextBox
-                            Width="220"
-                            PlaceholderText="host / IP"
+                            Width="240"
+                            Margin="12,0,0,0"
+                            AutomationProperties.Name="送信先の PC のアドレス"
+                            PlaceholderText="例: 192.168.1.20"
                             Text="{Binding FileTargetHost, UpdateSourceTrigger=PropertyChanged}" />
                     </StackPanel>
                     <Border
                         x:Name="FileDropZone"
                         Height="80"
                         AllowDrop="True"
+                        AutomationProperties.Name="ファイルのドロップ領域"
                         BorderBrush="{DynamicResource ControlStrokeColorDefaultBrush}"
                         BorderThickness="1"
-                        CornerRadius="4"
+                        CornerRadius="6"
                         Background="{DynamicResource ControlFillColorDefaultBrush}"
                         DragOver="FileDropZone_DragOver"
                         Drop="FileDropZone_Drop">
                         <ui:TextBlock
                             HorizontalAlignment="Center"
                             VerticalAlignment="Center"
-                            Text="{Binding FileDropStatus, FallbackValue='ファイルをここへドロップ'}" />
+                            Appearance="Secondary"
+                            Text="{Binding FileDropStatus}" />
                     </Border>
+                    <ui:InfoBar
+                        Margin="0,12,0,0"
+                        IsClosable="True"
+                        IsOpen="{Binding FileNotice.IsOpen, Mode=TwoWay}"
+                        Severity="{Binding FileNotice.Severity}"
+                        Message="{Binding FileNotice.Text}" />
                 </StackPanel>
             </ui:Card>
 
-            <ui:Card Margin="0,0,0,12">
-                <StackPanel>
-                    <StackPanel Orientation="Horizontal" Margin="0,0,0,8">
-                        <ui:TextBlock FontTypography="BodyStrong" Text="ペア済みピア" />
-                        <ui:Button
-                            Margin="16,0,0,0"
-                            Command="{Binding RefreshPeersCommand}"
-                            Content="再読込"
-                            Appearance="Secondary"
-                            Icon="{ui:SymbolIcon ArrowSync24}" />
-                    </StackPanel>
-                    <ListBox ItemsSource="{Binding Peers}" BorderThickness="0">
-                        <ListBox.ItemTemplate>
-                            <DataTemplate>
-                                <StackPanel Orientation="Horizontal" Margin="0,4,0,4">
-                                    <ui:TextBlock
-                                        FontFamily="Consolas"
-                                        FontSize="13"
-                                        Width="110"
-                                        Text="{Binding IdHex}" />
-                                    <ui:TextBlock Width="200" Text="{Binding Name}" />
-                                    <ui:TextBlock
-                                        FontFamily="Consolas"
-                                        FontSize="11"
-                                        Appearance="Secondary"
-                                        Text="{Binding FingerprintShort}" />
-                                    <ui:Button
-                                        Margin="8,0,0,0"
-                                        Appearance="Secondary"
-                                        Command="{Binding DataContext.RemovePeerCommand, RelativeSource={RelativeSource AncestorType=ListBox}}"
-                                        CommandParameter="{Binding}"
-                                        Content="削除"
-                                        Icon="{ui:SymbolIcon Delete24}" />
-                                </StackPanel>
-                            </DataTemplate>
-                        </ListBox.ItemTemplate>
-                    </ListBox>
-                </StackPanel>
-            </ui:Card>
         </StackPanel>
     </ScrollViewer>
 </Page>

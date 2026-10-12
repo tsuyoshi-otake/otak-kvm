@@ -4,48 +4,76 @@
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
     xmlns:ui="http://schemas.lepo.co/wpfui/2022/xaml"
     xmlns:vm="clr-namespace:OtakKvm.App.ViewModels"
-    Title="ホットキー">
+    Title="ホットキー"
+    ScrollViewer.CanContentScroll="False"
+    Foreground="{DynamicResource TextFillColorPrimaryBrush}"
+    Loaded="OnLoaded">
     <Page.DataContext>
         <vm:HotkeysViewModel />
     </Page.DataContext>
-    <ScrollViewer Padding="24">
+    <ScrollViewer Padding="24" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
         <StackPanel>
             <ui:TextBlock
-                FontTypography="TitleLarge"
-                Foreground="{DynamicResource TextFillColorPrimaryBrush}"
-                Text="ホットキー" />
-            <ui:TextBlock
-                Margin="0,4,0,16"
+                Margin="0,0,0,16"
                 Appearance="Secondary"
-                Text="otak-kvm の全ホットキー一覧。カスタマイズは将来バージョンで対応予定。" />
+                Text="{Binding Note}"
+                TextWrapping="Wrap" />
 
             <ui:Card>
-                <ItemsControl ItemsSource="{Binding Bindings}">
-                    <ItemsControl.ItemTemplate>
-                        <DataTemplate>
-                            <Grid Margin="0,4,0,4">
-                                <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="180" />
-                                    <ColumnDefinition Width="180" />
-                                    <ColumnDefinition Width="*" />
-                                </Grid.ColumnDefinitions>
-                                <ui:TextBlock
-                                    Grid.Column="0"
-                                    FontFamily="Consolas"
-                                    Text="{Binding Keys}" />
-                                <ui:TextBlock
-                                    Grid.Column="1"
-                                    FontTypography="BodyStrong"
-                                    Text="{Binding Action}" />
-                                <ui:TextBlock
-                                    Grid.Column="2"
-                                    Appearance="Secondary"
-                                    TextWrapping="Wrap"
-                                    Text="{Binding Description}" />
-                            </Grid>
-                        </DataTemplate>
-                    </ItemsControl.ItemTemplate>
-                </ItemsControl>
+                <StackPanel>
+                    <Grid Margin="0,0,0,8">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="210" />
+                            <ColumnDefinition Width="150" />
+                        </Grid.ColumnDefinitions>
+                        <ui:TextBlock
+                            Grid.Column="0"
+                            Appearance="Tertiary"
+                            FontTypography="Caption"
+                            Text="操作" />
+                        <ui:TextBlock
+                            Grid.Column="1"
+                            Appearance="Tertiary"
+                            FontTypography="Caption"
+                            Text="キー" />
+                        <ui:TextBlock
+                            Grid.Column="2"
+                            Appearance="Tertiary"
+                            FontTypography="Caption"
+                            Text="ログ上の名前" />
+                    </Grid>
+
+                    <ItemsControl ItemsSource="{Binding Bindings}">
+                        <ItemsControl.ItemTemplate>
+                            <DataTemplate>
+                                <Grid Margin="0,4,0,4">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="210" />
+                                        <ColumnDefinition Width="150" />
+                                    </Grid.ColumnDefinitions>
+                                    <ui:TextBlock
+                                        Grid.Column="0"
+                                        Margin="0,0,12,0"
+                                        FontTypography="BodyStrong"
+                                        Text="{Binding Description}"
+                                        TextWrapping="Wrap" />
+                                    <ui:TextBlock
+                                        Grid.Column="1"
+                                        FontFamily="Consolas"
+                                        Text="{Binding Keys}" />
+                                    <ui:TextBlock
+                                        Grid.Column="2"
+                                        Appearance="Tertiary"
+                                        FontFamily="Consolas"
+                                        FontSize="11"
+                                        Text="{Binding Action}" />
+                                </Grid>
+                            </DataTemplate>
+                        </ItemsControl.ItemTemplate>
+                    </ItemsControl>
+                </StackPanel>
             </ui:Card>
         </StackPanel>
     </ScrollViewer>

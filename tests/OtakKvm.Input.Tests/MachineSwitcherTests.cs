@@ -138,4 +138,236 @@ public sealed class MachineSwitcherTests
         // EntryY should be ~half (540/1080 ≈ 32767)
         Assert.InRange(focus.EntryY, 32000, 33500);
     }
+
+    private static readonly MachineId PeerFarRight = new(0x44444444u);
+    private static readonly ScreenConfiguration Screen1080 = new(0, 0, 1920, 1080);
+
+    private static EdgeHitInfo RightEdgeHit() =>
+        new(MachineMatrix.Direction.Right, PixelX: 1919, PixelY: 540, Screen: Screen1080);
+
+    private static MachineMatrix BuildRow() => BuildMatrix().WithSlot(2, 0, PeerFarRight);
+
+    [Fact]
+    public void OnEdgeHit_UnreachableNeighbour_IsRefused()
+    {
+        var ownership = new CursorOwnership(SelfId);
+        var sent = new List<MachineFocusEvent>();
+        var matrix = BuildMatrix();
+        var switcher = new MachineSwitcher(
+            ownership, () => matrix, sent.Add, _ => { }, isReachable: _ => false);
+
+        switcher.OnEdgeHit(RightEdgeHit()).ShouldBeFalse();
+
+        ownership.ActiveMachine.ShouldBe(SelfId);
+        sent.ShouldBeEmpty();
+    }
+
+    [Fact]
+    public void SwitchToIndex_UnreachablePeer_IsRefusedButSelfStillWorks()
+    {
+        var ownership = new CursorOwnership(SelfId);
+        var matrix = BuildMatrix();
+        var reachable = new HashSet<MachineId> { PeerRight };
+        var switcher = new MachineSwitcher(
+            ownership, () => matrix, _ => { }, _ => { }, isReachable: reachable.Contains);
+
+        switcher.SwitchToIndex(2).ShouldBeFalse(); // PeerBelow: no session
+        ownership.ActiveMachine.ShouldBe(SelfId);
+
+        switcher.SwitchToIndex(1).ShouldBeTrue();  // PeerRight: live
+        switcher.SwitchToIndex(0).ShouldBeTrue();  // self: always allowed
+        ownership.ActiveMachine.ShouldBe(SelfId);
+    }
+
+    [Fact]
+    public void SessionDroppingBetweenCheckAndSwitch_EndsBackOnLocal()
+    {
+        // Reachable for the edge walk and at the gate, gone by the
+        // post-commit re-check: the PeerDetached handler already ran
+        // against the old owner, so the switcher itself must bring control
+        // home.
+        var ownership = new CursorOwnership(SelfId);
+        var matrix = BuildMatrix();
+        var checks = 0;
+        var switcher = new MachineSwitcher(
+            ownership, () => matrix, _ => { }, _ => { }, isReachable: _ => ++checks <= 2);
+
+        switcher.OnEdgeHit(RightEdgeHit()).ShouldBeFalse();
+
+        ownership.ActiveMachine.ShouldBe(SelfId);
+        checks.ShouldBe(3);
+    }
+
+    [Fact]
+    public void OnEdgeHit_RaisesRemoteEnteredWithEntryPoint()
+    {
+        var ownership = new CursorOwnership(SelfId);
+        var matrix = BuildMatrix();
+        var switcher = new MachineSwitcher(ownership, () => matrix, _ => { }, _ => { });
+        var entered = new List<(MachineId Id, (int X, int Y) Entry)>();
+        switcher.RemoteEntered += (id, entry) => entered.Add((id, entry));
+
+        switcher.OnEdgeHit(RightEdgeHit());
+
+        var (id, entry) = entered.ShouldHaveSingleItem();
+        id.ShouldBe(PeerRight);
+        entry.X.ShouldBe(500);
+        entry.Y.ShouldBeInRange(32000, 33500);
+    }
+
+    [Fact]
+    public void OnRemoteEdgeHit_TowardSelf_ReturnsLocalOntoFacingEdge()
+    {
+        var ownership = new CursorOwnership(SelfId);
+        var matrix = BuildMatrix();
+        var parked = new List<(int x, int y)>();
+        var switcher = new MachineSwitcher(
+            ownership, () => matrix, _ => { }, parked.Add, screenProvider: () => Screen1080);
+        switcher.OnEdgeHit(RightEdgeHit());
+        parked.Clear();
+
+        // PeerRight sits right of self: leaving it to the left comes home
+        // through self's right edge, at the same relative height.
+        switcher.OnRemoteEdgeHit(MachineMatrix.Direction.Left, perpendicular: 65535 / 4).ShouldBeTrue();
+
+        ownership.ActiveMachine.ShouldBe(SelfId);
+        var (x, y) = parked.ShouldHaveSingleItem();
+        x.ShouldBe(1919 - MachineSwitcher.LocalEntryInsetPx);
+        y.ShouldBeInRange(268, 271);
+    }
+
+    [Fact]
+    public void OnRemoteEdgeHit_TowardSelf_ReturnsLocal_WhenReachabilityKnowsOnlyPeers()
+    {
+        // The service asks the router, which has sessions for peers only, so
+        // this machine is never "reachable"; the edge must still lead home.
+        var ownership = new CursorOwnership(SelfId);
+        var matrix = BuildMatrix();
+        var switcher = new MachineSwitcher(
+            ownership, () => matrix, _ => { }, _ => { },
+            isReachable: id => id != SelfId, screenProvider: () => Screen1080);
+        switcher.OnEdgeHit(RightEdgeHit()).ShouldBeTrue();
+
+        switcher.OnRemoteEdgeHit(MachineMatrix.Direction.Left, perpendicular: 65535 / 4).ShouldBeTrue();
+
+        ownership.ActiveMachine.ShouldBe(SelfId);
+    }
+
+    [Fact]
+    public void OnRemoteEdgeHit_TowardAnotherLivePeer_SwitchesWithEntryOnOppositeEdge()
+    {
+        var ownership = new CursorOwnership(SelfId);
+        var matrix = BuildRow();
+        var sent = new List<MachineFocusEvent>();
+        var switcher = new MachineSwitcher(ownership, () => matrix, sent.Add, _ => { });
+        switcher.OnEdgeHit(RightEdgeHit());
+        sent.Clear();
+
+        switcher.OnRemoteEdgeHit(MachineMatrix.Direction.Right, perpendicular: 1234).ShouldBeTrue();
+
+        ownership.ActiveMachine.ShouldBe(PeerFarRight);
+        var focus = sent.ShouldHaveSingleItem();
+        (focus.Target, focus.EntryX, focus.EntryY).ShouldBe((PeerFarRight, 500, 1234));
+    }
+
+    [Fact]
+    public void OnRemoteEdgeHit_TowardUnreachablePeer_Stays()
+    {
+        var ownership = new CursorOwnership(SelfId);
+        var matrix = BuildRow();
+        var switcher = new MachineSwitcher(
+            ownership, () => matrix, _ => { }, _ => { }, isReachable: id => id == PeerRight);
+        switcher.OnEdgeHit(RightEdgeHit());
+
+        switcher.OnRemoteEdgeHit(MachineMatrix.Direction.Right, 1234).ShouldBeFalse();
+
+        ownership.ActiveMachine.ShouldBe(PeerRight);
+    }
+
+    [Fact]
+    public void OnEdgeHit_PassesOverAPeerWithoutASession_ToTheLivePeerBehindIt()
+    {
+        // #11: PeerRight is the slot of a PC that is offline (or came back
+        // under a new id); it must not hide PeerFarRight.
+        var ownership = new CursorOwnership(SelfId);
+        var matrix = BuildRow();
+        var sent = new List<MachineFocusEvent>();
+        var switcher = new MachineSwitcher(
+            ownership, () => matrix, sent.Add, _ => { }, isReachable: id => id != PeerRight);
+
+        switcher.OnEdgeHit(RightEdgeHit()).ShouldBeTrue();
+
+        ownership.ActiveMachine.ShouldBe(PeerFarRight);
+        sent.ShouldHaveSingleItem().Target.ShouldBe(PeerFarRight);
+    }
+
+    [Fact]
+    public void OnEdgeHit_PassesOverAnEmptySlot()
+    {
+        var ownership = new CursorOwnership(SelfId);
+        var matrix = BuildRow().WithoutSlot(1, 0);
+        var switcher = new MachineSwitcher(ownership, () => matrix, _ => { }, _ => { });
+
+        switcher.OnEdgeHit(RightEdgeHit()).ShouldBeTrue();
+
+        ownership.ActiveMachine.ShouldBe(PeerFarRight);
+    }
+
+    [Fact]
+    public void OnRemoteEdgeHit_PassesOverAPeerWithoutASession_BackToSelf()
+    {
+        var ownership = new CursorOwnership(SelfId);
+        var matrix = BuildRow();
+        var parked = new List<(int x, int y)>();
+        var switcher = new MachineSwitcher(
+            ownership, () => matrix, _ => { }, parked.Add,
+            isReachable: id => id != PeerRight, screenProvider: () => Screen1080);
+        switcher.OnEdgeHit(RightEdgeHit()).ShouldBeTrue();
+        parked.Clear();
+
+        switcher.OnRemoteEdgeHit(MachineMatrix.Direction.Left, perpendicular: 65535 / 2).ShouldBeTrue();
+
+        ownership.ActiveMachine.ShouldBe(SelfId);
+        parked.ShouldHaveSingleItem().x.ShouldBe(1919 - MachineSwitcher.LocalEntryInsetPx);
+    }
+
+    [Fact]
+    public void OnRemoteEdgeHit_NoNeighbour_Stays()
+    {
+        var ownership = new CursorOwnership(SelfId);
+        var matrix = BuildMatrix();
+        var switcher = new MachineSwitcher(ownership, () => matrix, _ => { }, _ => { });
+        switcher.OnEdgeHit(RightEdgeHit());
+
+        switcher.OnRemoteEdgeHit(MachineMatrix.Direction.Up, 100).ShouldBeFalse();
+
+        ownership.ActiveMachine.ShouldBe(PeerRight);
+    }
+
+    [Fact]
+    public void OnRemoteEdgeHit_WhileLocal_IsIgnored()
+    {
+        var ownership = new CursorOwnership(SelfId);
+        var matrix = BuildMatrix();
+        var switcher = new MachineSwitcher(ownership, () => matrix, _ => { }, _ => { });
+
+        switcher.OnRemoteEdgeHit(MachineMatrix.Direction.Right, 100).ShouldBeFalse();
+
+        ownership.ActiveMachine.ShouldBe(SelfId);
+    }
+
+    [Fact]
+    public void OnRemoteEdgeHit_EasyMouseDisabled_Stays()
+    {
+        var ownership = new CursorOwnership(SelfId);
+        var matrix = BuildMatrix();
+        var easyMouse = new EasyMouseState(new OtakKvm.Input.Hotkeys.ModifierState(), EasyMouseMode.Enable);
+        var switcher = new MachineSwitcher(ownership, () => matrix, _ => { }, _ => { }, easyMouse: easyMouse);
+        switcher.OnEdgeHit(RightEdgeHit());
+        easyMouse.Mode = EasyMouseMode.Disable;
+
+        switcher.OnRemoteEdgeHit(MachineMatrix.Direction.Left, 100).ShouldBeFalse();
+
+        ownership.ActiveMachine.ShouldBe(PeerRight);
+    }
 }

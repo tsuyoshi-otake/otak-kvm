@@ -46,6 +46,16 @@ public static class LegacyEventConverter
             ? MachineId.None
             : new MachineId(packet.Des);
 
+        var evt = ToUnnumberedEvent(packet, origin, target, timestampUnixNs);
+
+        // MWB numbers every packet; the id tells apart two events from the
+        // same millisecond in the router's loop guard.
+        return evt is null ? null : evt with { Sequence = packet.Id };
+    }
+
+    private static InputEvent? ToUnnumberedEvent(
+        in LegacyDATA packet, MachineId origin, MachineId target, long timestampUnixNs)
+    {
         return packet.Type switch
         {
             LegacyPackageType.Mouse => ToMouseEvent(packet, origin, target, timestampUnixNs),

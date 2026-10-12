@@ -13,6 +13,7 @@ public sealed class HotkeyProcessorTests
     private const ushort VK_M = 0x4D;
     private const ushort VK_Q = 0x51;
     private const ushort VK_A = 0x41;
+    private const ushort VK_S = 0x53;
 
     private const int WM_KEYDOWN = 0x0100;
     private const int WM_KEYUP = 0x0101;
@@ -121,6 +122,23 @@ public sealed class HotkeyProcessorTests
         Assert.True(proc.HandleKey(KeyDown(VK_A)));
 
         Assert.Equal(HotkeyAction.ToggleAllPcMode, fired.Single());
+    }
+
+    [Fact]
+    public void CtrlShiftS_IsNotAHotkey_AndReachesTheForegroundApp()
+    {
+        // Ctrl+Shift+S is "Save As" in most Windows apps. It was absorbed
+        // for a screen-capture action that was never implemented, so the
+        // keystroke silently vanished.
+        var proc = new HotkeyProcessor();
+        var fired = new List<HotkeyAction>();
+        proc.HotkeyFired += fired.Add;
+
+        proc.HandleKey(KeyDown(VK_LCONTROL));
+        proc.HandleKey(KeyDown(VK_LSHIFT));
+        Assert.False(proc.HandleKey(KeyDown(VK_S)));
+
+        Assert.Empty(fired);
     }
 
     [Fact]

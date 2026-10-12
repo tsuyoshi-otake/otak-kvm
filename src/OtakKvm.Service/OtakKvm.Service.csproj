@@ -5,6 +5,7 @@
     <OutputType>Exe</OutputType>
     <RootNamespace>OtakKvm.Service</RootNamespace>
     <AssemblyName>OtakKvm.Service</AssemblyName>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <UserSecretsId>dotnet-OtakKvm.Service-846dfe12-98cd-40af-81f2-8e67b710339f</UserSecretsId>
   </PropertyGroup>
 
@@ -26,6 +27,10 @@
     <PackageReference Include="Serilog.Extensions.Hosting" />
     <PackageReference Include="Serilog.Sinks.File" />
     <PackageReference Include="Serilog.Sinks.Console" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="OtakKvm.Service.Tests" />
   </ItemGroup>
 
 </Project>

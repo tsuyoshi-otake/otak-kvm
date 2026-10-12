@@ -15,6 +15,15 @@ public abstract record InputEvent
 
     /// <summary>Sender's monotonic timestamp (ns since Unix epoch).</summary>
     public required long TimestampUnixNs { get; init; }
+
+    /// <summary>
+    /// Number that tells apart events sharing <see cref="Origin"/> and
+    /// <see cref="TimestampUnixNs"/> — the timestamp only has millisecond
+    /// resolution. <see cref="PacketRouter"/> stamps locally originated
+    /// events; the Legacy transport copies MWB's packet id. 0 = not numbered
+    /// (peers built before the field existed).
+    /// </summary>
+    public long Sequence { get; init; }
 }
 
 public sealed record MouseMoveEvent : InputEvent

@@ -2,7 +2,10 @@
 
 using System.Net;
 using System.Net.Quic;
+using System.Net.Security;
+using System.Security.Cryptography.X509Certificates;
 using OtakKvm.Core;
+using OtakKvm.Transport.Native.Codec;
 using OtakKvm.Transport.Native.Crypto;
 using OtakKvm.Transport.Native.Pairing;
 using OtakKvm.Transport.Native.Quic;
@@ -97,6 +100,74 @@ public class PairingFlowTests
         outcome.Reason.ShouldNotBeNullOrEmpty();
         clientStore.Snapshot().ShouldBeEmpty();
         serverStore.Snapshot().ShouldBeEmpty();
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task PairingResponse_StaysReadable_WhenTheJoinerReadsLate(bool validPin)
+    {
+        if (!QuicListener.IsSupported || !QuicConnection.IsSupported)
+        {
+            return;
+        }
+
+        using var serverCert = SelfSignedCertificate.Generate("CN=inviter-late");
+        using var clientCert = SelfSignedCertificate.Generate("CN=joiner-late");
+
+        var serverStore = new PeerCertificateStore(
+            Path.Combine(Path.GetTempPath(), $"pair-server-{Guid.NewGuid():N}.json"));
+        var pairing = new PairingService();
+        var invitation = pairing.CreateInvitation("INVITER");
+        var pin = validPin ? invitation.Pin : invitation.Pin == "000000" ? "000001" : "000000";
+
+        await using var server = new NativeQuicServer(
+            serverCert, new MachineId(0x3333u), "INVITER",
+            new IPEndPoint(IPAddress.Loopback, 0),
+            pinnedPeers: serverStore,
+            pairing: pairing);
+        await server.StartAsync();
+
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+
+        // The joiner's side of NativeQuicClient.PairAsync, with a pause
+        // before it reads the answer.
+        await using var connection = await QuicConnection.ConnectAsync(new QuicClientConnectionOptions
+        {
+            RemoteEndPoint = new IPEndPoint(IPAddress.Loopback, server.LocalEndPoint!.Port),
+            DefaultStreamErrorCode = 0x0A,
+            DefaultCloseErrorCode = 0x0B,
+            ClientAuthenticationOptions = new SslClientAuthenticationOptions
+            {
+                ApplicationProtocols = NativeQuicConstants.AlpnProtocols(),
+                ClientCertificates = new X509CertificateCollection { clientCert },
+                RemoteCertificateValidationCallback = (_, _, _, _) => true,
+            },
+        }, cts.Token);
+        await using var stream = await connection.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, cts.Token);
+        await stream.WriteAsync(NativeEventCodec.Encode(new PairingRequestEvent
+        {
+            Origin = new MachineId(0x4444u),
+            Target = MachineId.None,
+            TimestampUnixNs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() * 1_000_000L,
+            Pin = pin,
+            DisplayName = "JOINER",
+        }), cts.Token);
+
+        // A joiner on a loaded machine can be scheduled only after the
+        // inviter has decided and answered. On acceptance the inviter has
+        // already committed to the pairing, so the answer must still arrive.
+        while (validPin && pairing.ActiveInvitations().Count > 0)
+        {
+            await Task.Delay(20, cts.Token);
+        }
+        await Task.Delay(TimeSpan.FromSeconds(1), cts.Token);
+
+        var response = await NativeEventCodec.DecodeAsync(stream, cts.Token);
+
+        var answer = response.ShouldBeOfType<PairingResponseEvent>();
+        answer.Accepted.ShouldBe(validPin, answer.Reason);
+        serverStore.Contains(PeerCertificateStore.ComputeFingerprint(clientCert)).ShouldBe(validPin);
     }
 
     [Fact]

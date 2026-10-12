@@ -118,7 +118,10 @@ otak-kvm の内部で流れる共通イベント型。Native / Legacy どちら�
 public abstract record InputEvent(
     MachineId Origin,       // 発生元マシン (ループ防止)
     MachineId Target,       // 宛先マシン (FlowFrom ルールで導出)
-    long TimestampUnixNs);  // 発信側の単調増加タイムスタンプ
+    long TimestampUnixNs)   // 発信側の単調増加タイムスタンプ (ミリ秒精度)
+{
+    long Sequence { get; init; }  // 同じミリ秒のイベントを区別する番号 (0 = なし)
+}
 
 public sealed record MouseMoveEvent(
     MachineId Origin, MachineId Target, long TimestampUnixNs,
@@ -198,6 +201,28 @@ public sealed class MachineMatrix
     public MachineMatrix ProjectForLegacy(MachineId legacyPeer);
 }
 ```
+
+1 台は 1 マスだけに置く。同じ ID を 2 マスに置く行列はコンストラクターが拒否する (#12)。
+
+**端の移動** (#11): `FindNeighbour` は押した方向へマスを順に進み、空きマスと「使えない」マシン (セッションのない相手) を飛ばして、最初に使えるマシンを返す。自機は常に使える。端で折り返さない。使えるマシンがなく、途中で飛ばしたマシンがあれば、一番近いものを `NoLiveNeighbour` (Debug) の Target に出す。何もなければ `NoNeighbour`。
+
+**接続時の配置** (`MatrixStore.EnsurePeer`、#11):
+- 最初に、接続した相手と、行列にいて接続中のマシンを「今見た」とする。名前がなく、接続しておらず、最後に見てから 7 日 (`GhostRetention`) 以上たったマシンのスロットは削除する (4005)。名前のあるマシン、接続中のマシン、自機は消さない
+- そのあと、上から順に最初に当てはまる規則を使う
+  1. 自機か `None` なら何もしない
+  2. 自機にスロットがなければ (0,0) に置く
+  3. その ID にスロットがあればそのまま (名前だけ更新)。ただし、同名のスロットが空くのを待っている相手で、同名の切断中マシンのスロットがあれば、そこへ移る (`MovedToSameName`)。移るのは 1 回だけ
+  4. 同じ表示名 (大文字小文字は区別しない) のスロットがあれば、読み順 (y, x) で最初の「接続していないマシン」のスロットを新しい ID が引き継ぐ (`ReplacedSameName`)。接続中のスロットは奪わない
+  5. 読み順で最初の空きマス、または接続していない名前なしの ID のマスに置く。同名のスロットがすべて接続中だった相手は「待ち」にする (規則 3)。待ちはメモリだけに持ち、App の保存でその相手を置いたら解除する
+  6. どこにも置けなければ `NoRoom`
+- MWB の相手はハンドシェイクのたびに新しい ID を使う。規則 3・4 で、同じ名前の再接続は古いスロットを引き継ぎ、スロットが増えない。名前でしか見分けないので、同名の別 PC はスロットを入れ替えることがある
+- matrix.json はスロットごとに `LastSeen` (UTC) を持つ。同じマシンについては 1 日に 1 回までしか書き直さない。`LastSeen` のない古いファイルは、読み込んだ時刻を最後に見た時刻とし、次の接続でファイルに書く。再起動のたびに 7 日を数え直さないため
+
+**保存** (`OtakKvm.Service`、#12):
+- `MatrixFile` が matrix.json の形式と書き込みを持つ。書き込みは一時ファイル → ディスクへフラッシュ → 置き換えの順で、途中で失敗しても元のファイルはそのまま残る。読めないファイルや不正な配置 (同じ位置・同じ ID の重複、範囲外) は時刻付きの `.bak` に写してから空の配置で始め、上書きで失わない
+- `MatrixStore` が配置の規則と改訂番号を持つ。改訂番号はインスタンスごとに乱数から始まり、変わるたびに 1 増える。直近 32 件の配置を覚えている
+- App の `saveMatrix` は、編集を始めたときの改訂番号を一緒に送る。その後に接続で置かれたピアは保存後も残す (同名の置き換えなら編集で動かした先、空いていれば元のマス、なければ最初の空き、それもなければ外して件数を返す)。知らない改訂番号 (0、Service の再起動前、32 件より前) は Stale として何も変えず、App が読み込み直す
+- 保存はファイルを書けたときだけメモリに反映する (WriteFailed なら何も変わらない)。結果は Saved / Merged / Stale / Invalid / WriteFailed のどれかで App に返し、4004 MatrixSaved に出す
 
 ---
 
@@ -311,7 +336,13 @@ internal struct LegacyDATA
 - MWB 由来の弱点は残る (素の TCP、NIC 切替非対応)
 - 連続 5 エラーでソケット閉鎖、60 秒接続タイムアウト
 - WSAEADDRINUSE (10048) は 10 秒 sleep、その他は 5 秒 sleep
-- 指数バックオフは otak-kvm 側で強化 (MWB は単純間隔)
+- 指数バックオフは otak-kvm 側で強化 (MWB は単純間隔)。`LegacyReconnector` の待ち時間は 1 → 2 → 4 → 8 → 16 → 30 秒で、±20% のジッターを付ける。試行が終わるたび (接続失敗でも、つながってすぐ切れたセッションでも) 1 段上がり、最初に戻るのは 60 秒以上続いたセッションのあとと、復帰通知 (スリープ復帰・再接続ホットキー) のときだけ。復帰通知は 200 ms の窓でまとめ、何回呼ばれても早めの試行は 1 回 (#4)
+- 名前解決は 1 ラウンドに 1 回 (既定 5 秒で打ち切り) で、全候補がその結果の IP アドレスに接続する。前回のセッションで使ったアドレス (IPv6 のゾーン ID 込み) は、解決結果に含まれる間は先頭で試し、解決に失敗したときはそれだけに接続する。解決結果に含まれなくなったら (ゾーン ID が変わったときなど) 使わない。拒否・タイムアウトしたエンドポイントは同じラウンドで別の暗号方式でも再接続しない。失敗したラウンドは、どこまで進んだか (NameResolution / Unreachable / Timeout / Refused / Handshake) をログに出す (#1)
+- 接続候補 (`LegacyCompatPlanner.BuildCandidates`): MWB のポート設定は `TcpPort` 1 つだけ (PowerToys の既定は 15100)。制御チャネルは `TcpPort + 1` で待ち受けて相手の `TcpPort + 1` に接続し、`TcpPort` 自体はクリップボード用サーバーなので制御のハンドシェイクには応答しない。そのため、ピアに設定したポートは制御ポートとして扱う (App の既定は 15101)。例外は 15100 で、MWB の設定画面に出るベースポートなので 15101 に読み替える。15100 を制御ポートとして試すことはない。それ以外のポートは設定どおりで、MWB でベースポートを変えている場合は「ベース + 1」を設定する。暗号方式を固定していなければ、3 方式をこのポートで試す (#3)
+- 最後に成功した候補 (ポートと暗号方式) とアドレスは、ピアのホストごとに `%ProgramData%\otak-kvm\legacy-endpoints.json` に保存する (`LegacyEndpointHistory`、変わったときだけ書く)。再起動後の最初のラウンドはその候補から試し、名前解決に失敗したときは保存したアドレスに接続する。今の設定にない候補は無視するので、古い記録が設定にないポートや方式を足すことはない。読めない・書けないときは 1027 を出し、全候補を試す動作に戻る (#3)
+- ネットワークの変化 (`NetworkChange.NetworkAddressChanged` / `NetworkAvailabilityChanged`、Wi-Fi の再接続、DHCP の更新、IPv6 のゾーン変更など) も復帰通知として扱う (`NetworkChangeMonitor`)。Windows は 1 回の再接続でアドレス変更を何度も通知するので、1.5 秒変化がなくなるまで (最初の変化から最長 5 秒) まとめ、1 回分として 1028 NetworkChanged を 1 行出して全 reconnector を起こす。使えるネットワークがないときは起こさない (失敗するだけのラウンドでバックオフを戻さないため)。スリープと復帰も 1029 PowerModeChanged に出し、復帰で全 reconnector を起こす。どちらも reconnector がなくても購読し、受信側の切断と突き合わせられるようにする。名前解決は毎ラウンドやり直すので、捨てるべきアドレスのキャッシュはない (前回のアドレスは解決結果に含まれる間の優先と、解決に失敗したときの代わりにしか使わない) (#5)
+- セッションの死活 (`LegacyPeer`、`LegacyLiveness`): 両方向のソケットに TCP keep-alive (5 秒無通信で開始、1 秒間隔で 3 回) と `TCP_MAXRT` 8 秒を設定し、消えたホストを約 8〜13 秒で見つける (既定の再送打ち切りは約 20 秒)。受信の無通信タイムアウトを一律にかけないのは、MWB が Heartbeat を 1〜5 分に 1 回しか送らないため (`helperTimer` 100 ms × `count % 600`、`BlockScreenSaver` でなければ `count % 3000`)。代わりに、Heartbeat 系フレームが 7.5 秒 (IdleTimeout の半分) 以内の間隔で 30 秒 (2 倍) 続いた相手 (5 秒ごとに送る otak-kvm) にだけ、15 秒の無受信で切る。どの相手にも上限をかけたいときは `LegacyMaxSilenceSeconds` (既定 0 = 無効) を使う。1 回の書き込みが 5 秒を超えたら (相手が読まなくなった) 切る。送信キューは 256 件で頭打ちにし、あふれている間はマウス移動だけを最後の移動にまとめる (相対は足し、絶対は置き換える)。キーとボタンは捨てない。切れた理由は最初の 1 つだけを 1022 (Reset / TcpTimeout / WriteTimeout / IdleTimeout など) か 1021 StreamEnded に出し、reconnector は 1014 にどこで気づいたか (Session / SocketPoll) を出す (#2)
+- 受信側 (`LegacyTcpServer`、`LegacyListener`): 制御 (15101) とクリップボード (15100) の待ち受けは IPv6 のワイルドカードにデュアルモードで bind し、IPv4 と IPv6 の両方の相手を受ける (相手の名前が IPv6 にしか解決されない環境でも届く。QUIC と同じ)。IPv4 の相手は `::ffff:a.b.c.d` で届くので、同一サブネットの判定の前に IPv4 に戻す (ログの Endpoint も IPv4 で出す)。暗号方式の判定 (既定 10 秒) を通ったあとのハンドシェイクにも 10 秒の期限を付け、黙ったクライアントがサービス停止までタスクとソケットを持ち続けないようにする。受け付けた接続は、サービスの停止中を除き、1034 InboundAccepted か 1033 InboundRejected (Reason 付き) のどちらか 1 行で終わる (#8)
 
 ### 6.3 ブリッジルール (Bridge)
 
@@ -330,6 +361,17 @@ otak-kvm ホスト A が Native ピア B と Legacy ピア XP の両方に接続
 - `InputEvent.Origin` フィールドでルーティングテーブルを管理
 - ブリッジは `evt.Origin` がブリッジ自身のマシン ID でない限り、受信したイベントを他のピア全員に flood しない
 - 具体的には `PacketRouter` が「このイベントは XP から来て既に B に送った」という履歴 (TTL 付き短命キャッシュ) を持つ
+- キャッシュのキーは (`Origin`, `TimestampUnixNs`, `Sequence`)。タイムスタンプはミリ秒精度なので、同じミリ秒の押下と解放を区別するために `Sequence` を含める。ローカル発のイベントはルーターが連番を振り、Legacy から受けたイベントは MWB の `DATA.Id` を使う。期限は受信した時刻（ローカルの単調時計）で判定する
+- 自分が発信元のイベント (`Origin == SelfId`) が戻ってきたら、キャッシュを見ずに捨てる。ローカル発のイベントはキャッシュで判定しない
+
+**送信の非同期化** (#20):
+- `IPeer.SendAsync` はキューに積んですぐ返す契約。Legacy / Native とも `PeerSendQueue` (Core) に積み、書き込みは各トランスポートの write pump が行う。マウス移動だけを上限 256 件で間引き、それ以外は落とさない
+- ルーターはピアの送信を待たない。完了していない送信があるピアは、完了するまで以降のイベントを送らずに飛ばす (2013 PeerSendStalled / 2014 PeerSendResumed、9001 の `StalledSkipped`)。同じピアへ並行に送らないので、そのピアへの順序は保たれ、ほかのピアへの入力は遅れない
+- 書き込みが止まったままのセッションを終わらせるのはトランスポートの役目 (Legacy は 1022 WriteTimeout、Native は #30)
+
+**セッションの登録** (`PeerAttachment`):
+- ブリッジが新しいセッションを拒否したとき (同じ ID の生きたセッションがまだ登録されている) は、どちらの向きでもセッションを閉じる。つながったままルーターに載らない状態は作らない。受信側のセッションはほかに持ち主がないのでその場で破棄する。発信側は reconnector に例外を返し、reconnector が破棄してバックオフのあとにつなぎ直す。どちらも 1007 PeerAttachFailed (Outcome = Disposed / Redial) を出す
+- 行列への配置に失敗しても (行列ファイルが書けないなど) セッションは止めない。`MatrixStore` はファイルを書く前にメモリ上の配置を更新するので、そのセッションは配置どおりに動き、次にピアが接続したときに (配置が変わらなくても) ファイルも書き直される。ファイルが書けないことは例外にせず 4002 MatrixFailed (Operation = Write) に出す (#12)。それ以外の例外は 4003 MatrixPlacementFailed に出す (#7)
 
 **座標投影**:
 - otak-kvm Native メッシュは 4x4 グリッド上でマシン配置
@@ -343,6 +385,7 @@ otak-kvm ホスト A が Native ピア B と Legacy ピア XP の両方に接続
 ### 7.1 プロセス構成
 
 - **`OtakKvm.Service`**: Windows Service として SYSTEM 権限で常駐。入力フックと注入、ネットワーク通信を担当。UAC プロンプト表示中も動作する必要があるため SYSTEM 必須。
+- 対象は物理コンソールのセッションだけ。セッションエージェントはコンソールセッションに追従し、リモート デスクトップ (RDP) のセッションの入力はキャプチャしない。セキュアデスクトップ (UAC / ロック画面) の入力にも追従しない (#38)
 - **`OtakKvm.App`**: ユーザセッションで動く WinUI 3 設定 UI。Service の状態表示、ペアリング、Matrix 編集、自動更新の UI。
 
 ### 7.2 IPC
@@ -357,6 +400,21 @@ otak-kvm ホスト A が Native ピア B と Legacy ピア XP の両方に接続
   - `service.restart()`
 
 状態変更は Service 側から pipe 越しに `event.peerStateChanged` として push。
+
+### 7.3 接続状態 (#14)
+
+- 設定済みの接続先 (いまは Legacy の再接続先だけ。Native の発信ダイヤラはまだない) と待ち受け (Native / Legacy / LegacyClipboard) の状態は `OtakKvm.Core.Diagnostics.ConnectionStatusRegistry` が一か所で持つ。書き込むのは `LegacyReconnector` (`ILinkStatusSink` 経由) と `KvmWorker` の待ち受け起動処理だけ。
+- 接続先ごとに `Phase` (Resolving / Connecting / Handshaking / Up / Backoff)、最後の失敗 (`LinkErrorKind`: NameResolution / Unreachable / Timeout / Refused / Handshake / Dropped / Other と原文)、`Since` (今の状態が始まった時刻。失敗が続く間は最初の失敗のまま)、`LastSuccess`、`NextRetryAt`、`Attempts` を持つ。
+- 外向き接続では、認証失敗やサブネット拒否と相手の切断を区別できない。どれも `Handshake` になる。
+- `getState` は `links` / `listeners` / `agentStartedAt` / `agentProcessId` を返す。enum は文字列なので、古い App は知らない値を「接続できません」と表示する。状態が変わると Service は `linkChanged` (データなし) を push し、トレイはすぐ `getState` を読み直す。
+- トレイは、Up でない接続先が 60 秒 (`TrayStatus.LinkGracePeriod`) 以上続くか、待ち受けが起動しなかったときに赤にし、ツールチップに「対象: 理由（継続時間）」を出す。60 秒未満は再接続中として黄色のまま。新しい問題は一度だけトースト (Error カテゴリ) で知らせる。
+- 健康スナップショット 9001 は `LinksDown`、`Links[]`、`ProcessId`、`ProcessStartedAt` を記録する (docs/LOGGING.md)。
+
+### 7.4 エージェントの監視とトレイの停止表示 (#15)
+
+- ランチャー (`SessionAgentLauncher`) は、エージェントの終了とコンソールセッションの変更に加えて、10 秒ごとに pipe で `getAgentHealth` を呼ぶ。5 秒以内に答えない、別のプロセスが答えた、フックスレッドが 2 秒以内に空の処理を実行できなかった (`HooksResponsive: false`) のどれかが 3 回続くと、エージェントを止めて再起動する。1 回でも正しく答えれば数え直す。入力キャプチャが動いていない (`HooksResponsive: null`) のは失敗に数えない。
+- ランチャーは自分の状態 (`LauncherPhase`: Starting / WaitingForSession / Running / RestartPending / Stopped、最後の終了理由 `AgentEndReason` と終了コード、次の再起動時刻、連続失敗回数) を、変わったときだけ `%ProgramData%\otak-kvm\logs\launcher-status.json` に書く (一時ファイルからの置き換え)。logs は Users が読めるので App が直接読む。中身は状態だけで、秘密は含まない。書けなくても監視は続ける。
+- App は pipe につながらないとき、SCM のサービス状態 (`ServiceControlQuery`) とこのファイルから表示を決める (`ServiceOutageStatus`)。サービス停止・停止中は赤、起動中は黄色、コンソールのセッション待ちは灰色、エージェントの再起動待ちは黄色で残り秒数を出す。3 回以上続けて失敗しているか、予定より 30 秒以上遅れていれば赤。起動から 30 秒を過ぎても pipe がない Running は「応答しません」(赤)。ファイルがない・読めない・知らない状態は従来どおり「接続できません」(赤)。
 
 ---
 
@@ -375,7 +433,8 @@ otak-kvm ホスト A が Native ピア B と Legacy ピア XP の両方に接続
 
 ### 8.3 プロセスセキュリティ
 - Service のバイナリは Authenticode 署名 (将来的に EV 証明書推奨)
-- App → Service の IPC は pipe ACL で制御
+- App → Service の IPC は pipe ACL で制御。接続後、クライアントの Windows セッションがサーバーと同じかを確かめ、別のセッション (RDP、ユーザー切り替え) のクライアントは何も受け取らずに切断する (#22)。セッションエージェントだけは、自分を起動したランチャー (session 0 の Service) のプロセス ID も受け付ける。生存確認に使うため。ランチャーが終わるとエージェントも止まるので、その ID を別のプロセスが使うことはない
+- `%ProgramData%\otak-kvm` は SYSTEM と Administrators だけが使える (logs は Users も読める) (#26)。それより前に作られた項目は、所有者を見て扱いを決める。SYSTEM・Administrators・自分のアカウントならそのまま使う。ローカル Administrators グループの直接のメンバー (開発時のコンソール実行など) なら、Service が所有者になり、項目自身のアクセス規則を消してフォルダーの規則だけを継承させてから使う。それ以外の所有者の項目とリンクは `*.untrusted` に改名し、読み込まない
 - ネットワーク listen 時は Windows Defender Firewall に自動登録 (インストーラで)
 - クリップボード履歴はディスクに落とさない (メモリのみ、受信後即 SetClipboardData)
 
@@ -403,12 +462,21 @@ otak-kvm ホスト A が Native ピア B と Legacy ピア XP の両方に接続
 - `SetWindowsHookEx(WH_MOUSE_LL, ...)` と `WH_KEYBOARD_LL`
 - メッセージループは Service の専用スレッド (STA)
 - カーソルが画面端を越えたら「移動中」モードに入り、以降の入力を `InputEvent` に変換してピアに送信
+- 送信する入力の宛先 (`Target`) は入力を持っているマシン (`CursorOwnership.ActiveMachine`)。全員宛て (`MachineId.None`) は ALL PC モードのときだけ。3 台以上でも、入力を持っていないピアには届かない (#25)
+- キーとマウスボタンは `CapturedInputGate` を通す。押したキーの解放は、押したときの宛先に送る。入力の持ち主が変わったら、前の持ち主でまだ押されているキーとボタンを離す（自マシンなら解放を注入、ピアならそのピア宛てに解放を送る）。3040 HeldInputReleased (Reason=Switch) に件数を記録する (#9)
+- フックの `ModifierState` は切り替えでリセットしない。物理キーはまだ押されており、Ctrl+Alt を押したまま F2 → F3 と続けるホットキーはこの状態を使う
+- 入力デスクトップやセッションが変わったら（ロック画面、UAC、Ctrl+Alt+Del 画面、ロック解除、セッションの接続と切断）、`InputEngine.ResetInputState` が `ModifierState` を消し、押されたままと記録しているキーとボタンをすべて離す (#38)。その間フックには入力が届かず、ロック画面で離したキーの解放を見逃す。そのままだと、残った Ctrl+Alt と次の F1 がホットキーになる。デスクトップの切り替えは `DesktopSwitchWatcher`（`SetWinEventHook(EVENT_SYSTEM_DESKTOPSWITCH)`、フックと同じスレッド）、セッションの変化は `SystemEvents.SessionSwitch` で検知する。3041 InputStateReset に理由を記録し、離した分は 3040 に同じ理由で記録する
+- フックの健全性 (#36): コールバックは例外を外へ出さない（`HookHealth` に記録してイベントは Windows に渡す）。100 ms 以上かかったコールバックも数える。コールバックの中ではログを書かない（ファイルシンクが同期書き込みのため）。`HookWatchdog` が 1 秒ごとに別スレッドから 3050 / 3051 を出し、`GetLastInputInfo` の最終入力がフックの最後のコールバックより 3 秒以上新しく、入力デスクトップがフックのスレッドのデスクトップと同じなら、フックを消えたとみなしてフックのスレッドで張り直す（3052、10 秒から 5 分まで倍々で間隔を空ける、再びフックに入力が届いたら 3053）。`LowLevelHooksTimeout` を超えるコールバックが続くと Windows は通知なしにフックを外すため。起動時のフック設置は 5 秒で打ち切り、失敗したら 3054 を出して例外で起動を止める（ランチャーがエージェントを起動し直す）
+- `GetAsyncKeyState` で修飾キーを確かめる方式は採らない。ピアが入力を持っている間は修飾キーを OS に渡さないので、OS の状態は「離されている」になり、Ctrl+Alt を押したままの連続ホットキーが壊れる
 - MWB の `InputHook.cs` が完成度高いので初版はほぼそのまま移植 (MIT, 帰属表記必須)
 
 ### 10.2 注入 (受信側)
 - `SendInput` を使う
 - リモートからの `KeyEvent` を受けたら `INPUT.ki.wVk` に詰めて `SendInput`
-- Secure Desktop (UAC / Ctrl-Alt-Del 画面) では SendInput が効かないため、Service の SYSTEM 権限で動作させる + `WTSSendMessage` で対処
+- Secure Desktop (UAC / Ctrl-Alt-Del 画面) やロック中は SendInput が拒否される。`InputInjector.Inject` は例外を投げずに `false` を返し、`InjectionFailureReporter` が失敗の連続ごとにログを1行だけ出す（2010 で開始、次の成功で 2011 が失った件数を記録）。セキュアデスクトップへの追従は未実装
+- 相手から届いた Ctrl+Alt+Del は、キー入力として注入しても Windows は SAS として扱わない。`RemoteInputDelivery` が相手の Ctrl / Alt の状態を記録し、両方が押された状態の Delete を `SoftwareSas`（`sas.dll` の `SendSAS(FALSE)`）に回す。注入済みの Ctrl / Alt は SendSAS の前に離す（セキュアデスクトップでは離す入力が届かず、戻ったときに押されたままになるため）
+- 受信側の状態（修飾キー、押されているキーとボタン）は送ってきたセッションごとに持つ。あるピアの Ctrl と別のピアの Alt+Delete を組み合わせて SAS にはしない。セッションが切れたら (`BridgeService.PeerDetached`)、そのセッションが押したままのキーとボタンを離し、3040 (Reason=PeerLost) に件数を記録する。再接続で置き換えられた古いセッションを離しても、新しいセッションのキーには触れない (#9)
+- `SendSAS` は `SoftwareSASGeneration` ポリシーが 1（サービス）か 3 のときだけ有効。インストーラーはこのポリシーを変更しない。未設定ならキーをそのまま注入し、2012 を Warning で記録する。SYSTEM のセッションエージェント（サービスそのものではない）から呼んだときに Winlogon が受け付けるかは実機で未確認
 
 ### 10.3 カーソル位置管理
 - 「今はどのマシンにフォーカスがある」という状態を Service が保持
@@ -448,7 +516,7 @@ MSIX は採用しない (Service 動作の制約が強いため)。
 ## 13. ロギング
 
 - `Microsoft.Extensions.Logging` + Serilog
-- Service: `%ProgramData%\otak-kvm\logs\service-{date}.log` (ローリング、7 日保持)
+- Service: `%ProgramData%\otak-kvm\logs\service-{date}.log` (ローリング、14 日保持。診断用 `diag-*.jsonl` は docs/LOGGING.md)
 - App: `%LocalAppData%\otak-kvm\logs\app-{date}.log`
 - 高頻度のマウス移動は既定で DEBUG 以上、本番は INFO 以上
 - ETW プロバイダ (`otak-kvm`) も提供し、Windows Performance Recorder で解析可能にする

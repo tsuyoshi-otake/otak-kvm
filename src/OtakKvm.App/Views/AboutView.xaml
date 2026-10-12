@@ -3,12 +3,52 @@
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
     xmlns:ui="http://schemas.lepo.co/wpfui/2022/xaml"
-    Title="バージョン情報">
-    <Grid Margin="24">
-        <StackPanel>
-            <ui:TextBlock FontTypography="TitleLarge" Text="otak-kvm" />
-            <ui:TextBlock Appearance="Secondary" Text="MIT licensed. Portions derived from Mouse Without Borders (MIT, Microsoft Corporation)." />
-            <ui:TextBlock Margin="0,16,0,0" Text="https://github.com/tsuyoshi-otake/otak-kvm" />
+    Title="バージョン情報"
+    ScrollViewer.CanContentScroll="False"
+    Foreground="{DynamicResource TextFillColorPrimaryBrush}">
+    <ScrollViewer Padding="24" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+        <StackPanel MaxWidth="720" HorizontalAlignment="Left">
+            <ui:Card Padding="20">
+                <StackPanel>
+                    <ui:TextBlock FontTypography="TitleLarge" Text="otak-kvm" />
+                    <ui:TextBlock
+                        x:Name="VersionText"
+                        Margin="0,4,0,0"
+                        FontTypography="BodyStrong"
+                        Text="バージョン —" />
+                    <ui:TextBlock
+                        Margin="0,12,0,0"
+                        TextWrapping="Wrap"
+                        Text="1 組のキーボードとマウスで複数の Windows PC を操作するためのソフトウェアです。Mouse without Borders の PC ともつながります。" />
+                </StackPanel>
+            </ui:Card>
+
+            <ui:TextBlock
+                Margin="4,20,0,8"
+                FontTypography="BodyStrong"
+                Text="ライセンス" />
+            <ui:Card Padding="20">
+                <StackPanel>
+                    <ui:TextBlock
+                        TextWrapping="Wrap"
+                        Text="MIT License で提供しています。" />
+                    <ui:TextBlock
+                        Margin="0,8,0,0"
+                        TextWrapping="Wrap"
+                        Text="一部に Mouse without Borders（MIT License、Microsoft Corporation）由来のコードを含みます。" />
+                </StackPanel>
+            </ui:Card>
+
+            <ui:TextBlock
+                Margin="4,20,0,8"
+                FontTypography="BodyStrong"
+                Text="ソースコード" />
+            <ui:Card Padding="20">
+                <ui:TextBlock
+                    FontFamily="Consolas"
+                    TextWrapping="Wrap"
+                    Text="https://github.com/tsuyoshi-otake/otak-kvm" />
+            </ui:Card>
         </StackPanel>
-    </Grid>
+    </ScrollViewer>
 </Page>

@@ -84,6 +84,20 @@ public sealed class LegacyFrameReader
                 var outcome = observedMagic != (int)(_magicNumber & 0xFFFF0000u)
                     ? FrameReadOutcome.InvalidMagic
                     : FrameReadOutcome.InvalidChecksum;
+
+                // MWB marks a bad head as Invalid (0xFF), which has the Matrix
+                // bit and so counts as big: it always consumes 32 more bytes.
+                // Do the same so both ends skip the same amount. A short tail
+                // surfaces as end of stream on the next read.
+                try
+                {
+                    await ReadAtLeastAsync(buffer.AsMemory(LegacyDATA.SmallSize, LegacyDATA.SmallSize), LegacyDATA.SmallSize, ct)
+                        .ConfigureAwait(false);
+                }
+                catch (EndOfStreamException)
+                {
+                }
+
                 return new FrameReadResult(outcome, default);
             }
 

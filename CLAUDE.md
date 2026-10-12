@@ -35,6 +35,14 @@ dotnet run --project src/OtakKvm.App
 dotnet run --project src/OtakKvm.Service
 ```
 
+Installer (per-machine MSI with the Service registered as LocalSystem;
+needs WiX v5 + Firewall/Util 5.0.2 extensions, output under
+`build/installer/output/`, bump `-Version` for each reinstall):
+
+```bash
+pwsh -NoProfile -ExecutionPolicy Bypass -File build/installer/build-msi.ps1 -Version 0.1.2
+```
+
 The service installs as a real Windows Service via
 `Microsoft.Extensions.Hosting.WindowsServices`; during development just run it
 from the console. Logs go to `%ProgramData%\otak-kvm\logs\service-*.log`.
@@ -56,8 +64,11 @@ boundary — the Bridge layer would break.
 events between a Native peer and a Legacy peer (e.g. Win11 talks QUIC to
 another Win11 box while speaking MWB TCP to a Windows XP machine running
 MWB 1.x). Routing lives in `OtakKvm.Core/PacketRouter.cs`, which uses an
-origin-id + timestamp TTL cache (`OriginCache`, default 2s) to prevent
-A→B→A echo when a host is bridging. When you add a new event type, make
+origin-id + timestamp + sequence TTL cache (`OriginCache`, default 2s) and
+drops remote events whose origin is this host, to prevent A→B→A echo when a
+host is bridging. Timestamps only have millisecond resolution, so the
+router numbers local events (`InputEvent.Sequence`) and the Legacy transport
+copies MWB's `DATA.Id`; local events are never checked against the cache. When you add a new event type, make
 sure both transports can round-trip it and that the router dispatches it
 correctly in all three cases: local-originated broadcast, local-originated
 targeted, and remote-originated forwarding.
@@ -70,9 +81,23 @@ without an explicit design decision.
 
 ### Process topology
 
-- **`OtakKvm.Service`** runs as a Windows Service under `LocalSystem` so
-  input injection works across UAC prompts / secure desktop. It owns
-  `PacketRouter`, input hooks, transports, and the named-pipe IPC.
+- **`OtakKvm.Service`** is one exe with three roles (`Program.cs`):
+  - installed Windows Service (`LocalSystem`, session 0): only
+    `SessionAgent/SessionAgentLauncher`. Session 0 hooks see no user input
+    and `SendInput` reaches no user desktop, so it starts a copy of itself
+    as SYSTEM in the console session (`WtsSessionAgentHost`: duplicated
+    token + `TokenSessionId` + `CreateProcessAsUser` on `winsta0\default`,
+    MWB's design), restarts it with backoff (also after 3 missed
+    `getAgentHealth` liveness checks, one every 10 s), moves it on a
+    console session change, and writes its phase to
+    `%ProgramData%\otak-kvm\logs\launcher-status.json`, which the tray
+    reads together with the SCM state while the pipe is down (#15);
+  - session agent (`--agent-stop-event=` / `--agent-parent=` args): owns
+    `PacketRouter`, input hooks, transports and the named-pipe IPC; stops
+    when the launcher signals or exits (`AgentLifetimeWatcher`); one at a
+    time via `Global\otak-kvm-agent`;
+  - plain console (`dotnet run`): the whole KVM directly, as before.
+  Secure desktop (UAC / Winlogon) input is not followed yet.
 - **`OtakKvm.App`** is the WPF tray/UI process that runs in the user session
   and talks to the service via `OtakKvm.Ipc`. It does not touch transports
   or input hooks directly.
@@ -96,6 +121,12 @@ control commands; input events never cross the pipe.
 15100 is privileged-looking on some Windows hosts (`WSAEACCES 10013`
 bind error); dev builds move clipboard to 15198 to avoid the collision.
 
+`appsettings.Development.json` is local-only (git-ignored, excluded from the
+MSI) because it may hold a security code; copy
+`docs/appsettings.Development.example.json` to start one. Settings set by
+environment variables or the command line win over the active profile and
+show up as "locked" in the App (`ServiceConfiguration`).
+
 ### Project layout (non-obvious bits)
 
 | Project | Notes |
@@ -111,7 +142,8 @@ bind error); dev builds move clipboard to 15198 to avoid the collision.
 The WPF App uses **WPF-UI (Wpf.Ui)** for Fluent-styled controls and
 **H.NotifyIcon.Wpf** for the tray icon. `TrayHost` owns a single persistent
 `TaskbarIcon` for the app lifetime (MWB's `frmScreen` pattern). Closing
-`MainWindow` hides it rather than exiting — exit is driven by the tray
+`MainWindow` destroys it (the app stays in the tray; the window is rebuilt on
+next open so its memory is released) — exit is driven by the tray
 context menu. When the user wants a specific page, call
 `MainWindow.NavigateTo(nameof(Views.PagesXxxView))`.
 
@@ -120,7 +152,7 @@ context menu. When the user wants a specific page, call
 MWB (MIT licensed) is the primary reference for the Legacy transport and
 for input hook / tray UX behaviour. Expect to consult it often.
 
-- Shallow clone lives at `C:\Users\developer\tmp\mwb-src` (outside this repo).
+- Shallow clone lives at `%USERPROFILE%\tmp\mwb-src` (outside this repo).
 - Key files: `App/Core/DATA.cs` (packet struct), `App/Core/PackageType.cs`
   (57 packet types), `App/Core/Encryption.cs` (AES-CBC + magic number),
   `App/Class/SocketStuff.cs` (connect/reconnect loop), `App/Class/InputHook.cs`
@@ -141,7 +173,7 @@ something already exists:
 
 - Cursor handoff / edge cross: `OtakKvm.Input/State/EdgeDetector.cs`,
   `Switching/MachineSwitcher.cs`, `State/CursorOwnership.cs`
-- Hotkeys: `OtakKvm.Input/Hotkeys/HotkeyProcessor.cs` (12 hardcoded
+- Hotkeys: `OtakKvm.Input/Hotkeys/HotkeyProcessor.cs` (11 hardcoded
   combos; `HotkeysView` is currently read-only reference)
 - MWB clipboard / file transfer: `OtakKvm.Transport.Legacy/Clipboard/`
   (header + handshake + channel client/server). Receiver writes
@@ -156,18 +188,24 @@ analyzers, update `.editorconfig` rather than per-project csprojs.
 
 ## Known parallel-test flakes
 
-Two tests flake under heavy-CPU parallel `dotnet test` runs but pass
-every time when run in isolation. Do not "fix" them by disabling
+One test flakes under heavy-CPU parallel `dotnet test` runs but passes
+every time when run in isolation. Do not "fix" it by disabling
 parallelism or rewriting the transport — rerun the single test and
 move on:
 
 - `OtakKvm.Transport.Legacy.Tests.LegacyReconnectorTests.Reconnector_ReconnectsAfterServerDrop`
-- `OtakKvm.Transport.Native.Tests.PairingFlowTests.PairAsync_WrongPin_IsRejectedWithReason`
 
 The Reconnector case has already been hardened once (`LegacyReconnector`
 uses `Socket.Poll` liveness + fire-and-forget dispose on hung read
 pumps). The remaining flakiness is test-harness scheduling under
 load, not a production bug.
+
+`PairingFlowTests` used to be listed here too. Its flakes were a real
+race, not scheduling: the inviter closed the QUIC connection right after
+answering, which aborts the joiner's read. `NativeQuicServer` now waits
+for the joiner to close first, and
+`PairingResponse_StaysReadable_WhenTheJoinerReadsLate` pins that down. A
+new failure in any other test is worth investigating before rerunning.
 
 ## Tray icon gotcha
 

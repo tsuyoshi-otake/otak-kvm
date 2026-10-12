@@ -4,60 +4,157 @@
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
     xmlns:ui="http://schemas.lepo.co/wpfui/2022/xaml"
     xmlns:vm="clr-namespace:OtakKvm.App.ViewModels"
-    Title="Mini Log">
+    Title="ログ"
+    ScrollViewer.CanContentScroll="False"
+    Foreground="{DynamicResource TextFillColorPrimaryBrush}"
+    Loaded="OnLoaded"
+    Unloaded="OnUnloaded">
     <Page.DataContext>
         <vm:LogViewModel />
     </Page.DataContext>
+    <Page.Resources>
+        <!-- Plain container: no padding, margin, minimum height or selection chrome,
+             so consecutive log lines sit directly under each other. -->
+        <Style x:Key="LogItemContainerStyle" TargetType="ListBoxItem">
+            <Setter Property="Padding" Value="0" />
+            <Setter Property="Margin" Value="0" />
+            <Setter Property="MinHeight" Value="0" />
+            <Setter Property="Focusable" Value="False" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ListBoxItem">
+                        <ContentPresenter />
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+    </Page.Resources>
     <Grid Margin="24">
         <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
             <RowDefinition Height="Auto" />
             <RowDefinition Height="Auto" />
             <RowDefinition Height="*" />
         </Grid.RowDefinitions>
 
-        <StackPanel Grid.Row="0" Margin="0,0,0,16">
-            <ui:TextBlock
-                FontTypography="TitleLarge"
-                Foreground="{DynamicResource TextFillColorPrimaryBrush}"
-                Text="Mini Log" />
-            <ui:TextBlock
-                Margin="0,4,0,0"
-                Appearance="Secondary"
-                Text="Service のログをライブで確認します。最新 500 行を表示。" />
-            <ui:TextBlock
-                Margin="0,8,0,0"
-                Text="{Binding Status}"
-                Appearance="Secondary"
-                FontFamily="Consolas" />
-        </StackPanel>
+        <ui:TextBlock
+            Grid.Row="0"
+            Appearance="Secondary"
+            Text="{Binding Description}"
+            TextWrapping="Wrap" />
 
-        <StackPanel Grid.Row="1" Orientation="Horizontal" Margin="0,0,0,12">
-            <ui:Button
-                Command="{Binding RefreshCommand}"
-                Content="再読込"
-                Icon="{ui:SymbolIcon ArrowSync24}" />
-            <ui:Button
-                Margin="8,0,0,0"
-                Command="{Binding OpenFolderCommand}"
-                Content="ログフォルダを開く"
-                Appearance="Secondary"
-                Icon="{ui:SymbolIcon FolderOpen24}" />
-        </StackPanel>
+        <ui:InfoBar
+            Grid.Row="1"
+            Margin="0,12,0,0"
+            IsClosable="False"
+            IsOpen="{Binding HasProblem, Mode=OneWay}"
+            Message="{Binding ProblemMessage}"
+            Severity="Warning"
+            Title="ログを表示できません" />
 
-        <ui:Card Grid.Row="2">
+        <Grid Grid.Row="2" Margin="0,12,0,12">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+
+            <StackPanel Grid.Column="0" Orientation="Horizontal">
+                <ui:Button
+                    Command="{Binding CopyAllCommand}"
+                    Content="コピー"
+                    Icon="{ui:SymbolIcon DocumentCopy24}"
+                    ToolTip="表示中のログをすべてクリップボードにコピーします" />
+                <ui:Button
+                    Margin="8,0,0,0"
+                    Appearance="Secondary"
+                    Command="{Binding OpenFolderCommand}"
+                    Content="フォルダーを開く"
+                    Icon="{ui:SymbolIcon FolderOpen24}"
+                    ToolTip="ログ ファイルのあるフォルダーをエクスプローラーで開きます" />
+                <ui:Button
+                    Margin="8,0,0,0"
+                    Appearance="Secondary"
+                    Click="OnShowLatest"
+                    Content="最新を表示"
+                    Icon="{ui:SymbolIcon ArrowCircleDown24}"
+                    ToolTip="一番下の最新の行までスクロールし、新しい行に自動で追従します" />
+            </StackPanel>
+
+            <ui:TextBlock
+                Grid.Column="1"
+                Margin="16,0,16,0"
+                VerticalAlignment="Center"
+                Appearance="Secondary"
+                Text="{Binding Notice}"
+                TextTrimming="CharacterEllipsis" />
+
+            <ui:TextBlock
+                Grid.Column="2"
+                VerticalAlignment="Center"
+                Appearance="Tertiary"
+                Text="{Binding Status}" />
+        </Grid>
+
+        <Border
+            Grid.Row="3"
+            Background="{DynamicResource CardBackgroundFillColorDefaultBrush}"
+            BorderBrush="{DynamicResource CardStrokeColorDefaultBrush}"
+            BorderThickness="1"
+            CornerRadius="4">
             <ListBox
-                ItemsSource="{Binding Lines}"
-                FontFamily="Consolas"
-                FontSize="11"
+                x:Name="LogList"
+                Margin="6"
+                AutomationProperties.Name="サービスのログ"
+                Background="Transparent"
                 BorderThickness="0"
+                ItemContainerStyle="{StaticResource LogItemContainerStyle}"
+                ItemsSource="{Binding Lines}"
+                ScrollViewer.CanContentScroll="True"
+                ScrollViewer.HorizontalScrollBarVisibility="Auto"
+                ScrollViewer.ScrollChanged="OnScrollChanged"
                 ScrollViewer.VerticalScrollBarVisibility="Auto"
-                ScrollViewer.HorizontalScrollBarVisibility="Auto">
+                VirtualizingPanel.IsVirtualizing="True"
+                VirtualizingPanel.VirtualizationMode="Recycling">
+                <ListBox.ItemsPanel>
+                    <ItemsPanelTemplate>
+                        <VirtualizingStackPanel />
+                    </ItemsPanelTemplate>
+                </ListBox.ItemsPanel>
                 <ListBox.ItemTemplate>
-                    <DataTemplate>
-                        <TextBlock Text="{Binding}" TextWrapping="NoWrap" />
+                    <DataTemplate DataType="{x:Type vm:LogLine}">
+                        <TextBlock
+                            FontFamily="Consolas"
+                            FontSize="12"
+                            Text="{Binding Text}"
+                            TextWrapping="NoWrap">
+                            <TextBlock.Style>
+                                <Style TargetType="TextBlock">
+                                    <Setter Property="Foreground" Value="{DynamicResource TextFillColorPrimaryBrush}" />
+                                    <Style.Triggers>
+                                        <DataTrigger Binding="{Binding Level}" Value="Verbose">
+                                            <Setter Property="Foreground" Value="{x:Static vm:PeerStatePresentation.NeutralBrush}" />
+                                        </DataTrigger>
+                                        <DataTrigger Binding="{Binding Level}" Value="Debug">
+                                            <Setter Property="Foreground" Value="{x:Static vm:PeerStatePresentation.NeutralBrush}" />
+                                        </DataTrigger>
+                                        <DataTrigger Binding="{Binding Level}" Value="Warning">
+                                            <Setter Property="Foreground" Value="{x:Static vm:PeerStatePresentation.WarningBrush}" />
+                                        </DataTrigger>
+                                        <DataTrigger Binding="{Binding Level}" Value="Error">
+                                            <Setter Property="Foreground" Value="{x:Static vm:PeerStatePresentation.ErrorBrush}" />
+                                        </DataTrigger>
+                                        <DataTrigger Binding="{Binding Level}" Value="Fatal">
+                                            <Setter Property="Foreground" Value="{x:Static vm:PeerStatePresentation.ErrorBrush}" />
+                                            <Setter Property="FontWeight" Value="Bold" />
+                                        </DataTrigger>
+                                    </Style.Triggers>
+                                </Style>
+                            </TextBlock.Style>
+                        </TextBlock>
                     </DataTemplate>
                 </ListBox.ItemTemplate>
             </ListBox>
-        </ui:Card>
+        </Border>
     </Grid>
 </Page>

@@ -187,5 +187,44 @@ public sealed class ProfileStoreTests : IDisposable
         _store.Save("home", new OtakKvmOptions { LegacyListenPort = 15102 });
 
         _store.Load("home")!.LegacyListenPort.ShouldBe(15102);
+        Directory.GetFiles(_store.ProfilesDirectory, "*.tmp").ShouldBeEmpty();
+    }
+
+    [Fact]
+    public void Save_StoresOnlyWhatTheAppEdits()
+    {
+        // Settings the App has no field for belong to appsettings and the
+        // environment; a profile must not freeze or override them.
+        _store.Save("home", new OtakKvmOptions
+        {
+            LegacyListenPort = 15111,
+            SameSubnetOnly = true,
+            LegacyClipboardPort = 15198,
+            ShareClipboard = false,
+            Diagnostics = { Enabled = false },
+        });
+
+        var text = File.ReadAllText(Path.Combine(_store.ProfilesDirectory, "home.json"));
+        text.ShouldContain("LegacyListenPort");
+        text.ShouldNotContain(nameof(OtakKvmOptions.SameSubnetOnly));
+        text.ShouldNotContain(nameof(OtakKvmOptions.LegacyClipboardPort));
+        text.ShouldNotContain(nameof(OtakKvmOptions.ShareClipboard));
+        text.ShouldNotContain(nameof(OtakKvmOptions.Diagnostics));
+        var loaded = _store.Load("home")!;
+        loaded.SameSubnetOnly.ShouldBeFalse();
+        loaded.Diagnostics.Enabled.ShouldBe(new DiagnosticsOptions().Enabled);
+    }
+
+    [Fact]
+    public void LoadAsConfigurationJson_WrapsTheStoredMembersInTheOtakKvmSection()
+    {
+        _store.Save("home", new OtakKvmOptions { NativeListenPort = 16201, SameSubnetOnly = true });
+
+        using var doc = System.Text.Json.JsonDocument.Parse(_store.LoadAsConfigurationJson("home")!);
+        var section = doc.RootElement.GetProperty(OtakKvmOptions.SectionName);
+
+        section.GetProperty("NativeListenPort").GetInt32().ShouldBe(16201);
+        section.TryGetProperty(nameof(OtakKvmOptions.SameSubnetOnly), out _).ShouldBeFalse();
+        _store.LoadAsConfigurationJson("not-there").ShouldBeNull();
     }
 }

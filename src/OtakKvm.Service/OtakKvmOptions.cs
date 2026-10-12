@@ -21,11 +21,16 @@ public sealed class OtakKvmOptions
     public string? LegacySecurityCode { get; set; }
 
     /// <summary>
-    /// Which MWB variant the peers speak. <see cref="MwbCompat.Garage"/>
-    /// (SHA-1 PBKDF2) matches the standalone Microsoft Garage MWB 2.2.1.x.
-    /// <see cref="MwbCompat.PowerToys"/> (SHA-512) matches PowerToys' port
-    /// (v0.64+). Default Garage because that is the more widely deployed
-    /// binary in the wild.
+    /// Which MWB variant the peers are expected to speak.
+    /// <see cref="MwbCompat.Garage"/> (SHA-1 PBKDF2) matches the standalone
+    /// Microsoft Garage MWB 2.2.1.x and 1.x; <see cref="MwbCompat.PowerToys"/>
+    /// (SHA-512, fixed salt) matches PowerToys v0.64–v0.100;
+    /// <see cref="MwbCompat.PowerToysSalted"/> (per-connection salt, 100,000
+    /// rounds) matches PowerToys v0.101+. The listeners accept all three
+    /// whatever this says — it only sets which is tried first — and an
+    /// outbound peer without its own <see cref="LegacyOutboundPeer.Compat"/>
+    /// falls back to the other two after this one. Default Garage because
+    /// that is the more widely deployed binary in the wild.
     /// </summary>
     public MwbCompat LegacyCompat { get; set; } = MwbCompat.Garage;
 
@@ -43,6 +48,23 @@ public sealed class OtakKvmOptions
 
     /// <summary>TCP port for the MWB clipboard / file-transfer subconnection.</summary>
     public int LegacyClipboardPort { get; set; } = 15100;
+
+    /// <summary>
+    /// Seconds without any packet after which a legacy session is closed
+    /// and redialled, even when the peer never heartbeats steadily; 0 (the
+    /// default) is off. Only set it when every legacy peer sends something
+    /// at least that often: MWB heartbeats only every 1 to 5 minutes, and
+    /// not at all to a machine missing from its own matrix. Peers that
+    /// heartbeat every few seconds (otak-kvm) are closed after 15 s of
+    /// silence regardless, and a vanished host is found by TCP probes.
+    /// </summary>
+    public int LegacyMaxSilenceSeconds { get; set; }
+
+    /// <summary>
+    /// MWB "Share clipboard": exchange clipboard text with the peers through
+    /// the tray app. False refuses both directions.
+    /// </summary>
+    public bool ShareClipboard { get; set; } = true;
 
     /// <summary>UDP port for the native QUIC listener.</summary>
     public int NativeListenPort { get; set; } = 15201;
@@ -112,7 +134,8 @@ public sealed class OtakKvmOptions
     /// <summary>
     /// Outbound legacy (MWB) peers to keep a connection to. Each entry is
     /// reconnected on failure with exponential backoff and woken on system
-    /// resume (PowerModeChanged). Requires
+    /// resume (PowerModeChanged) and once a network change settles
+    /// (<see cref="NetworkChangeMonitor"/>). Requires
     /// <see cref="LegacySecurityCode"/> to be set.
     /// </summary>
     public List<LegacyOutboundPeer> OutboundLegacyPeers { get; set; } = [];
@@ -124,6 +147,12 @@ public sealed class OtakKvmOptions
     /// addresses or hostnames.
     /// </summary>
     public Dictionary<string, string> IpMappings { get; set; } = [];
+
+    /// <summary>
+    /// Diagnostics log file and periodic health snapshot. Not part of a
+    /// named profile; it always comes from appsettings / environment.
+    /// </summary>
+    public DiagnosticsOptions Diagnostics { get; set; } = new();
 }
 
 /// <summary>
@@ -136,9 +165,11 @@ public sealed class LegacyOutboundPeer
     public int Port { get; set; } = 15101;
 
     /// <summary>
-    /// Per-peer compat override. When null, inherits
-    /// <see cref="OtakKvmOptions.LegacyCompat"/>. Lets a single service
-    /// bridge a Garage 2.2.1 host and a PowerToys MWB host at the same time.
+    /// Per-peer compat override. When null, <see cref="OtakKvmOptions.LegacyCompat"/>
+    /// is tried first and the other variants after it; when set, only this
+    /// variant is tried. Setting it (e.g. <see cref="MwbCompat.PowerToysSalted"/>
+    /// for a PowerToys v0.101+ host) stops the dialler from ever offering
+    /// that peer a weaker key derivation.
     /// </summary>
     public MwbCompat? Compat { get; set; }
 

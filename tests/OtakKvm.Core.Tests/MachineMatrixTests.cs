@@ -32,6 +32,24 @@ public class MachineMatrixTests
     }
 
     [Fact]
+    public void Constructor_RejectsAMachineInTwoSlots()
+    {
+        // Its neighbours would depend on dictionary order (#12).
+        var slots = ImmutableDictionary.CreateBuilder<(int, int), MachineId>();
+        slots[(0, 0)] = new MachineId(1);
+        slots[(1, 1)] = new MachineId(1);
+        Should.Throw<ArgumentException>(() => new MachineMatrix(2, 2, slots.ToImmutable()));
+    }
+
+    [Fact]
+    public void WithSlot_PlacingAMachineASecondTime_Throws_AndEmptyCellsMayRepeat()
+    {
+        var m = MachineMatrix.Empty(2, 2).WithSlot(0, 0, new MachineId(7));
+        Should.Throw<ArgumentException>(() => m.WithSlot(1, 0, new MachineId(7)));
+        m.WithSlot(1, 0, MachineId.None).WithSlot(1, 1, MachineId.None).Slots.Count.ShouldBe(3);
+    }
+
+    [Fact]
     public void ProjectForLegacy_PutsPeerAtOriginAndCollapsesOthers()
     {
         var self = new MachineId(1);

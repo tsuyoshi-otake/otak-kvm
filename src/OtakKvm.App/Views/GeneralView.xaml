@@ -4,75 +4,259 @@
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
     xmlns:ui="http://schemas.lepo.co/wpfui/2022/xaml"
     xmlns:vm="clr-namespace:OtakKvm.App.ViewModels"
-    Title="全般">
+    Title="全般"
+    ScrollViewer.CanContentScroll="False"
+    Foreground="{DynamicResource TextFillColorPrimaryBrush}"
+    Loaded="OnLoaded"
+    Unloaded="OnUnloaded">
     <Page.DataContext>
         <vm:GeneralViewModel />
     </Page.DataContext>
-    <ScrollViewer Padding="24">
-        <StackPanel Orientation="Vertical">
-            <ui:TextBlock
-                FontTypography="TitleLarge"
-                Foreground="{DynamicResource TextFillColorPrimaryBrush}"
-                Text="otak-kvm" />
-            <ui:TextBlock
-                Margin="0,4,0,24"
-                Appearance="Secondary"
-                Text="モダンなソフトウェア KVM と Mouse Without Borders 互換ブリッジ。" />
+    <ScrollViewer Padding="24" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+        <StackPanel>
 
-            <ui:CardExpander IsExpanded="True" Margin="0,0,0,12">
-                <ui:CardExpander.Header>
-                    <StackPanel>
-                        <ui:TextBlock FontTypography="BodyStrong" Text="サービス状態" />
-                        <ui:TextBlock Appearance="Secondary" Text="{Binding StatusHeader}" />
+            <!-- Hero / identity card -->
+            <ui:Card Margin="0,0,0,16" Padding="20">
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+
+                    <StackPanel Grid.Column="0">
+                        <ui:TextBlock
+                            Appearance="Secondary"
+                            FontTypography="Body"
+                            Text="この PC" />
+                        <ui:TextBlock
+                            FontTypography="TitleLarge"
+                            TextTrimming="CharacterEllipsis"
+                            Text="{Binding SelfName}" />
+                        <StackPanel Orientation="Horizontal" Margin="0,6,0,0"
+                                    Visibility="{Binding IsConnected, Converter={StaticResource BooleanToVisibilityConverter}}">
+                            <ui:TextBlock
+                                Appearance="Secondary"
+                                FontFamily="Consolas"
+                                FontSize="12"
+                                Text="{Binding SelfIdHex}" />
+                            <ui:TextBlock
+                                Margin="16,0,0,0"
+                                Appearance="Secondary"
+                                FontSize="12"
+                                Text="{Binding ActiveProfileText}" />
+                        </StackPanel>
+                        <StackPanel Orientation="Horizontal" Margin="0,10,0,0" VerticalAlignment="Center">
+                            <Ellipse
+                                Width="10"
+                                Height="10"
+                                VerticalAlignment="Center"
+                                Fill="{Binding StatusBrush}" />
+                            <ui:TextBlock
+                                Margin="8,0,0,0"
+                                VerticalAlignment="Center"
+                                FontTypography="BodyStrong"
+                                TextWrapping="Wrap"
+                                MaxWidth="620"
+                                Text="{Binding StatusLine}" />
+                        </StackPanel>
                     </StackPanel>
-                </ui:CardExpander.Header>
-                <StackPanel>
-                    <StackPanel Orientation="Horizontal" Margin="0,0,0,12">
+
+                    <StackPanel Grid.Column="1" VerticalAlignment="Top" HorizontalAlignment="Right">
                         <ui:Button
                             Command="{Binding RefreshCommand}"
-                            Content="状態を取得"
-                            Icon="{ui:SymbolIcon ArrowSync24}" />
-                        <ui:Button
-                            Margin="8,0,0,0"
-                            Command="{Binding RestartServiceCommand}"
-                            Content="Service を再起動"
                             Appearance="Secondary"
-                            Icon="{ui:SymbolIcon ArrowClockwise24}" />
+                            Icon="{ui:SymbolIcon ArrowSync24}"
+                            Content="再読み込み"
+                            AutomationProperties.Name="状態を再読み込み" />
+                        <ui:TextBlock
+                            Margin="0,8,0,0"
+                            Appearance="Tertiary"
+                            FontSize="12"
+                            HorizontalAlignment="Right"
+                            Text="{Binding LastUpdatedText}" />
                     </StackPanel>
-                    <ui:TextBlock
-                        FontFamily="Consolas"
-                        TextWrapping="Wrap"
-                        Text="{Binding StatusDetail}" />
-                    <ui:TextBlock
-                        Margin="0,8,0,0"
-                        Appearance="Secondary"
-                        Text="{Binding RestartStatus}"
-                        TextWrapping="Wrap" />
-                </StackPanel>
-            </ui:CardExpander>
+                </Grid>
+            </ui:Card>
 
-            <ui:CardExpander IsExpanded="True" Margin="0,0,0,12">
-                <ui:CardExpander.Header>
+            <!-- Capture off: the mouse can never leave this screen. -->
+            <ui:InfoBar
+                Margin="0,0,0,16"
+                IsClosable="False"
+                IsOpen="{Binding ShowCaptureOffWarning, Mode=OneWay}"
+                Severity="Warning"
+                Title="この PC の入力の共有がオフです"
+                Message="このままでは、この PC のマウスとキーボードでほかの PC を操作できません。「設定」ページで「この PC の入力を共有する」をオンにして保存してください。" />
+
+            <!-- Section: Endpoints -->
+            <ui:TextBlock
+                Margin="4,8,0,8"
+                FontTypography="BodyStrong"
+                Text="通信" />
+
+            <ui:CardControl Margin="0,0,0,6" Icon="{ui:SymbolIcon DesktopSignal24}">
+                <ui:CardControl.Header>
                     <StackPanel>
-                        <ui:TextBlock FontTypography="BodyStrong" Text="Legacy (MWB) 互換" />
-                        <ui:TextBlock Appearance="Secondary" Text="Mouse Without Borders との相互運用" />
+                        <ui:TextBlock FontTypography="BodyStrong" Text="otak-kvm (QUIC)" />
+                        <ui:TextBlock Appearance="Secondary" FontSize="12"
+                                      Text="otak-kvm 同士の暗号化された接続に使います。" />
                     </StackPanel>
-                </ui:CardExpander.Header>
-                <StackPanel>
-                    <ui:TextBlock
-                        Text="{Binding LegacyCompatLabel}"
-                        FontFamily="Consolas" />
-                    <ui:TextBlock
-                        Margin="0,8,0,0"
-                        Appearance="Secondary"
-                        Text="{Binding LegacyStatus}" />
-                    <ui:TextBlock
-                        Margin="0,8,0,0"
-                        Appearance="Secondary"
-                        TextWrapping="Wrap"
-                        Text="互換モードと SecurityCode は appsettings.json (または appsettings.Development.json) の OtakKvm:LegacyCompat / OtakKvm:LegacySecurityCode で設定してください。Garage = 標準 MWB 2.2.1 (SHA-1 / SHA-256)、PowerToys = PowerToys 版 (SHA-512)。" />
+                </ui:CardControl.Header>
+                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                    <Ellipse Width="8" Height="8" VerticalAlignment="Center" Fill="{Binding NativeBrush}" />
+                    <ui:TextBlock Margin="8,0,0,0" VerticalAlignment="Center"
+                                  FontFamily="Consolas" Text="{Binding NativeEndpoint}" />
                 </StackPanel>
-            </ui:CardExpander>
+            </ui:CardControl>
+
+            <ui:CardControl Margin="0,0,0,6" Icon="{ui:SymbolIcon Link24}">
+                <ui:CardControl.Header>
+                    <StackPanel>
+                        <ui:TextBlock FontTypography="BodyStrong" Text="MWB 互換" />
+                        <ui:TextBlock Appearance="Secondary" FontSize="12"
+                                      Text="Mouse without Borders を使っている PC との接続に使います。" />
+                        <StackPanel Orientation="Horizontal"
+                                    Visibility="{Binding IsConnected, Converter={StaticResource BooleanToVisibilityConverter}}">
+                            <ui:TextBlock Appearance="Secondary" FontSize="12"
+                                          Text="{Binding LegacyCompat}" />
+                            <ui:TextBlock Margin="12,0,0,0" Appearance="Secondary" FontSize="12"
+                                          Text="{Binding LegacySecurityStatus}" />
+                        </StackPanel>
+                    </StackPanel>
+                </ui:CardControl.Header>
+                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                    <Ellipse Width="8" Height="8" VerticalAlignment="Center" Fill="{Binding LegacyBrush}" />
+                    <ui:TextBlock Margin="8,0,0,0" VerticalAlignment="Center"
+                                  FontFamily="Consolas" Text="{Binding LegacyEndpoint}" />
+                </StackPanel>
+            </ui:CardControl>
+
+            <ui:CardControl Margin="0,0,0,6" Icon="{ui:SymbolIcon Globe24}">
+                <ui:CardControl.Header>
+                    <StackPanel>
+                        <ui:TextBlock FontTypography="BodyStrong" Text="自動検出 (mDNS)" />
+                        <ui:TextBlock Appearance="Secondary" FontSize="12"
+                                      Text="同じネットワーク上の otak-kvm にこの PC を知らせます。" />
+                    </StackPanel>
+                </ui:CardControl.Header>
+                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                    <Ellipse Width="8" Height="8" VerticalAlignment="Center" Fill="{Binding MdnsBrush}" />
+                    <ui:TextBlock Margin="8,0,0,0" VerticalAlignment="Center"
+                                  FontFamily="Consolas" Text="{Binding MdnsInstance}" />
+                </StackPanel>
+            </ui:CardControl>
+
+            <ui:CardControl Margin="0,0,0,6" Icon="{ui:SymbolIcon Keyboard24}">
+                <ui:CardControl.Header>
+                    <StackPanel>
+                        <ui:TextBlock FontTypography="BodyStrong" Text="この PC の入力の共有" />
+                        <ui:TextBlock Appearance="Secondary" FontSize="12"
+                                      Text="この PC のキーボードとマウスの操作をほかの PC に送ります。" />
+                    </StackPanel>
+                </ui:CardControl.Header>
+                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                    <Ellipse Width="8" Height="8" VerticalAlignment="Center" Fill="{Binding CaptureBrush}" />
+                    <ui:TextBlock Margin="8,0,0,0" VerticalAlignment="Center" Text="{Binding CaptureText}" />
+                </StackPanel>
+            </ui:CardControl>
+
+            <!-- Section: Attached peers -->
+            <ui:TextBlock
+                Margin="4,16,0,8"
+                FontTypography="BodyStrong"
+                Text="接続中の PC" />
+
+            <ui:Card
+                Margin="0,0,0,12"
+                Padding="0"
+                Visibility="{Binding HasPeers, Converter={StaticResource BooleanToVisibilityConverter}}">
+                <ItemsControl ItemsSource="{Binding Peers}">
+                    <ItemsControl.ItemTemplate>
+                        <DataTemplate>
+                            <Grid Margin="16,8,16,8">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto" />
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                    <ColumnDefinition Width="Auto" />
+                                    <ColumnDefinition Width="110" />
+                                </Grid.ColumnDefinitions>
+                                <Ellipse
+                                    Grid.Column="0"
+                                    Width="8"
+                                    Height="8"
+                                    VerticalAlignment="Center"
+                                    Fill="{Binding StateBrush}" />
+                                <ui:TextBlock
+                                    Grid.Column="1"
+                                    Margin="12,0,0,0"
+                                    VerticalAlignment="Center"
+                                    TextTrimming="CharacterEllipsis"
+                                    Text="{Binding Name}" />
+                                <ui:TextBlock
+                                    Grid.Column="2"
+                                    Margin="12,0,0,0"
+                                    VerticalAlignment="Center"
+                                    FontTypography="BodyStrong"
+                                    Foreground="{Binding StateBrush}"
+                                    Text="{Binding State}" />
+                                <Border
+                                    Grid.Column="3"
+                                    Margin="12,0,0,0"
+                                    Padding="6,2"
+                                    CornerRadius="4"
+                                    VerticalAlignment="Center"
+                                    Background="{DynamicResource ControlFillColorDefaultBrush}">
+                                    <ui:TextBlock Appearance="Secondary" FontSize="12" Text="{Binding Kind}" />
+                                </Border>
+                                <ui:TextBlock
+                                    Grid.Column="4"
+                                    Margin="12,0,0,0"
+                                    Appearance="Tertiary"
+                                    FontFamily="Consolas"
+                                    FontSize="12"
+                                    VerticalAlignment="Center"
+                                    HorizontalAlignment="Right"
+                                    Text="{Binding IdHex}" />
+                            </Grid>
+                        </DataTemplate>
+                    </ItemsControl.ItemTemplate>
+                </ItemsControl>
+            </ui:Card>
+
+            <ui:TextBlock
+                Margin="4,0,0,12"
+                Appearance="Secondary"
+                FontSize="12"
+                Text="接続している PC はありません。「ペアリング」ページでほかの PC とペアリングしてください。"
+                Visibility="{Binding NoPeersVisible, Converter={StaticResource BooleanToVisibilityConverter}}" />
+
+            <!-- Section: Service control -->
+            <ui:TextBlock
+                Margin="4,16,0,8"
+                FontTypography="BodyStrong"
+                Text="サービス" />
+
+            <ui:InfoBar
+                Margin="0,0,0,8"
+                IsClosable="True"
+                IsOpen="{Binding HasRestartInfo, Mode=TwoWay}"
+                Severity="Informational"
+                Title="サービスの再起動"
+                Message="{Binding RestartStatus}" />
+
+            <ui:CardControl Margin="0,0,0,6" Icon="{ui:SymbolIcon ArrowClockwise24}">
+                <ui:CardControl.Header>
+                    <StackPanel>
+                        <ui:TextBlock FontTypography="BodyStrong" Text="サービスを再起動" />
+                        <ui:TextBlock Appearance="Secondary" FontSize="12" TextWrapping="Wrap"
+                                      Text="設定を変えたあとや、接続が回復しないときに使います。接続中の PC との接続は数秒間切れます。" />
+                    </StackPanel>
+                </ui:CardControl.Header>
+                <ui:Button
+                    Command="{Binding RestartServiceCommand}"
+                    Content="再起動…" />
+            </ui:CardControl>
+
         </StackPanel>
     </ScrollViewer>
 </Page>

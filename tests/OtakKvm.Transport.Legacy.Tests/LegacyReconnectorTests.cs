@@ -9,17 +9,118 @@ public class LegacyReconnectorTests
 {
     private const string Code = "1234567890ABCDEF";
 
-    [Fact]
-    public void BackoffFor_FollowsLadder()
+    private static readonly double[] LadderSeconds = [1, 2, 4, 8, 16, 30, 30];
+
+    [Theory]
+    [InlineData(0.0, 0.8)]
+    [InlineData(0.5, 1.0)]
+    [InlineData(0.999999, 1.2)]
+    public void Backoff_FollowsTheLadderWithinTwentyPercent(double random, double factor)
     {
-        LegacyReconnector.BackoffFor(0).ShouldBe(TimeSpan.FromSeconds(1));
-        LegacyReconnector.BackoffFor(1).ShouldBe(TimeSpan.FromSeconds(2));
-        LegacyReconnector.BackoffFor(2).ShouldBe(TimeSpan.FromSeconds(4));
-        LegacyReconnector.BackoffFor(3).ShouldBe(TimeSpan.FromSeconds(8));
-        LegacyReconnector.BackoffFor(4).ShouldBe(TimeSpan.FromSeconds(16));
-        LegacyReconnector.BackoffFor(5).ShouldBe(TimeSpan.FromSeconds(30));
-        LegacyReconnector.BackoffFor(10).ShouldBe(TimeSpan.FromSeconds(30));
-        LegacyReconnector.BackoffFor(-1).ShouldBe(TimeSpan.FromSeconds(1));
+        var backoff = LegacyReconnector.CreateBackoff(() => random);
+
+        foreach (var seconds in LadderSeconds)
+        {
+            backoff.NextDelay().TotalSeconds.ShouldBe(seconds * factor, tolerance: 0.001);
+        }
+    }
+
+    [Fact]
+    public void Backoff_WithRealJitter_StaysInRange()
+    {
+        var backoff = LegacyReconnector.CreateBackoff(random: null);
+        var ratios = new List<double>();
+
+        for (var round = 0; round < 210; round++)
+        {
+            if (round % LadderSeconds.Length == 0)
+            {
+                backoff.Reset();
+            }
+
+            var rung = LadderSeconds[round % LadderSeconds.Length];
+            var delay = backoff.NextDelay().TotalSeconds;
+            delay.ShouldBeInRange(rung * 0.8, rung * 1.2);
+            ratios.Add(delay / rung);
+        }
+
+        // Not all identical: the spread is real.
+        ratios.Distinct().Count().ShouldBeGreaterThan(1);
+    }
+
+    [Fact]
+    public async Task ManyWakes_WhileSleeping_BuyOneExtraRound()
+    {
+        // Accepts TCP and hangs up at once, so every round fails fast.
+        using var listener = new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+        var accepts = 0;
+        var acceptLoop = Task.Run(async () =>
+        {
+            while (!cts.IsCancellationRequested)
+            {
+                using var client = await listener.AcceptTcpClientAsync(cts.Token);
+                Interlocked.Increment(ref accepts);
+            }
+        });
+
+        var log = new ListLogger();
+        var clientCtx = new LegacyPeerContext(
+            new MachineId(0xAAAA1111u), "HOST-A", Code, new SystemClock());
+        await using var reconnector = new LegacyReconnector(
+            "127.0.0.1", port, clientCtx, (_, _) => Task.CompletedTask, log,
+            new LegacyReconnectorOptions { Random = () => 0.5 });
+        reconnector.Start();
+
+        // First round failed and the loop picked its 1 s sleep.
+        await Until(() => log.WithId(1016).Count == 1, cts.Token);
+        Volatile.Read(ref accepts).ShouldBe(1);
+
+        for (var i = 0; i < 10; i++)
+        {
+            reconnector.NotifyNetworkResume();
+        }
+
+        await Until(() => Volatile.Read(ref accepts) >= 2 && log.WithId(1016).Count >= 2, cts.Token);
+
+        // The next sleep is a full rung (1 s): no further round may start
+        // inside this window. Without coalescing the 9 spare wakes ran 9
+        // more rounds back to back.
+        await Task.Delay(TimeSpan.FromMilliseconds(400), cts.Token);
+        Volatile.Read(ref accepts).ShouldBe(2);
+        log.WithId(1017).Count.ShouldBe(1);
+        log.WithId(1016)[1].Prop<long>("DelayMs").ShouldBe(1000);
+
+        await cts.CancelAsync();
+        listener.Stop();
+        await Should.ThrowAsync<OperationCanceledException>(() => acceptLoop);
+    }
+
+    [Fact]
+    public async Task PeerThatDropsRightAfterTheHandshake_ClimbsTheBackoff()
+    {
+        await using var harness = DroppingServerHarness.Start(new ManualTimestamp());
+
+        await harness.DropNextSessionAsync();
+        await harness.DropNextSessionAsync();
+
+        // Before the fix every TCP connect reset the ladder, so a peer that
+        // hung up right after the handshake was redialled every second.
+        harness.BackoffDelaysMs().ShouldBe([1000L, 2000L]);
+    }
+
+    [Fact]
+    public async Task SessionThatLasted_StartsTheBackoffOver()
+    {
+        var clock = new ManualTimestamp();
+        await using var harness = DroppingServerHarness.Start(clock);
+
+        await harness.DropNextSessionAsync();
+        await harness.DropNextSessionAsync(beforeDrop: () => clock.Advance(TimeSpan.FromSeconds(61)));
+
+        harness.BackoffDelaysMs().ShouldBe([1000L, 1000L]);
     }
 
     [Fact]
@@ -121,5 +222,85 @@ public class LegacyReconnectorTests
         // The dead port means the onConnected callback should never have
         // fired.
         attemptCount.ShouldBe(0);
+    }
+
+    private static async Task Until(Func<bool> condition, CancellationToken ct)
+    {
+        while (!condition())
+        {
+            await Task.Delay(TimeSpan.FromMilliseconds(10), ct);
+        }
+    }
+
+    /// <summary>Timestamps move only when the test says so; timers stay real.</summary>
+    private sealed class ManualTimestamp : TimeProvider
+    {
+        private long _ticks;
+
+        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+
+        public override long GetTimestamp() => Interlocked.Read(ref _ticks);
+
+        public void Advance(TimeSpan by) => Interlocked.Add(ref _ticks, by.Ticks);
+    }
+
+    /// <summary>
+    /// A real legacy server plus a reconnector dialling it, where the test
+    /// decides when each server-side session hangs up.
+    /// </summary>
+    private sealed class DroppingServerHarness : IAsyncDisposable
+    {
+        private readonly LegacyTcpServer _server;
+        private readonly LegacyReconnector _reconnector;
+        private readonly ListLogger _log = new();
+        private readonly SemaphoreSlim _connected = new(0);
+        private readonly CancellationTokenSource _cts = new(TimeSpan.FromSeconds(60));
+
+        private DroppingServerHarness(TimeProvider clock)
+        {
+            var systemClock = new SystemClock();
+            _server = new LegacyTcpServer(
+                new LegacyPeerContext(new MachineId(0xBBBB2222u), "HOST-B", Code, systemClock),
+                new IPEndPoint(IPAddress.Loopback, 0));
+            _server.Start();
+            _reconnector = new LegacyReconnector(
+                "127.0.0.1", _server.LocalEndPoint.Port,
+                new LegacyPeerContext(new MachineId(0xAAAA1111u), "HOST-A", Code, systemClock),
+                (_, _) =>
+                {
+                    _connected.Release();
+                    return Task.CompletedTask;
+                },
+                _log,
+                new LegacyReconnectorOptions { Random = () => 0.5, TimeProvider = clock });
+            _reconnector.Start();
+        }
+
+        public static DroppingServerHarness Start(TimeProvider clock) => new(clock);
+
+        /// <summary>Wait for the next session, hang it up from the server side, and wait for the loop's next sleep.</summary>
+        public async Task DropNextSessionAsync(Action? beforeDrop = null)
+        {
+            var sleepsBefore = _log.WithId(1016).Count;
+
+            // The client side has recorded its connect time once this fires.
+            await _connected.WaitAsync(_cts.Token);
+            var serverSide = await _server.AcceptedPeers.ReadAsync(_cts.Token);
+            beforeDrop?.Invoke();
+            await serverSide.DisposeAsync();
+
+            await Until(() => _log.WithId(1016).Count > sleepsBefore, _cts.Token);
+        }
+
+        public long[] BackoffDelaysMs() =>
+            _log.WithId(1016).Select(e => e.Prop<long>("DelayMs")).ToArray();
+
+        public async ValueTask DisposeAsync()
+        {
+            await _reconnector.DisposeAsync();
+            await _server.DisposeAsync();
+            _cts.Dispose();
+            _connected.Dispose();
+        }
     }
 }

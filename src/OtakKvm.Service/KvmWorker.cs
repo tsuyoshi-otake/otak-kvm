@@ -8,9 +8,12 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using OtakKvm.Bridge;
 using OtakKvm.Core;
+using OtakKvm.Core.Diagnostics;
 using OtakKvm.Input;
 using OtakKvm.Ipc;
 using OtakKvm.Ipc.JsonRpc;
+using OtakKvm.Service.SessionAgent;
+using OtakKvm.Transport.Legacy.Crypto;
 using OtakKvm.Transport.Legacy.Server;
 using OtakKvm.Transport.Legacy.Session;
 using OtakKvm.Transport.Native.Crypto;
@@ -37,11 +40,20 @@ internal sealed class KvmWorker(
     PacketRouter router,
     IOtakKvmClock clock,
     ProfileStore profiles,
-    MatrixStore matrixStore) : BackgroundService
+    MatrixStore matrixStore,
+    LegacyEndpointHistory endpointHistory,
+    ConfigurationLocks locks,
+    AgentCommandLine? agent = null) : BackgroundService
 {
+    // How long getAgentHealth waits for the hook thread; under the
+    // launcher's own 5 s deadline for the whole answer (#15).
+    internal static readonly TimeSpan AgentHealthHookTimeout = TimeSpan.FromSeconds(2);
+
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         var opts = options.Value;
+        var uptime = System.Diagnostics.Stopwatch.StartNew();
+        var agentProcess = AgentProcess.Current();
         router.SelfId = ResolveSelfId();
         var selfName = !string.IsNullOrWhiteSpace(opts.SelfNameOverride)
             ? opts.SelfNameOverride
@@ -49,8 +61,22 @@ internal sealed class KvmWorker(
         logger.LogInformation(
             "otak-kvm starting: self={SelfId} name='{Name}' nativePort={NativePort} legacyPort={LegacyPort}",
             router.SelfId, selfName, opts.NativeListenPort, opts.LegacyListenPort);
+        LogDiagnosticsSettings(opts.Diagnostics);
 
         await using var bridge = new BridgeService(router, logger);
+
+        // What the tray, getState and the health line show about each link
+        // and listener (#14). The listeners and reconnectors below write it.
+        var connectionStatus = new ConnectionStatusRegistry(logger: logger);
+
+        // Placement rules live in MatrixStore.EnsurePeer; MWB peers get a
+        // fresh MachineId every handshake, so the store matches them by
+        // display name and recycles slots of dead, nameless ids instead of
+        // piling up ghosts.
+        var attachment = new PeerAttachment(
+            (peer, disposeOnDetach) => bridge.AttachPeer(peer, disposeOnDetach),
+            peer => matrixStore.EnsurePeer(router.SelfId, peer.Id, peer.DisplayName, router.HasPeer),
+            logger);
 
         var pinnedPeers = new PeerCertificateStore();
         try
@@ -73,20 +99,22 @@ internal sealed class KvmWorker(
 
         X509Certificate2? nativeCert = null;
         NativeQuicServer? nativeServer = null;
+        var nativeEndpoint = new IPEndPoint(IPAddress.IPv6Any, opts.NativeListenPort);
         try
         {
             nativeCert = SelfSignedCertificate.Generate();
             nativeServer = new NativeQuicServer(
                 nativeCert, router.SelfId, selfName,
-                new IPEndPoint(IPAddress.IPv6Any, opts.NativeListenPort),
+                nativeEndpoint,
                 logger,
                 pinnedPeers: pinnedPeers,
                 pairing: pairing,
                 inboundValidator: inboundValidator);
             await nativeServer.StartAsync(stoppingToken).ConfigureAwait(false);
-            _ = PumpAcceptedAsync(nativeServer.AcceptedPeers, bridge, "native", stoppingToken);
+            _ = PumpAcceptedAsync(nativeServer.AcceptedPeers, attachment, stoppingToken);
             logger.LogInformation(
                 "Native QUIC listener up on {Endpoint}", nativeServer.LocalEndPoint);
+            connectionStatus.ListenerStarted("Native", (nativeServer.LocalEndPoint ?? nativeEndpoint).ToString());
         }
         catch (PlatformNotSupportedException ex)
         {
@@ -97,6 +125,7 @@ internal sealed class KvmWorker(
         catch (Exception ex)
         {
             logger.LogError(ex, "Failed to start native QUIC listener");
+            connectionStatus.ListenerFailed("Native", nativeEndpoint.ToString(), ListenerFailure.ErrorCodeOf(ex), ex.Message);
             nativeCert?.Dispose();
             nativeCert = null;
             nativeServer = null;
@@ -104,51 +133,69 @@ internal sealed class KvmWorker(
 
         LegacyTcpServer? legacyServer = null;
 
-        if (!string.IsNullOrWhiteSpace(opts.LegacySecurityCode))
+        // The MWB listeners need the shared code and refuse a weak one even
+        // when it reached the options without the App (appsettings, env, an
+        // edited profile file).
+        var sharedCodeUsable = SecurityCodeRules.IsAcceptable(opts.LegacySecurityCode);
+        if (sharedCodeUsable)
         {
+            var legacyEndpoint = new IPEndPoint(IPAddress.IPv6Any, opts.LegacyListenPort);
             try
             {
                 var legacyCtx = new LegacyPeerContext(
-                    router.SelfId, selfName, opts.LegacySecurityCode, clock,
+                    router.SelfId, selfName, opts.LegacySecurityCode!, clock,
                     opts.LegacyCompat, SendKeepAlive: true,
-                    InboundIpValidator: inboundValidator);
-                legacyServer = new LegacyTcpServer(
-                    legacyCtx, new IPEndPoint(IPAddress.Any, opts.LegacyListenPort), logger);
+                    InboundIpValidator: inboundValidator,
+                    Liveness: LegacyLivenessFrom(opts));
+                // The IPv6 wildcard listens dual-mode (IPv4 and IPv6), like
+                // the QUIC listener; the clipboard listener does the same.
+                legacyServer = new LegacyTcpServer(legacyCtx, legacyEndpoint, logger);
                 legacyServer.Start();
-                _ = PumpAcceptedAsync(legacyServer.AcceptedPeers, bridge, "legacy", stoppingToken);
+                _ = PumpAcceptedAsync(legacyServer.AcceptedPeers, attachment, stoppingToken);
                 logger.LogInformation(
                     "Legacy MWB listener up on {Endpoint}", legacyServer.LocalEndPoint);
+                connectionStatus.ListenerStarted("Legacy", legacyServer.LocalEndPoint.ToString());
             }
             catch (Exception ex)
             {
                 logger.LogError(ex, "Failed to start legacy MWB listener");
+                connectionStatus.ListenerFailed("Legacy", legacyEndpoint.ToString(), ListenerFailure.ErrorCodeOf(ex), ex.Message);
                 legacyServer = null;
             }
         }
-        else
+        else if (SecurityCodeRules.IsUnset(opts.LegacySecurityCode))
         {
             logger.LogInformation(
-                "OtakKvm:LegacySecurityCode not set — legacy MWB listener disabled.");
+                "No shared MWB key is configured; the MWB listeners stay off.");
+        }
+        else
+        {
+            logger.LogWarning(
+                "The configured shared MWB key is shorter than {MinLength} characters or is not printable ASCII; the MWB listeners stay off.",
+                SecurityCodeRules.MinLength);
         }
 
         OtakKvm.Transport.Legacy.Clipboard.LegacyClipboardChannelServer? clipboardServer = null;
-        if (!string.IsNullOrWhiteSpace(opts.LegacySecurityCode))
+        if (sharedCodeUsable)
         {
+            var clipboardEndpoint = new IPEndPoint(IPAddress.IPv6Any, opts.LegacyClipboardPort);
             try
             {
                 var clipCtx = new OtakKvm.Transport.Legacy.Clipboard.LegacyPeerLite(
                     router.SelfId, selfName, opts.LegacySecurityCode!, opts.LegacyCompat);
                 clipboardServer = new OtakKvm.Transport.Legacy.Clipboard.LegacyClipboardChannelServer(
-                    clipCtx, new IPEndPoint(IPAddress.Any, opts.LegacyClipboardPort), logger);
+                    clipCtx, clipboardEndpoint, logger);
                 clipboardServer.Start();
                 _ = RunClipboardAcceptLoopAsync(clipboardServer, stoppingToken);
                 logger.LogInformation(
                     "Legacy clipboard/file listener up on {Endpoint}",
                     clipboardServer.LocalEndPoint);
+                connectionStatus.ListenerStarted("LegacyClipboard", clipboardServer.LocalEndPoint.ToString());
             }
             catch (Exception ex)
             {
                 logger.LogError(ex, "Failed to start legacy clipboard listener");
+                connectionStatus.ListenerFailed("LegacyClipboard", clipboardEndpoint.ToString(), ListenerFailure.ErrorCodeOf(ex), ex.Message);
                 clipboardServer = null;
             }
         }
@@ -161,7 +208,12 @@ internal sealed class KvmWorker(
         }
 
         // ---- IPC ----
-        await using var ipcServer = new NdjsonRpcServer(OtakKvmIpcConstants.PipeName, logger);
+        // As the session agent, the launcher in session 0 must reach the pipe
+        // for its liveness check; every other client must be in this session.
+        await using var ipcServer = new NdjsonRpcServer(OtakKvmIpcConstants.PipeName, logger, new NdjsonRpcServerOptions
+        {
+            AuthorizeClient = PipeAccess.AllowSessionOrProcess(agent?.ParentProcessId),
+        });
         var localNativeServer = nativeServer;
         var localLegacyServer = legacyServer;
         var localMdns = mdns;
@@ -170,6 +222,30 @@ internal sealed class KvmWorker(
         var localPinnedPeers = pinnedPeers;
         var localPairing = pairing;
         ipcServer.RegisterMethod<string>("ping", (_, _) => Task.FromResult("pong"));
+
+        // The launcher's liveness check (#15): this process answered, and the
+        // hook thread still runs work. Set once input capture has started.
+        InputEngine? hookEngine = null;
+        ipcServer.RegisterMethod<AgentHealthSnapshot>(OtakKvmIpcConstants.GetAgentHealthMethod, async (_, _) =>
+            new AgentHealthSnapshot(
+                Environment.ProcessId,
+                hookEngine is { } hooks ? await hooks.HookThreadRespondsAsync(AgentHealthHookTimeout).ConfigureAwait(false) : null));
+
+        // A link going up or down, or a listener result, reaches the tray at
+        // once instead of on its next poll; it reads the rest with getState.
+        // NotifyAsync never throws for a client; stopping cancels it.
+        void PushLinkChanged() =>
+            _ = ipcServer.NotifyAsync(OtakKvmIpcConstants.LinkChangedNotification, new { }, stoppingToken);
+        connectionStatus.Changed += PushLinkChanged;
+        var clipboardRelay = new ClipboardRelay(
+            router.SelfId,
+            opts.ShareClipboard,
+            dispatch: (evt, innerCt) => router.DispatchLocalAsync(evt, innerCt),
+            notify: (method, payload) => ipcServer.NotifyAsync(method, payload, stoppingToken),
+            hasUserSession: () => ipcServer.HasClients,
+            clock,
+            logger);
+        ipcServer.RegisterMethod<bool>(OtakKvmIpcConstants.PublishClipboardTextMethod, clipboardRelay.HandlePublishRequestAsync);
         ipcServer.RegisterMethod<IReadOnlyList<PairedPeerSnapshot>>("listPairedPeers", (_, _) =>
         {
             var snapshot = localPinnedPeers.Snapshot()
@@ -181,7 +257,7 @@ internal sealed class KvmWorker(
         {
             var name = p?.GetProperty("displayName").GetString() ?? selfName;
             var inv = localPairing.CreateInvitation(name);
-            logger.LogInformation("Pairing invitation created (PIN expires {Expiry:u})", inv.ExpiresAtUtc);
+            logger.LogInformation("Pairing invitation created (expires {Expiry:u})", inv.ExpiresAtUtc);
             return Task.FromResult(new InvitationSnapshot(inv.Pin, inv.ExpiresAtUtc));
         });
         ipcServer.RegisterMethod<bool>("cancelInvite", (p, _) =>
@@ -252,7 +328,12 @@ internal sealed class KvmWorker(
                 Peers: peers,
                 LegacyCompat: localOpts.LegacyCompat.ToString(),
                 LegacySecurityCodeConfigured: !string.IsNullOrWhiteSpace(localOpts.LegacySecurityCode),
-                ActiveProfile: profiles.ReadActiveName()));
+                ActiveProfile: profiles.ReadActiveName(),
+                LockedSettings: locks.Keys,
+                Links: [.. connectionStatus.Links.Select(LinkSnapshot.From)],
+                Listeners: [.. connectionStatus.Listeners.Select(ListenerSnapshot.From)],
+                AgentStartedAt: agentProcess.StartedAt,
+                AgentProcessId: agentProcess.Id));
         });
 
         // ---- Profile management ----
@@ -281,7 +362,7 @@ internal sealed class KvmWorker(
                 return Task.FromResult<ProfileBody?>(null);
             }
 
-            return Task.FromResult<ProfileBody?>(ProfileBodyFromOptions(loaded));
+            return Task.FromResult<ProfileBody?>(IpcPayloadReader.ToProfileBody(loaded));
         });
         ipcServer.RegisterMethod<bool>("saveProfile", (p, _) =>
         {
@@ -292,7 +373,9 @@ internal sealed class KvmWorker(
 
             var name = p.Value.GetProperty("name").GetString() ?? string.Empty;
             var body = p.Value.GetProperty("body");
-            var opts = OptionsFromProfileBody(body);
+            // Codes the App left as "keep" come from the stored profile; a
+            // weak code throws and the App shows the message.
+            var opts = IpcPayloadReader.ReadProfileOptions(body, profiles.Load(name));
             profiles.Save(name, opts);
             logger.LogInformation("Profile '{Name}' saved ({PeerCount} outbound peers)",
                 name, opts.OutboundLegacyPeers.Count);
@@ -342,89 +425,15 @@ internal sealed class KvmWorker(
             }
         });
 
-        ipcServer.RegisterMethod<MatrixSnapshot>("getMatrix", (_, _) =>
-        {
-            var current = matrixStore.Current;
-            var slots = current.Slots
-                .OrderBy(kvp => kvp.Key.Y).ThenBy(kvp => kvp.Key.X)
-                .Select(kvp =>
-                {
-                    var id = kvp.Value;
-                    var isSelf = id == router.SelfId;
-                    var displayName = isSelf
-                        ? selfName
-                        : router.Peers.FirstOrDefault(p => p.Id == id)?.DisplayName
-                            ?? $"0x{id.Value:X8}";
-                    return new MatrixSlot(kvp.Key.X, kvp.Key.Y, id.Value, displayName, isSelf);
-                })
-                .ToArray();
-            return Task.FromResult(new MatrixSnapshot(current.Width, current.Height, slots));
-        });
-        ipcServer.RegisterMethod<bool>("saveMatrix", (p, _) =>
-        {
-            if (p is null || !p.Value.TryGetProperty("layout", out var layoutProp))
-            {
-                return Task.FromResult(false);
-            }
-
-            var width = layoutProp.GetProperty("Width").GetInt32();
-            var height = layoutProp.GetProperty("Height").GetInt32();
-            var builder = System.Collections.Immutable.ImmutableDictionary
-                .CreateBuilder<(int, int), MachineId>();
-            if (layoutProp.TryGetProperty("Slots", out var slotsProp))
-            {
-                foreach (var s in slotsProp.EnumerateArray())
-                {
-                    var x = s.GetProperty("X").GetInt32();
-                    var y = s.GetProperty("Y").GetInt32();
-                    var idValue = s.GetProperty("MachineId").GetUInt32();
-                    builder[(x, y)] = new MachineId(idValue);
-                }
-            }
-
-            matrixStore.Save(new MachineMatrix(width, height, builder.ToImmutable()));
-            logger.LogInformation(
-                "Matrix saved ({Width}x{Height}, {Count} slots)", width, height, builder.Count);
-            return Task.FromResult(true);
-        });
-        ipcServer.RegisterMethod<bool>("switchActiveMachine", (p, _) =>
-        {
-            // Phase A: no live switcher yet (wired when CaptureInput=true in
-            // a follow-up). Accept the request but treat as informational.
-            var id = p?.GetProperty("machineId").GetUInt32() ?? 0;
-            logger.LogInformation("switchActiveMachine requested → 0x{Id:X8}", id);
-            return Task.FromResult(true);
-        });
-        ipcServer.RegisterMethod<bool>("uploadFile", async (p, innerCt) =>
-        {
-            if (p is null || string.IsNullOrWhiteSpace(opts.LegacySecurityCode))
-            {
-                return false;
-            }
-
-            var host = p.Value.GetProperty("host").GetString()
-                ?? throw new ArgumentException("host");
-            var port = p.Value.TryGetProperty("port", out var portProp)
-                ? portProp.GetInt32()
-                : opts.LegacyClipboardPort;
-            var path = p.Value.GetProperty("path").GetString()
-                ?? throw new ArgumentException("path");
-
-            var bytes = await File.ReadAllBytesAsync(path, innerCt).ConfigureAwait(false);
-            var name = Path.GetFileName(path);
-            var header = new OtakKvm.Transport.Legacy.Clipboard.LegacyClipboardHeader(
-                bytes.Length, $"file:{name}");
-
-            var ctx = new OtakKvm.Transport.Legacy.Clipboard.LegacyPeerLite(
-                router.SelfId, selfName, opts.LegacySecurityCode!, opts.LegacyCompat);
-            var client = new OtakKvm.Transport.Legacy.Clipboard.LegacyClipboardChannelClient(ctx, logger);
-
-            var endpoint = new IPEndPoint(await ResolveHostAsync(host).ConfigureAwait(false), port);
-            await client.SendAsync(endpoint, header, bytes, push: false, innerCt).ConfigureAwait(false);
-            logger.LogInformation(
-                "Uploaded {Bytes} bytes to {Endpoint} as '{Name}'", bytes.Length, endpoint, name);
-            return true;
-        });
+        var matrixRequests = new MatrixIpcHandler(matrixStore, router.SelfId, selfName, () => router.Peers, logger);
+        ipcServer.RegisterMethod<MatrixSnapshot>("getMatrix", matrixRequests.GetAsync);
+        ipcServer.RegisterMethod<MatrixSaveResult>("saveMatrix", matrixRequests.SaveAsync);
+        // The switcher is built after the server starts; requests fail with
+        // an error until it is bound below (#13).
+        var switchRequests = new IpcSwitchHandler(logger);
+        ipcServer.RegisterMethod<bool>("switchActiveMachine", switchRequests.HandleAsync);
+        var uploads = new FileUploadHandler(opts, () => router.Peers, router.SelfId, selfName, logger);
+        ipcServer.RegisterMethod<bool>("uploadFile", uploads.HandleAsync);
 
         ipcServer.Start();
         logger.LogInformation("IPC server listening on pipe \\\\.\\pipe\\{Pipe}",
@@ -441,60 +450,80 @@ internal sealed class KvmWorker(
                     continue;
                 }
 
-                var peerCode = !string.IsNullOrWhiteSpace(entry.SecurityCode)
+                var peerCode = !SecurityCodeRules.IsUnset(entry.SecurityCode)
                     ? entry.SecurityCode
                     : opts.LegacySecurityCode;
-                if (string.IsNullOrWhiteSpace(peerCode))
+                if (SecurityCodeRules.IsUnset(peerCode))
                 {
                     logger.LogWarning(
-                        "Skipping outbound legacy peer {Host}:{Port} — no SecurityCode set (per-peer or top-level)",
+                        "Skipping outbound legacy peer {Host}:{Port}: no MWB key for it (per-peer or shared)",
                         entry.Host, entry.Port);
                     continue;
                 }
 
-                var peerCompat = entry.Compat ?? opts.LegacyCompat;
-                var legacyCtx = new LegacyPeerContext(
-                    router.SelfId, selfName, peerCode, clock,
-                    peerCompat, SendKeepAlive: true);
+                if (!SecurityCodeRules.IsAcceptable(peerCode))
+                {
+                    logger.LogWarning(
+                        "Skipping outbound legacy peer {Host}:{Port}: its MWB key is shorter than {MinLength} characters or is not printable ASCII",
+                        entry.Host, entry.Port, SecurityCodeRules.MinLength);
+                    continue;
+                }
+
+                var candidates = LegacyCompatPlanner.BuildCandidates(entry, opts.LegacyCompat);
+                var peerCodeLocal = peerCode!;   // capture non-null for the closure
+                LegacyPeerContext BuildContext(MwbCompat compat) =>
+                    new(router.SelfId, selfName, peerCodeLocal, clock,
+                        compat, SendKeepAlive: true, Liveness: LegacyLivenessFrom(opts));
+
                 var reconnector = new LegacyReconnector(
-                    entry.Host, entry.Port, legacyCtx,
-                    async (peer, _) =>
+                    entry.Host, candidates, BuildContext,
+                    (peer, _) =>
                     {
-                        try
-                        {
-                            bridge.AttachPeer(peer);
-                        }
-                        catch (Exception ex)
-                        {
-                            logger.LogWarning(ex, "Failed to attach outbound legacy peer {Id}", peer.Id);
-                        }
-                        await Task.CompletedTask;
+                        // Owned by the reconnector, which disposes it after
+                        // the drop; a session the bridge rejects throws back
+                        // to it, so it is closed and redialled.
+                        attachment.AttachOutbound(peer);
+                        return Task.CompletedTask;
                     },
-                    logger);
+                    logger,
+                    endpointHistory.OptionsFor(entry.Host) with
+                    {
+                        Status = connectionStatus.Register(entry.Host, "Legacy"),
+                    });
                 reconnector.Start();
                 reconnectors.Add(reconnector);
+                var remembered = endpointHistory.Get(entry.Host);
                 logger.LogInformation(
-                    "Legacy reconnector started for {Host}:{Port}", entry.Host, entry.Port);
+                    "Legacy reconnector started for {Host} ({Count} candidate(s), remembered {Remembered})",
+                    entry.Host,
+                    candidates.Count,
+                    remembered is null
+                        ? "none"
+                        : $"{remembered.Candidate.Port} [{remembered.Candidate.Compat}]"
+                            + (candidates.Contains(remembered.Candidate) ? string.Empty : " (no longer offered)")
+                            + $" at {remembered.Address}");
             }
         }
 
-        void OnPowerModeChanged(object? _, Microsoft.Win32.PowerModeChangedEventArgs args)
+        // A resume or a settled network change cuts every reconnector's
+        // backoff short. Both are subscribed even without reconnectors so
+        // the log shows them next to inbound disconnects (1028, 1029).
+        int WakeReconnectors()
         {
-            if (args.Mode == Microsoft.Win32.PowerModes.Resume)
+            foreach (var r in reconnectors)
             {
-                logger.LogInformation(
-                    "System resume detected; notifying {Count} reconnector(s)", reconnectors.Count);
-                foreach (var r in reconnectors)
-                {
-                    r.NotifyNetworkResume();
-                }
+                r.NotifyNetworkResume();
             }
+
+            return reconnectors.Count;
         }
 
-        if (reconnectors.Count > 0)
-        {
-            Microsoft.Win32.SystemEvents.PowerModeChanged += OnPowerModeChanged;
-        }
+        void OnPowerModeChanged(object? _, Microsoft.Win32.PowerModeChangedEventArgs args) =>
+            PowerModeWake.Handle(args.Mode, logger, WakeReconnectors);
+
+        Microsoft.Win32.SystemEvents.PowerModeChanged += OnPowerModeChanged;
+        var networkMonitor = new NetworkChangeMonitor(
+            new SystemNetworkChangeSource(), TimeProvider.System, logger, WakeReconnectors);
 
         using var engine = new InputEngine(logger);
         engine.EdgeDetector.BlockAtCorners = opts.BlockAtCorners;
@@ -509,12 +538,41 @@ internal sealed class KvmWorker(
         var switcher = new OtakKvm.Input.Switching.MachineSwitcher(
             ownership,
             () => matrixStore.Current,
+            // The router never waits for a peer (#20); the discarded task is already complete.
             sendRemote: evt => _ = router.DispatchLocalAsync(evt, stoppingToken),
             parkLocalCursor: pos => OtakKvm.Input.Switching.CursorParker.SetCursorPosPx(pos.x, pos.y),
             logger: logger,
-            easyMouse: easyMouse);
+            easyMouse: easyMouse,
+            isReachable: router.HasPeer);
         switcher.HideCursorWhenRemote = opts.HideCursorWhenRemote;
         engine.AttachSwitcher(switcher);
+        engine.AttachOwnership(ownership);
+
+        var sessionLoss = new SessionLossHandler(
+            id => switcher.ReturnLocalIfUnreachable(id, OtakKvm.Input.Switching.SwitchTrigger.SessionLoss),
+            () => router.Peers,
+            attachment.PlaceInMatrix,
+            logger);
+        bridge.PeerDetached += sessionLoss.OnPeerDetached;
+        var remoteInput = new RemoteInputDelivery(
+            router.SelfId, engine.Inject, new OtakKvm.Input.Injection.SoftwareSas(logger), logger: logger);
+        router.DeliverLocal = (source, evt) =>
+        {
+            if (!clipboardRelay.TryDeliverRemote(evt))
+            {
+                remoteInput.Deliver(source, evt);
+            }
+        };
+        // A session that drops while its keys are down here must not leave them stuck (#9).
+        Action<IPeer> releaseHeldInput = remoteInput.ReleaseHeldFrom;
+        bridge.PeerDetached += releaseHeldInput;
+
+        // Lock, unlock and session changes hide key-ups from the hooks, so
+        // the captured key state is cleared on each one (#38). Desktop
+        // switches (UAC, Ctrl+Alt+Del screen) are caught by the engine.
+        void OnSessionSwitch(object? _, Microsoft.Win32.SessionSwitchEventArgs args) =>
+            engine.ResetInputState(args.Reason.ToString());
+        Microsoft.Win32.SystemEvents.SessionSwitch += OnSessionSwitch;
 
         OtakKvm.Input.Switching.ScreenSaverGuard? screenSaverGuard = null;
         if (opts.BlockScreenSaverOnOtherMachines)
@@ -528,6 +586,8 @@ internal sealed class KvmWorker(
         }
         engine.HotkeyFired += action =>
         {
+            // Action is an enum name; the key combination itself is never logged.
+            logger.LogInformation(KvmLogEvents.HotkeyFired, "Hotkey fired: {Action}", action);
             switch (action)
             {
                 case OtakKvm.Input.Hotkeys.HotkeyAction.SwitchToMachine1:
@@ -552,14 +612,19 @@ internal sealed class KvmWorker(
                     logger.LogInformation("Reconnect-all requested via hotkey");
                     break;
                 case OtakKvm.Input.Hotkeys.HotkeyAction.SendCad:
-                    foreach (var evt in OtakKvm.Input.Injection.SecureAttentionSequence.Build(router.SelfId))
+                    // Only the machine that has the input gets it (#25);
+                    // None (ALL PC mode) still reaches every peer.
+                    var cadTarget = ownership.ActiveMachine;
+                    if (cadTarget == router.SelfId)
+                    {
+                        logger.LogInformation("CAD hotkey ignored: this PC has the input");
+                        break;
+                    }
+                    foreach (var evt in OtakKvm.Input.Injection.SecureAttentionSequence.Build(router.SelfId, cadTarget))
                     {
                         _ = router.DispatchLocalAsync(evt, stoppingToken);
                     }
-                    logger.LogInformation("CAD sequence dispatched to peers");
-                    break;
-                case OtakKvm.Input.Hotkeys.HotkeyAction.ScreenCapture:
-                    _ = ipcServer.NotifyAsync("hotkeyFired", new { action = action.ToString() });
+                    logger.LogInformation("CAD sequence dispatched to {Target}", cadTarget);
                     break;
                 case OtakKvm.Input.Hotkeys.HotkeyAction.ShowSettings:
                 case OtakKvm.Input.Hotkeys.HotkeyAction.ExitApp:
@@ -567,14 +632,43 @@ internal sealed class KvmWorker(
                     logger.LogInformation("Hotkey {Action} pushed to App", action);
                     break;
                 default:
-                    logger.LogInformation("Hotkey fired: {Action}", action);
                     break;
             }
         };
 
+        // Periodic health snapshot (EventId 9001) plus the duplicate-session
+        // warning (9004). Observes only; started after every piece it reads exists.
+        HealthReporter? healthReporter = null;
+        if (opts.Diagnostics.HealthInterval is { } healthInterval)
+        {
+            healthReporter = new HealthReporter(
+                () => HealthSnapshot.Collect(
+                    router,
+                    ownership.ActiveMachine,
+                    matrixStore.Current,
+                    matrixStore.NameOf,
+                    switcher.CommittedSwitches,
+                    switcher.RefusedAttempts,
+                    uptime.Elapsed,
+                    connectionStatus.Links,
+                    agentProcess),
+                logger,
+                healthInterval,
+                beforeSnapshot: () =>
+                {
+                    router.FlushSuppressedLogs();
+                    switcher.FlushSuppressedLogs();
+                });
+            healthReporter.Start();
+        }
+
         if (opts.CaptureInput)
         {
+            // Throws when the hooks fail or do not install within the
+            // deadline (3054): the host stops and the launcher starts the
+            // agent again, instead of running on with no capture (#36).
             engine.Start(router.SelfId);
+            hookEngine = engine;
             captureDrain = Task.Run(
                 () => DrainCapturedAsync(engine, stoppingToken),
                 CancellationToken.None);
@@ -585,6 +679,8 @@ internal sealed class KvmWorker(
             logger.LogInformation(
                 "Input capture disabled (set OtakKvm:CaptureInput=true to enable).");
         }
+
+        switchRequests.Bind(switcher, ownership, captureEnabled: opts.CaptureInput);
 
         try
         {
@@ -597,10 +693,21 @@ internal sealed class KvmWorker(
 
         logger.LogInformation("otak-kvm shutting down");
 
-        if (reconnectors.Count > 0)
+        if (healthReporter is not null)
         {
-            Microsoft.Win32.SystemEvents.PowerModeChanged -= OnPowerModeChanged;
+            await healthReporter.DisposeAsync().ConfigureAwait(false);
         }
+
+        // Stop injecting and reacting to drops before the engine and the
+        // sessions are torn down underneath these callbacks.
+        router.DeliverLocal = null;
+        bridge.PeerDetached -= sessionLoss.OnPeerDetached;
+        bridge.PeerDetached -= releaseHeldInput;
+        Microsoft.Win32.SystemEvents.SessionSwitch -= OnSessionSwitch;
+
+        Microsoft.Win32.SystemEvents.PowerModeChanged -= OnPowerModeChanged;
+        networkMonitor.Dispose();
+        connectionStatus.Changed -= PushLinkChanged;
 
         foreach (var r in reconnectors)
         {
@@ -635,18 +742,6 @@ internal sealed class KvmWorker(
         }
 
         nativeCert?.Dispose();
-    }
-
-    private static async Task<IPAddress> ResolveHostAsync(string host)
-    {
-        if (IPAddress.TryParse(host, out var ip))
-        {
-            return ip;
-        }
-
-        var addresses = await System.Net.Dns.GetHostAddressesAsync(host).ConfigureAwait(false);
-        return addresses.FirstOrDefault(a => a.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork)
-            ?? addresses.First();
     }
 
     private async Task RunClipboardAcceptLoopAsync(
@@ -700,10 +795,9 @@ internal sealed class KvmWorker(
         }
     }
 
-    private async Task PumpAcceptedAsync<TPeer>(
+    private static async Task PumpAcceptedAsync<TPeer>(
         System.Threading.Channels.ChannelReader<TPeer> reader,
-        BridgeService bridge,
-        string kind,
+        PeerAttachment attachment,
         CancellationToken ct)
         where TPeer : IPeer
     {
@@ -711,18 +805,34 @@ internal sealed class KvmWorker(
         {
             await foreach (var peer in reader.ReadAllAsync(ct).ConfigureAwait(false))
             {
-                try
-                {
-                    bridge.AttachPeer(peer);
-                }
-                catch (Exception ex)
-                {
-                    logger.LogWarning(ex, "Failed to attach {Kind} peer {Id}", kind, peer.Id);
-                    await peer.DisposeAsync().ConfigureAwait(false);
-                }
+                // Inbound sessions have no other owner: the bridge disposes
+                // them once they leave the router, and a rejected one is
+                // disposed here. Never throws.
+                await attachment.AttachInboundAsync(peer).ConfigureAwait(false);
             }
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+    }
+
+    /// <summary>
+    /// One line at startup stating what the diagnostics settings resolved to,
+    /// so a log reader knows whether a missing file is configuration.
+    /// </summary>
+    private void LogDiagnosticsSettings(DiagnosticsOptions diagnostics)
+    {
+        logger.Log(
+            diagnostics.MinimumLevelIsValid ? LogLevel.Information : LogLevel.Warning,
+            KvmLogEvents.DiagnosticsConfigured,
+            "Diagnostics: enabled={Enabled} directory={Directory} minimumLevel={MinimumLevel} minimumLevelValid={MinimumLevelValid} "
+            + "healthIntervalSeconds={HealthIntervalSeconds} retainedDays={RetainedDays} retainedFileCount={RetainedFileCount} maxFileSizeMegabytes={MaxFileSizeMegabytes}",
+            diagnostics.Enabled,
+            DiagnosticsLogging.DefaultLogDirectory,
+            diagnostics.EffectiveMinimumLevel,
+            diagnostics.MinimumLevelIsValid,
+            diagnostics.HealthIntervalSeconds,
+            diagnostics.RetainedDays,
+            diagnostics.RetainedFileCount,
+            diagnostics.MaxFileSizeMegabytes);
     }
 
     private async Task DrainCapturedAsync(InputEngine engine, CancellationToken ct)
@@ -737,96 +847,11 @@ internal sealed class KvmWorker(
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
     }
 
-    private static ProfileBody ProfileBodyFromOptions(OtakKvmOptions opts) =>
-        new(
-            LegacySecurityCode: opts.LegacySecurityCode,
-            LegacyCompat: opts.LegacyCompat.ToString(),
-            LegacyListenPort: opts.LegacyListenPort,
-            NativeListenPort: opts.NativeListenPort,
-            CaptureInput: opts.CaptureInput,
-            AdvertiseMdns: opts.AdvertiseMdns,
-            SelfNameOverride: opts.SelfNameOverride,
-            OutboundLegacyPeers: [.. opts.OutboundLegacyPeers
-                .Select(e => new ProfileOutboundPeer(
-                    Host: e.Host,
-                    Port: e.Port,
-                    Compat: e.Compat?.ToString(),
-                    SecurityCode: e.SecurityCode,
-                    DisplayName: e.DisplayName))],
-            IpMappings: opts.IpMappings);
-
-    private static OtakKvmOptions OptionsFromProfileBody(System.Text.Json.JsonElement body)
+    /// <summary>Liveness for every legacy session: the defaults plus <see cref="OtakKvmOptions.LegacyMaxSilenceSeconds"/> when it is above 0.</summary>
+    internal static LegacyLiveness LegacyLivenessFrom(OtakKvmOptions opts) => LegacyLiveness.Default with
     {
-        static string? StrOrNull(System.Text.Json.JsonElement e, string prop) =>
-            e.TryGetProperty(prop, out var v)
-                && v.ValueKind is not System.Text.Json.JsonValueKind.Null
-                ? v.GetString()
-                : null;
-        static int IntOr(System.Text.Json.JsonElement e, string prop, int fallback) =>
-            e.TryGetProperty(prop, out var v)
-                && v.ValueKind is System.Text.Json.JsonValueKind.Number
-                ? v.GetInt32()
-                : fallback;
-        static bool BoolOr(System.Text.Json.JsonElement e, string prop, bool fallback) =>
-            e.TryGetProperty(prop, out var v)
-                && v.ValueKind is System.Text.Json.JsonValueKind.True or System.Text.Json.JsonValueKind.False
-                ? v.GetBoolean()
-                : fallback;
-        static OtakKvm.Transport.Legacy.Crypto.MwbCompat CompatOrDefault(string? raw) =>
-            raw is not null
-                && Enum.TryParse<OtakKvm.Transport.Legacy.Crypto.MwbCompat>(raw, true, out var parsed)
-                ? parsed
-                : OtakKvm.Transport.Legacy.Crypto.MwbCompat.Garage;
-
-        var opts = new OtakKvmOptions
-        {
-            LegacySecurityCode = StrOrNull(body, "LegacySecurityCode"),
-            LegacyCompat = CompatOrDefault(StrOrNull(body, "LegacyCompat")),
-            LegacyListenPort = IntOr(body, "LegacyListenPort", 15101),
-            NativeListenPort = IntOr(body, "NativeListenPort", 15201),
-            CaptureInput = BoolOr(body, "CaptureInput", false),
-            AdvertiseMdns = BoolOr(body, "AdvertiseMdns", true),
-            SelfNameOverride = StrOrNull(body, "SelfNameOverride"),
-        };
-
-        if (body.TryGetProperty("IpMappings", out var mappings)
-            && mappings.ValueKind == System.Text.Json.JsonValueKind.Object)
-        {
-            foreach (var prop in mappings.EnumerateObject())
-            {
-                if (prop.Value.ValueKind == System.Text.Json.JsonValueKind.String)
-                {
-                    opts.IpMappings[prop.Name] = prop.Value.GetString() ?? string.Empty;
-                }
-            }
-        }
-
-        if (body.TryGetProperty("OutboundLegacyPeers", out var peers)
-            && peers.ValueKind == System.Text.Json.JsonValueKind.Array)
-        {
-            foreach (var entry in peers.EnumerateArray())
-            {
-                var host = StrOrNull(entry, "Host");
-                if (string.IsNullOrWhiteSpace(host))
-                {
-                    continue;
-                }
-
-                opts.OutboundLegacyPeers.Add(new LegacyOutboundPeer
-                {
-                    Host = host,
-                    Port = IntOr(entry, "Port", 15101),
-                    Compat = StrOrNull(entry, "Compat") is { } c
-                        ? CompatOrDefault(c)
-                        : null,
-                    SecurityCode = StrOrNull(entry, "SecurityCode"),
-                    DisplayName = StrOrNull(entry, "DisplayName"),
-                });
-            }
-        }
-
-        return opts;
-    }
+        MaxSilence = opts.LegacyMaxSilenceSeconds > 0 ? TimeSpan.FromSeconds(opts.LegacyMaxSilenceSeconds) : null,
+    };
 
     private static MachineId ResolveSelfId()
     {
