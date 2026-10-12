@@ -187,14 +187,8 @@ public class LegacyReconnectorTests
     [Fact]
     public async Task Reconnector_AgainstDeadPort_BacksOffAndRetries()
     {
-        // Find an unused loopback port by binding then closing.
-        int deadPort;
-        using (var probe = new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0))
-        {
-            probe.Start();
-            deadPort = ((IPEndPoint)probe.LocalEndpoint).Port;
-            probe.Stop();
-        }
+        using var dead = new DeadPort();
+        var deadPort = dead.Port;
 
         var clock = new SystemClock();
         var clientCtx = new LegacyPeerContext(
