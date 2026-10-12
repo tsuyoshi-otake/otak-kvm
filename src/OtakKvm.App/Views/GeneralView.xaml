@@ -5,6 +5,7 @@
     xmlns:ui="http://schemas.lepo.co/wpfui/2022/xaml"
     xmlns:vm="clr-namespace:OtakKvm.App.ViewModels"
     Title="全般"
+    ScrollViewer.CanContentScroll="False"
     Foreground="{DynamicResource TextFillColorPrimaryBrush}"
     Loaded="OnLoaded"
     Unloaded="OnUnloaded">

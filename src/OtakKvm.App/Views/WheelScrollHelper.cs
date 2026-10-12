@@ -2,25 +2,32 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Media.Media3D;
 
 namespace OtakKvm.App.Views;
 
 /// <summary>
-/// Work-around for WPF-UI 3.x's <c>NavigationView</c>: when a
-/// <see cref="ScrollViewer"/> is placed as the root of a hosted
-/// <see cref="Page"/>, wheel events sometimes never reach it (the
-/// outer navigation frame swallows them). Hooking
-/// <see cref="UIElement.PreviewMouseWheel"/> on the outer ScrollViewer
-/// and manually advancing the offset makes wheel scrolling behave
-/// intuitively.
-///
-/// Descendant ScrollViewers (inside a ListBox, Matrix palette, etc.)
-/// still get a chance to scroll first — we only intercept when the
-/// hit-tested source has no scrollable ancestor between itself and the
-/// outer ScrollViewer.
+/// Passes the mouse wheel on to a page's <see cref="ScrollViewer"/> when the
+/// pointer is over a nested control that has its own ScrollViewer but
+/// nothing to scroll (the Matrix palette, a single-line text box). A
+/// ScrollViewer marks every wheel event handled, even one it cannot use, so
+/// without this the page stops scrolling wherever such a control is under
+/// the pointer.
 /// </summary>
+/// <remarks>
+/// <para>Anywhere else the page's ScrollViewer scrolls by itself, a nested
+/// control that can scroll keeps the wheel, and a popup (an open ComboBox
+/// list) is outside the page's visual tree, so its wheel is left alone.</para>
+/// <para>The page must set <c>ScrollViewer.CanContentScroll="False"</c>.
+/// Otherwise WPF-UI's NavigationView wraps it in a scroller of its own that
+/// measures the page at infinite height, so the page's ScrollViewer never
+/// has anything to scroll and the wheel does nothing anywhere.</para>
+/// </remarks>
 internal static class WheelScrollHelper
 {
+    // ScrollViewer's own line height for physical scrolling.
+    private const double LineHeight = 16;
+
     public static void Attach(ScrollViewer outer)
     {
         outer.PreviewMouseWheel += OnPreviewMouseWheel;
@@ -28,28 +35,50 @@ internal static class WheelScrollHelper
 
     private static void OnPreviewMouseWheel(object sender, MouseWheelEventArgs e)
     {
-        if (e.Handled)
+        var outer = (ScrollViewer)sender;
+        if (e.Handled || !ShouldForward(outer, e.OriginalSource as DependencyObject))
         {
             return;
         }
 
-        var outer = (ScrollViewer)sender;
+        // As far per notch as the ScrollViewer itself would go.
+        var lines = SystemParameters.WheelScrollLines;
+        var step = lines < 0 ? outer.ViewportHeight : LineHeight * lines;
+        outer.ScrollToVerticalOffset(outer.VerticalOffset - (e.Delta / (double)Mouse.MouseWheelDeltaForOneLine * step));
+        e.Handled = true;
+    }
 
-        // If the wheel event is happening inside a nested ScrollViewer
-        // (a ListBox's inner scroller, for instance), let that one
-        // handle it first — only take over when the event really has
-        // nowhere else to go.
-        for (var node = e.OriginalSource as DependencyObject; node != null && node != outer;
-             node = VisualTreeHelper.GetParent(node))
+    /// <summary>
+    /// Whether a wheel event from <paramref name="source"/> should scroll
+    /// <paramref name="outer"/> here: the page can scroll, the source is
+    /// inside it, and between them is a ScrollViewer with nothing to scroll
+    /// but none that can.
+    /// </summary>
+    internal static bool ShouldForward(ScrollViewer outer, DependencyObject? source)
+    {
+        if (outer.ScrollableHeight <= 0)
         {
-            if (node is ScrollViewer inner && inner != outer
-                && inner.ScrollableHeight > 0)
-            {
-                return;
-            }
+            return false;
         }
 
-        outer.ScrollToVerticalOffset(outer.VerticalOffset - e.Delta);
-        e.Handled = true;
+        var blocked = false;
+        var node = source;
+        while (node is not null && !ReferenceEquals(node, outer))
+        {
+            if (node is ScrollViewer inner)
+            {
+                if (inner.ScrollableHeight > 0)
+                {
+                    return false;   // it scrolls by itself
+                }
+
+                blocked = true;
+            }
+
+            // A text element (a Run) has no visual parent; its owner does.
+            node = node is Visual or Visual3D ? VisualTreeHelper.GetParent(node) : LogicalTreeHelper.GetParent(node);
+        }
+
+        return node is not null && blocked;
     }
 }

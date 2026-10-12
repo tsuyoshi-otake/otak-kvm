@@ -4,6 +4,7 @@
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
     xmlns:ui="http://schemas.lepo.co/wpfui/2022/xaml"
     Title="バージョン情報"
+    ScrollViewer.CanContentScroll="False"
     Foreground="{DynamicResource TextFillColorPrimaryBrush}">
     <ScrollViewer Padding="24" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
         <StackPanel MaxWidth="720" HorizontalAlignment="Left">
