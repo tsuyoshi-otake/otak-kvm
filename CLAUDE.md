@@ -85,8 +85,10 @@ without an explicit design decision.
   - installed Windows Service (`LocalSystem`, session 0): only
     `SessionAgent/SessionAgentLauncher`. Session 0 hooks see no user input
     and `SendInput` reaches no user desktop, so it starts a copy of itself
-    as SYSTEM in the console session (`WtsSessionAgentHost`: duplicated
-    token + `TokenSessionId` + `CreateProcessAsUser` on `winsta0\default`,
+    as SYSTEM in the console session (`WtsSessionAgentHost`: a copy of
+    its token that keeps only SeChangeNotify / SeTcb / SeImpersonate
+    (`AgentToken`, #35; the agent logs what it holds as 9008) +
+    `TokenSessionId` + `CreateProcessAsUser` on `winsta0\default`,
     MWB's design), restarts it with backoff (also after 3 missed
     `getAgentHealth` liveness checks, one every 10 s), moves it on a
     console session change, and writes its phase to

@@ -1,11 +1,13 @@
+using System.ComponentModel;
 using System.Runtime.InteropServices;
 
 namespace OtakKvm.Service.SessionAgent;
 
 /// <summary>
 /// The Win32 calls that start the session agent: read the console session,
-/// duplicate the Service's own SYSTEM token, retarget it to that session and
-/// create the process on the session's interactive desktop.
+/// copy the Service's own SYSTEM token without the privileges the agent does
+/// not use (<see cref="AgentToken"/>), retarget it to that session and create
+/// the process on the session's interactive desktop.
 /// </summary>
 internal static partial class SessionAgentNativeMethods
 {
@@ -13,14 +15,11 @@ internal static partial class SessionAgentNativeMethods
 
     public const uint TOKEN_DUPLICATE = 0x0002;
     public const uint TOKEN_QUERY = 0x0008;
-    public const uint TOKEN_ASSIGN_PRIMARY = 0x0001;
-    public const uint TOKEN_ADJUST_DEFAULT = 0x0080;
-    public const uint TOKEN_ADJUST_SESSIONID = 0x0100;
-    public const uint MAXIMUM_ALLOWED = 0x02000000;
 
-    public const int SecurityImpersonation = 2;
-    public const int TokenPrimary = 1;
+    public const int TokenPrivileges = 3;
     public const int TokenSessionId = 12;
+
+    public const int ErrorInsufficientBuffer = 122;
 
     public const uint CREATE_NO_WINDOW = 0x08000000;
     public const uint CREATE_UNICODE_ENVIRONMENT = 0x00000400;
@@ -50,6 +49,20 @@ internal static partial class SessionAgentNativeMethods
     }
 
     [StructLayout(LayoutKind.Sequential)]
+    public struct LUID
+    {
+        public uint LowPart;
+        public int HighPart;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct LUID_AND_ATTRIBUTES
+    {
+        public LUID Luid;
+        public uint Attributes;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
     public struct PROCESS_INFORMATION
     {
         public IntPtr hProcess;
@@ -70,13 +83,25 @@ internal static partial class SessionAgentNativeMethods
 
     [LibraryImport("advapi32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
-    public static partial bool DuplicateTokenEx(
+    public static partial bool CreateRestrictedToken(
         IntPtr existingToken,
-        uint desiredAccess,
-        IntPtr tokenAttributes,
-        int impersonationLevel,
-        int tokenType,
+        uint flags,
+        uint disableSidCount,
+        IntPtr sidsToDisable,
+        uint deletePrivilegeCount,
+        [In] LUID_AND_ATTRIBUTES[] privilegesToDelete,
+        uint restrictedSidCount,
+        IntPtr sidsToRestrict,
         out IntPtr newToken);
+
+    [LibraryImport("advapi32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static partial bool GetTokenInformation(
+        IntPtr tokenHandle, int tokenInformationClass, IntPtr tokenInformation, int tokenInformationLength, out int returnLength);
+
+    [LibraryImport("advapi32.dll", EntryPoint = "LookupPrivilegeNameW", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static partial bool LookupPrivilegeName(IntPtr systemName, ref LUID luid, IntPtr name, ref int nameLength);
 
     [LibraryImport("advapi32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
@@ -117,4 +142,11 @@ internal static partial class SessionAgentNativeMethods
     [LibraryImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     public static partial bool CloseHandle(IntPtr handle);
+
+    /// <summary>The last Win32 error of <paramref name="call"/>, with its code in the message.</summary>
+    public static Win32Exception Failure(string call)
+    {
+        var error = Marshal.GetLastPInvokeError();
+        return new Win32Exception(error, $"{call} failed ({error}).");
+    }
 }

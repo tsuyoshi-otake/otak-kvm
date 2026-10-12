@@ -9,17 +9,18 @@ namespace OtakKvm.Service.SessionAgent;
 
 /// <summary>
 /// Starts the session agent the way Mouse Without Borders starts its user
-/// process: the Service duplicates its own LocalSystem token, sets the
-/// token's session id to the console session and calls
-/// <c>CreateProcessAsUser</c> on <c>winsta0\default</c>. The agent therefore
-/// runs as SYSTEM (input injection is not blocked by UIPI, the firewall rule
-/// for this executable still applies) but inside the user's session, where
-/// low-level hooks and <c>SendInput</c> work.
+/// process: the Service copies its own LocalSystem token, sets the token's
+/// session id to the console session and calls <c>CreateProcessAsUser</c>
+/// on <c>winsta0\default</c>. The agent therefore runs as SYSTEM (input
+/// injection is not blocked by UIPI, the firewall rule for this executable
+/// still applies) but inside the user's session, where low-level hooks and
+/// <c>SendInput</c> work. The copy lacks every privilege the agent does not
+/// use (<see cref="AgentToken"/>, #35).
 /// </summary>
 /// <remarks>
-/// Requires the caller to be LocalSystem (SeTcbPrivilege for the session id,
-/// SeAssignPrimaryTokenPrivilege for the process); any failure surfaces as a
-/// <see cref="Win32Exception"/> from <see cref="Launch"/>.
+/// Requires the caller to be LocalSystem (SeTcbPrivilege for the session
+/// id); any failure surfaces as a <see cref="Win32Exception"/> from
+/// <see cref="Launch"/>.
 /// </remarks>
 public sealed class WtsSessionAgentHost : ISessionAgentHost
 {
@@ -78,18 +79,12 @@ public sealed class WtsSessionAgentHost : ISessionAgentHost
         var commandLineBuffer = IntPtr.Zero;
         try
         {
-            if (!OpenProcessToken(
-                    GetCurrentProcess(),
-                    TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY | TOKEN_ADJUST_DEFAULT | TOKEN_ADJUST_SESSIONID,
-                    out self))
+            if (!OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE | TOKEN_QUERY, out self))
             {
                 throw Failure("OpenProcessToken");
             }
 
-            if (!DuplicateTokenEx(self, MAXIMUM_ALLOWED, IntPtr.Zero, SecurityImpersonation, TokenPrimary, out token))
-            {
-                throw Failure("DuplicateTokenEx");
-            }
+            token = AgentToken.CreateRestricted(self, AgentToken.KeptPrivileges);
 
             var session = sessionId;
             if (!SetTokenInformation(token, TokenSessionId, ref session, sizeof(uint)))
@@ -137,12 +132,6 @@ public sealed class WtsSessionAgentHost : ISessionAgentHost
             if (token != IntPtr.Zero) CloseHandle(token);
             if (self != IntPtr.Zero) CloseHandle(self);
         }
-    }
-
-    private static Win32Exception Failure(string call)
-    {
-        var error = Marshal.GetLastPInvokeError();
-        return new Win32Exception(error, $"{call} failed ({error}).");
     }
 
     private sealed class NativeAgentProcess : IAgentProcess

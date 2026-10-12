@@ -299,4 +299,7 @@ public static class KvmLogEvents
 
     /// <summary>Information. The machine matrix, logged with the first health snapshot and again before the first snapshot that sees it changed. SlotCount, Matrix[] (X, Y, Id, Name).</summary>
     public static readonly EventId MatrixLayout = new(9007, nameof(MatrixLayout));
+
+    /// <summary>Information (Warning when it holds a privilege outside the kept set or cannot be read). The session agent's token privileges, logged once at startup like whoami /priv (#35): the launcher deletes all but SeChangeNotifyPrivilege, SeTcbPrivilege and SeImpersonatePrivilege. Privileges[] (Name, " (disabled)" appended when not enabled), Unneeded[], Win32Error.</summary>
+    public static readonly EventId SessionAgentToken = new(9008, nameof(SessionAgentToken));
 }

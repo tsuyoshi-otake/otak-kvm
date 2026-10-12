@@ -149,7 +149,13 @@ static async Task RunKvmAsync(string[] args, AgentCommandLine? agent)
         builder.Services.AddHostedService<AgentLifetimeWatcher>();
     }
 
-    await builder.Build().RunAsync();
+    var host = builder.Build();
+    if (agent is not null)
+    {
+        AgentToken.ReportCurrentProcess(host.Services.GetRequiredService<ILoggerFactory>().CreateLogger(typeof(AgentToken).FullName!));
+    }
+
+    await host.RunAsync();
 }
 
 // Before anything is read from %ProgramData%\otak-kvm: see ProgramDataAcl.

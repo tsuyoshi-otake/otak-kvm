@@ -388,6 +388,7 @@ otak-kvm ホスト A が Native ピア B と Legacy ピア XP の両方に接続
 ### 7.1 プロセス構成
 
 - **`OtakKvm.Service`**: Windows Service として SYSTEM 権限で常駐。入力フックと注入、ネットワーク通信を担当。UAC プロンプト表示中も動作する必要があるため SYSTEM 必須。
+- インストール時の Service は session 0 のランチャーで、入力フック・注入・通信は、Service がコンソールセッションに起動するセッションエージェント (同じ exe、SYSTEM) が担う。エージェントのトークンからは使わない特権を削除する (§8.3、#35)
 - 対象は物理コンソールのセッションだけ。セッションエージェントはコンソールセッションに追従し、リモート デスクトップ (RDP) のセッションの入力はキャプチャしない。セキュアデスクトップ (UAC / ロック画面) の入力にも追従しない (#38)
 - **`OtakKvm.App`**: ユーザセッションで動く WinUI 3 設定 UI。Service の状態表示、ペアリング、Matrix 編集、自動更新の UI。
 
@@ -440,6 +441,7 @@ otak-kvm ホスト A が Native ピア B と Legacy ピア XP の両方に接続
 ### 8.3 プロセスセキュリティ
 - Service のバイナリは Authenticode 署名 (将来的に EV 証明書推奨)
 - App → Service の IPC は pipe ACL で制御。接続後、クライアントの Windows セッションがサーバーと同じかを確かめ、別のセッション (RDP、ユーザー切り替え) のクライアントは何も受け取らずに切断する (#22)。セッションエージェントだけは、自分を起動したランチャー (session 0 の Service) のプロセス ID も受け付ける。生存確認に使うため。ランチャーが終わるとエージェントも止まるので、その ID を別のプロセスが使うことはない
+- セッションエージェントは SYSTEM のまま (ACL と UIPI のため、ユーザー・グループ・整合性レベルは変えない) だが、ネットワークと IPC の入力を解析するので、ランチャーは自分のトークンを `CreateRestrictedToken` で複製し、SeChangeNotifyPrivilege・SeTcbPrivilege (受信ファイルの保存先を決める `WTSQueryUserToken`)・SeImpersonatePrivilege (そのファイルをユーザーとして書く) 以外の特権を削除してから起動する (#35、`AgentToken`)。削除した特権はエージェントの中から有効にできない。エージェントは起動時に自分の特権を 9008 に記録し、それ以外を持っていれば Warning にする。SeTcbPrivilege は残るので、ネットワーク解析を特権のないプロセスへ分ける案は未実施
 - `%ProgramData%\otak-kvm` は SYSTEM と Administrators だけが使える (logs は Users も読める) (#26)。それより前に作られた項目は、所有者を見て扱いを決める。SYSTEM・Administrators・自分のアカウントならそのまま使う。ローカル Administrators グループの直接のメンバー (開発時のコンソール実行など) なら、Service が所有者になり、項目自身のアクセス規則を消してフォルダーの規則だけを継承させてから使う。それ以外の所有者の項目とリンクは `*.untrusted` に改名し、読み込まない
 - ネットワーク listen 時は Windows Defender Firewall に自動登録 (インストーラで)。Service の exe だけを、ドメインとプライベートのネットワークに限って許可する。パブリックは含めない (#33)。ローカルサブネットには絞らない (IP マッピングと SameSubnetOnly=false がサブネット外の相手を認めるため)
 - クリップボード履歴はディスクに落とさない (メモリのみ、受信後即 SetClipboardData)
