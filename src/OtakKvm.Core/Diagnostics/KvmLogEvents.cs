@@ -114,6 +114,15 @@ public static class KvmLogEvents
     /// <summary>Trace (per event, guarded by IsEnabled). Event dropped by the router. Reason, Type, Origin, Target.</summary>
     public static readonly EventId RoutingDropTrace = new(2009, nameof(RoutingDropTrace));
 
+    /// <summary>Warning (once per failure streak). <c>SendInput</c> started rejecting injected input - expected while the workstation is locked or a secure desktop is shown. Type (event type name), Win32Error.</summary>
+    public static readonly EventId InjectionFailing = new(2010, nameof(InjectionFailing));
+
+    /// <summary>Information. Injection works again after a <see cref="InjectionFailing"/> streak. Failures (events lost in the streak), FailedForMs.</summary>
+    public static readonly EventId InjectionRecovered = new(2011, nameof(InjectionRecovered));
+
+    /// <summary>Information when sent, Warning otherwise. A peer sent Ctrl+Alt+Del and the agent asked Windows for the secure attention sequence. Result (Sent | PolicyNotSet | Failed), PolicyValue (SoftwareSASGeneration, -1 when absent); Exception when Failed.</summary>
+    public static readonly EventId SecureAttentionRequested = new(2012, nameof(SecureAttentionRequested));
+
     // ---- 3xxx: switching / ownership / edge --------------------------------
 
     /// <summary>Information (Warning when reverted). A switch finished. Target, Previous, Trigger (Edge | RemoteEdge | Hotkey | Api | SessionLoss | Revert | Unspecified), Result (Committed | RevertedSessionDropped).</summary>

@@ -24,6 +24,13 @@ technical design.
 - Windows 10 21H2 or later (x64 / ARM64)
 - .NET 10 SDK (RC1 or later) for building
 - Administrative privilege to install the Windows Service
+- Optional, to receive Ctrl+Alt+Delete from another PC: the
+  `SoftwareSASGeneration` policy ("Disable or enable software Secure
+  Attention Sequence" under Computer Configuration > Administrative
+  Templates > Windows Components > Windows Logon Options) set to
+  *Services* or *Services and Ease of Access applications*. The installer
+  does not change it; without it the keys arrive as ordinary input and no
+  secure desktop appears (event 2012 in the diagnostics log says so).
 
 ## Layout
 

@@ -1,5 +1,5 @@
-using System.ComponentModel;
 using System.Runtime.InteropServices;
+using Microsoft.Extensions.Logging;
 using OtakKvm.Core;
 using OtakKvm.Input.Interop;
 using OtakKvm.Input.State;
@@ -21,9 +21,30 @@ namespace OtakKvm.Input.Injection;
 /// survives layouts that remap the virtual key (e.g. an AZERTY
 /// receiver receiving a QWERTY-side 'Q' vkey).
 /// </para>
+/// <para>
+/// A rejected <c>SendInput</c> (locked workstation, secure desktop) is not
+/// an exception: <see cref="Inject"/> returns <see langword="false"/> and
+/// <see cref="InjectionFailureReporter"/> logs one line per failure streak.
+/// </para>
 /// </remarks>
 public sealed class InputInjector
 {
+    private static readonly int InputSize = Marshal.SizeOf<NativeMethods.INPUT>();
+
+    // One INPUT per call; a per-thread buffer saves an array per event.
+    [ThreadStatic]
+    private static NativeMethods.INPUT[]? t_buffer;
+
+    private readonly InjectionFailureReporter _failures;
+
+    public InputInjector(ILogger? logger = null, TimeProvider? clock = null)
+    {
+        _failures = new InjectionFailureReporter(logger, clock);
+    }
+
+    /// <summary>Failed <c>SendInput</c> calls since start.</summary>
+    public long TotalFailures => _failures.TotalFailures;
+
     /// <summary>
     /// Optional screen configuration cache. If <see langword="null"/>,
     /// every injection samples <see cref="ScreenConfiguration.Snapshot"/>
@@ -34,45 +55,30 @@ public sealed class InputInjector
     /// <summary>
     /// Translate the <paramref name="evt"/> into one or more
     /// <c>SendInput</c> calls. Events that don't map onto local input
-    /// (peer lifecycle, matrix updates, clipboard) are ignored.
+    /// (peer lifecycle, matrix updates, clipboard) are ignored. Returns
+    /// <see langword="false"/> when Windows rejected the input; never
+    /// throws for that.
     /// </summary>
-    public void Inject(InputEvent evt)
+    public bool Inject(InputEvent evt)
     {
         ArgumentNullException.ThrowIfNull(evt);
 
-        switch (evt)
+        return evt switch
         {
-            case MouseMoveEvent m:
-                InjectMouseMove(m);
-                return;
-            case MouseButtonEvent b:
-                InjectMouseButton(b);
-                return;
-            case MouseWheelEvent w:
-                InjectMouseWheel(w);
-                return;
-            case KeyEvent k:
-                InjectKey(k);
-                return;
-            default:
-                // PeerHello/Heartbeat/Goodbye/Clipboard/Matrix — not for injection.
-                return;
-        }
+            MouseMoveEvent m => InjectMouseMove(m),
+            MouseButtonEvent b => InjectMouseButton(b),
+            MouseWheelEvent w => InjectMouseWheel(w),
+            KeyEvent k => InjectKey(k),
+            // PeerHello/Heartbeat/Goodbye/Clipboard/Matrix — not for injection.
+            _ => true,
+        };
     }
 
-    private void InjectMouseMove(MouseMoveEvent evt)
-    {
-        if (evt.Absolute)
-        {
-            InjectMouseMoveAbsolute(evt.VirtualX, evt.VirtualY);
-        }
-        else
-        {
-            InjectMouseMoveRelative(evt.DeltaX, evt.DeltaY);
-        }
-    }
+    private bool InjectMouseMove(MouseMoveEvent evt) => evt.Absolute
+        ? InjectMouseMoveAbsolute(evt.VirtualX, evt.VirtualY)
+        : InjectMouseMoveRelative(evt.DeltaX, evt.DeltaY);
 
-    private static void InjectMouseMoveAbsolute(int normX, int normY)
+    private bool InjectMouseMoveAbsolute(int normX, int normY)
     {
         var input = new NativeMethods.INPUT
         {
@@ -86,10 +92,10 @@ public sealed class InputInjector
                         | NativeMethods.MOUSEEVENTF_VIRTUALDESK,
             },
         };
-        Send(input);
+        return Send(input, nameof(MouseMoveEvent));
     }
 
-    private static void InjectMouseMoveRelative(int dx, int dy)
+    private bool InjectMouseMoveRelative(int dx, int dy)
     {
         var input = new NativeMethods.INPUT
         {
@@ -101,10 +107,10 @@ public sealed class InputInjector
                 DwFlags = NativeMethods.MOUSEEVENTF_MOVE,
             },
         };
-        Send(input);
+        return Send(input, nameof(MouseMoveEvent));
     }
 
-    private void InjectMouseButton(MouseButtonEvent evt)
+    private bool InjectMouseButton(MouseButtonEvent evt)
     {
         var flags = (evt.Button, evt.State) switch
         {
@@ -121,7 +127,7 @@ public sealed class InputInjector
 
         if (flags == 0)
         {
-            return;
+            return true;
         }
 
         var mouseData = evt.Button switch
@@ -140,14 +146,15 @@ public sealed class InputInjector
                 MouseData = mouseData,
             },
         };
-        Send(input);
+        return Send(input, nameof(MouseButtonEvent));
     }
 
-    private void InjectMouseWheel(MouseWheelEvent evt)
+    private bool InjectMouseWheel(MouseWheelEvent evt)
     {
+        var ok = true;
         if (evt.DeltaV != 0)
         {
-            Send(new NativeMethods.INPUT
+            ok &= Send(new NativeMethods.INPUT
             {
                 Type = NativeMethods.INPUT_MOUSE,
                 Mi = new NativeMethods.MOUSEINPUT
@@ -155,12 +162,12 @@ public sealed class InputInjector
                     DwFlags = NativeMethods.MOUSEEVENTF_WHEEL,
                     MouseData = unchecked((uint)evt.DeltaV),
                 },
-            });
+            }, nameof(MouseWheelEvent));
         }
 
         if (evt.DeltaH != 0)
         {
-            Send(new NativeMethods.INPUT
+            ok &= Send(new NativeMethods.INPUT
             {
                 Type = NativeMethods.INPUT_MOUSE,
                 Mi = new NativeMethods.MOUSEINPUT
@@ -168,11 +175,13 @@ public sealed class InputInjector
                     DwFlags = NativeMethods.MOUSEEVENTF_HWHEEL,
                     MouseData = unchecked((uint)evt.DeltaH),
                 },
-            });
+            }, nameof(MouseWheelEvent));
         }
+
+        return ok;
     }
 
-    private static void InjectKey(KeyEvent evt)
+    private bool InjectKey(KeyEvent evt)
     {
         var scan = evt.ScanCode != 0
             ? evt.ScanCode
@@ -199,17 +208,15 @@ public sealed class InputInjector
                 DwFlags = flags,
             },
         };
-        Send(input);
+        return Send(input, nameof(KeyEvent));
     }
 
-    private static void Send(NativeMethods.INPUT input)
+    private bool Send(in NativeMethods.INPUT input, string eventType)
     {
-        var arr = new[] { input };
-        var sent = NativeMethods.SendInput(1, arr, Marshal.SizeOf<NativeMethods.INPUT>());
-        if (sent == 0)
-        {
-            throw new Win32Exception(Marshal.GetLastWin32Error(),
-                $"SendInput failed (type={input.Type})");
-        }
+        var buffer = t_buffer ??= new NativeMethods.INPUT[1];
+        buffer[0] = input;
+        var sent = NativeMethods.SendInput(1, buffer, InputSize) == 1;
+        _failures.Report(sent, eventType, sent ? 0 : Marshal.GetLastPInvokeError());
+        return sent;
     }
 }

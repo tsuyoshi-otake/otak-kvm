@@ -3,13 +3,13 @@ using OtakKvm.Core;
 namespace OtakKvm.Input.Injection;
 
 /// <summary>
-/// Synthesizes Ctrl+Alt+Del as a sequence of <see cref="KeyEvent"/>s.
-/// On Windows, <c>SendInput</c> cannot deliver the real SAS to the
-/// secure desktop (user-mode code simply isn't allowed) — but when
-/// injected into the <b>current</b> session by a LocalSystem service
-/// it still clears pending UAC prompts and logons. MWB uses the same
-/// approach in <c>InputHook.cs:427-446</c>; the secure-desktop path
-/// requires a Winlogon-side helper that is out of scope here.
+/// Synthesizes Ctrl+Alt+Del as a sequence of <see cref="KeyEvent"/>s for
+/// the SendCad hotkey. Windows does not treat injected key strokes as the
+/// secure attention sequence, so the receiving otak-kvm recognises the
+/// Delete press while Ctrl and Alt are held and calls <c>SendSAS</c>
+/// instead (see <see cref="SoftwareSas"/>); that needs the
+/// <c>SoftwareSASGeneration</c> policy on the receiver. Without it the
+/// keys arrive as ordinary input and no secure desktop appears.
 /// </summary>
 public static class SecureAttentionSequence
 {

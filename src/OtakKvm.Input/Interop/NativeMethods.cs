@@ -207,4 +207,14 @@ internal static partial class NativeMethods
 
     [LibraryImport("user32.dll")]
     public static partial int ShowCursor([MarshalAs(UnmanagedType.Bool)] bool bShow);
+
+    // ---------- Secure attention sequence (sas.dll) ----------
+
+    /// <summary>
+    /// Ask Winlogon for Ctrl+Alt+Del. <paramref name="asUser"/> is
+    /// <see langword="false"/> for a LocalSystem caller; Windows only honours
+    /// it when the <c>SoftwareSASGeneration</c> policy allows services.
+    /// </summary>
+    [LibraryImport("sas.dll", EntryPoint = "SendSAS")]
+    public static partial void SendSAS([MarshalAs(UnmanagedType.Bool)] bool asUser);
 }

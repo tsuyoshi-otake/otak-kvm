@@ -26,7 +26,7 @@ namespace OtakKvm.Input;
 public sealed class InputEngine : IDisposable
 {
     private readonly ILogger _logger;
-    private readonly InputInjector _injector = new();
+    private readonly InputInjector _injector;
     private readonly Channel<InputEvent> _captured;
     private readonly HotkeyProcessor _hotkeys = new();
     private readonly EdgeDetector _edgeDetector = new();
@@ -48,6 +48,7 @@ public sealed class InputEngine : IDisposable
     public InputEngine(ILogger? logger = null)
     {
         _logger = logger ?? NullLogger.Instance;
+        _injector = new InputInjector(_logger);
         _captured = Channel.CreateUnbounded<InputEvent>(new UnboundedChannelOptions
         {
             SingleReader = false,
@@ -163,8 +164,10 @@ public sealed class InputEngine : IDisposable
     /// <c>SendInput</c>. Safe to call while capture is active; the OS marks
     /// injected events with <c>LLMHF_INJECTED</c> so the hook can filter
     /// them and we don't feed our own injection back into the pipeline.
+    /// Returns <see langword="false"/> when Windows rejected the input
+    /// (locked workstation, secure desktop); never throws for that.
     /// </summary>
-    public void Inject(InputEvent evt) => _injector.Inject(evt);
+    public bool Inject(InputEvent evt) => _injector.Inject(evt);
 
     private bool OnMouseCapturedAbsorbing(LowLevelMouseEvent raw)
     {

@@ -413,7 +413,9 @@ otak-kvm ホスト A が Native ピア B と Legacy ピア XP の両方に接続
 ### 10.2 注入 (受信側)
 - `SendInput` を使う
 - リモートからの `KeyEvent` を受けたら `INPUT.ki.wVk` に詰めて `SendInput`
-- Secure Desktop (UAC / Ctrl-Alt-Del 画面) では SendInput が効かないため、Service の SYSTEM 権限で動作させる + `WTSSendMessage` で対処
+- Secure Desktop (UAC / Ctrl-Alt-Del 画面) やロック中は SendInput が拒否される。`InputInjector.Inject` は例外を投げずに `false` を返し、`InjectionFailureReporter` が失敗の連続ごとにログを1行だけ出す（2010 で開始、次の成功で 2011 が失った件数を記録）。セキュアデスクトップへの追従は未実装
+- 相手から届いた Ctrl+Alt+Del は、キー入力として注入しても Windows は SAS として扱わない。`RemoteInputDelivery` が相手の Ctrl / Alt の状態を記録し、両方が押された状態の Delete を `SoftwareSas`（`sas.dll` の `SendSAS(FALSE)`）に回す。注入済みの Ctrl / Alt は SendSAS の前に離す（セキュアデスクトップでは離す入力が届かず、戻ったときに押されたままになるため）
+- `SendSAS` は `SoftwareSASGeneration` ポリシーが 1（サービス）か 3 のときだけ有効。インストーラーはこのポリシーを変更しない。未設定ならキーをそのまま注入し、2012 を Warning で記録する。SYSTEM のセッションエージェント（サービスそのものではない）から呼んだときに Winlogon が受け付けるかは実機で未確認
 
 ### 10.3 カーソル位置管理
 - 「今はどのマシンにフォーカスがある」という状態を Service が保持

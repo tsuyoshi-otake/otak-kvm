@@ -103,6 +103,11 @@ not reported individually. For 2005 the cumulative `DeliveryFailures` counter
 in every 9001 snapshot is the exact total; 2004 has no counter, so treat its
 `Suppressed` values as a lower bound.
 
+Injection failures (2010) are reported per streak instead: one 2010 when
+`SendInput` starts failing, then nothing until the next success logs 2011
+with the number of events lost. A 2010 without a later 2011 means injection
+was still failing when the log ended.
+
 ## Health snapshot (9001) and duplicate sessions (9004)
 
 Every `HealthIntervalSeconds` (and once at start) event 9001 records, at
@@ -171,6 +176,9 @@ The Exception property, when listed, is the top-level `Exception` string.
 | 2004 | RouteFailed | Warning (rate-limited per peer) | The bridge failed to route one event from a peer. | PeerId, Type, Suppressed, Exception |
 | 2005 | LocalDeliveryFailed | Warning (rate-limited per peer) | Applying a remote event locally failed. | PeerId, Type, Suppressed, Exception |
 | 2009 | RoutingDropTrace | Trace (per event, only when the level is enabled) | Event dropped by the router. | Reason, Type, Origin, Target |
+| 2010 | InjectionFailing | Warning (once per failure streak) | `SendInput` started rejecting injected input; expected while the workstation is locked or a secure desktop (UAC, Ctrl+Alt+Del) is shown. | Type (event type name), Win32Error |
+| 2011 | InjectionRecovered | Information | Injection works again after a 2010 streak. | Failures (events lost in the streak), FailedForMs |
+| 2012 | SecureAttentionRequested | Information when sent, Warning otherwise | A peer sent Ctrl+Alt+Del and the agent asked Windows for the secure attention sequence (`SendSAS`). PolicyNotSet means the `SoftwareSASGeneration` policy does not allow services (needs 1 or 3); the keys are then injected as ordinary input, which Windows ignores for SAS. | Result (Sent / PolicyNotSet / Failed), PolicyValue (-1 when absent); Exception when Failed |
 
 ### 3xxx switching, ownership and edge
 

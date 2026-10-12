@@ -527,11 +527,13 @@ internal sealed class KvmWorker(
             EnsurePeerInMatrix,
             logger);
         bridge.PeerDetached += sessionLoss.OnPeerDetached;
+        var remoteInput = new RemoteInputDelivery(
+            router.SelfId, engine.Inject, new OtakKvm.Input.Injection.SoftwareSas(logger));
         router.DeliverLocal = (_, evt) =>
         {
             if (!clipboardRelay.TryDeliverRemote(evt))
             {
-                RemoteInputDelivery.Deliver(evt, router.SelfId, engine.Inject);
+                remoteInput.Deliver(evt);
             }
         };
 
