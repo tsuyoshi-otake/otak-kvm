@@ -123,7 +123,8 @@ public sealed class OtakKvmOptions
     /// <summary>
     /// Outbound legacy (MWB) peers to keep a connection to. Each entry is
     /// reconnected on failure with exponential backoff and woken on system
-    /// resume (PowerModeChanged). Requires
+    /// resume (PowerModeChanged) and once a network change settles
+    /// (<see cref="NetworkChangeMonitor"/>). Requires
     /// <see cref="LegacySecurityCode"/> to be set.
     /// </summary>
     public List<LegacyOutboundPeer> OutboundLegacyPeers { get; set; } = [];

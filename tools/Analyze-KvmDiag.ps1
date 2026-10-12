@@ -6,8 +6,9 @@ Summarises an otak-kvm diagnostics log (diag-*.jsonl) and flags anomalies.
 .DESCRIPTION
 Streams the file line by line (one line in memory at a time; the service may
 still be writing it), keeps only the events it needs and prints:
-anomalies, per-peer session timeline, reconnect loops, switch decisions and
-refusals, ownership timeline, send failures, health trend.
+anomalies, per-peer session timeline, reconnect loops, power and network
+events, switch decisions and refusals, ownership timeline, send failures,
+health trend.
 See docs/LOGGING.md for the EventId catalogue and what each flag means.
 
 .EXAMPLE
@@ -177,7 +178,7 @@ if ($Since) {
 
 # Everything below this set is skipped by a cheap substring test, without parsing JSON.
 $relevantIds = [System.Collections.Generic.HashSet[int]]::new([int[]](
-        1001, 1003, 1005, 1010, 1013, 1014, 1015, 1016, 1017, 1018, 1021, 1022, 1030, 1031,
+        1001, 1003, 1005, 1010, 1013, 1014, 1015, 1016, 1017, 1018, 1021, 1022, 1028, 1029, 1030, 1031,
         2002, 2003, 2004, 2005, 3001, 3002, 3003, 3004, 3010, 3020, 4001, 4002, 5003, 9001, 9002, 9003, 9004))
 $levelCounts = [ordered]@{ Verbose = 0; Debug = 0; Information = 0; Warning = 0; Error = 0; Fatal = 0 }
 $events = [System.Collections.Generic.List[DiagEvent]]::new()
@@ -675,6 +676,25 @@ foreach ($h in $hostEvents.Keys) {
 
     Write-Timeline $items
 }
+
+# ---- power and network
+Write-Section 'Power and network events (line them up with the drops above)'
+$items = [System.Collections.Generic.List[object]]::new()
+$n = 0
+foreach ($e in (Select-ById @(1028, 1029))) {
+    $n++
+    $text = if ($e.Id -eq 1029) {
+        'power {0,-12}  woke {1} reconnector(s)' -f $e.P['Mode'], $e.P['Notified']
+    }
+    else {
+        'network changed  {0} change(s) within {1} ms ({2}), available={3}, woke {4} reconnector(s)' -f
+        $e.P['Changes'], $e.P['SpanMs'], $e.P['Kinds'], $e.P['Available'], $e.P['Notified']
+    }
+
+    $items.Add((New-Entry $e.T "u$n" ('{0}  [{1}]' -f $text, $e.Id)))
+}
+
+Write-Timeline $items
 
 # ---- switching
 Write-Section 'Switch decisions'

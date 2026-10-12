@@ -94,6 +94,12 @@ public static class KvmLogEvents
     /// <summary>Warning. The remembered legacy endpoints (legacy-endpoints.json) could not be read or written, or had unusable entries; reconnects then probe every candidate. Path, Operation (read|written) or Count, Exception.</summary>
     public static readonly EventId ReconnectHistoryFailed = new(1027, nameof(ReconnectHistoryFailed));
 
+    /// <summary>Information (Warning when waking the reconnectors threw). A burst of network changes settled (1.5 s quiet, at most 5 s after its first change); the legacy reconnectors were woken unless no network is available. Changes, SpanMs (first to last change), Kinds (AddressChanged, Available, Unavailable), Available, Notified, Exception.</summary>
+    public static readonly EventId NetworkChanged = new(1028, nameof(NetworkChanged));
+
+    /// <summary>Information (Debug for StatusChange). The system suspended or resumed; a resume wakes the legacy reconnectors. Mode (Suspend|Resume|StatusChange), Notified.</summary>
+    public static readonly EventId PowerModeChanged = new(1029, nameof(PowerModeChanged));
+
     /// <summary>Warning (rate-limited per peer). Sending to a peer failed. PeerId, Type, Suppressed (failures since the last report), Exception.</summary>
     public static readonly EventId SendFailed = new(1030, nameof(SendFailed));
 

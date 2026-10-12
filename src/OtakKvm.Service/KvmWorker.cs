@@ -483,23 +483,25 @@ internal sealed class KvmWorker(
             }
         }
 
-        void OnPowerModeChanged(object? _, Microsoft.Win32.PowerModeChangedEventArgs args)
+        // A resume or a settled network change cuts every reconnector's
+        // backoff short. Both are subscribed even without reconnectors so
+        // the log shows them next to inbound disconnects (1028, 1029).
+        int WakeReconnectors()
         {
-            if (args.Mode == Microsoft.Win32.PowerModes.Resume)
+            foreach (var r in reconnectors)
             {
-                logger.LogInformation(
-                    "System resume detected; notifying {Count} reconnector(s)", reconnectors.Count);
-                foreach (var r in reconnectors)
-                {
-                    r.NotifyNetworkResume();
-                }
+                r.NotifyNetworkResume();
             }
+
+            return reconnectors.Count;
         }
 
-        if (reconnectors.Count > 0)
-        {
-            Microsoft.Win32.SystemEvents.PowerModeChanged += OnPowerModeChanged;
-        }
+        void OnPowerModeChanged(object? _, Microsoft.Win32.PowerModeChangedEventArgs args) =>
+            PowerModeWake.Handle(args.Mode, logger, WakeReconnectors);
+
+        Microsoft.Win32.SystemEvents.PowerModeChanged += OnPowerModeChanged;
+        var networkMonitor = new NetworkChangeMonitor(
+            new SystemNetworkChangeSource(), TimeProvider.System, logger, WakeReconnectors);
 
         using var engine = new InputEngine(logger);
         engine.EdgeDetector.BlockAtCorners = opts.BlockAtCorners;
@@ -674,10 +676,8 @@ internal sealed class KvmWorker(
         bridge.PeerDetached -= releaseHeldInput;
         Microsoft.Win32.SystemEvents.SessionSwitch -= OnSessionSwitch;
 
-        if (reconnectors.Count > 0)
-        {
-            Microsoft.Win32.SystemEvents.PowerModeChanged -= OnPowerModeChanged;
-        }
+        Microsoft.Win32.SystemEvents.PowerModeChanged -= OnPowerModeChanged;
+        networkMonitor.Dispose();
 
         foreach (var r in reconnectors)
         {

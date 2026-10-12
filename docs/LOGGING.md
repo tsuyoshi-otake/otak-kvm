@@ -165,6 +165,8 @@ The Exception property, when listed, is the top-level `Exception` string.
 | 1025 | PacketSkipped | Debug | A received legacy packet failed its magic or checksum check and was skipped. Clipboard drops (6003) count these per transfer. | PeerId, Kind, Outcome (InvalidMagic, InvalidChecksum) |
 | 1026 | ReconnectResolveFailed | Information | A reconnect round's name lookup failed or timed out (5 s). The round dials the last address that worked instead; with none, it fails with Reason NameResolution. | Host, Error, Fallback (address, or none) |
 | 1027 | ReconnectHistoryFailed | Warning | `%ProgramData%\otak-kvm\legacy-endpoints.json` (the control port, scheme and address each outbound legacy peer last connected on) could not be read or written, or some entries were unusable. Reconnects still work; the first round after a start probes every candidate. | Path, Operation (read, written) or Count, Exception |
+| 1028 | NetworkChanged | Information (Warning when waking the reconnectors threw) | A burst of network change notifications (address changes, network available / unavailable) settled: logged once per burst, after 1.5 s without a change or at the latest 5 s after the first one. Wakes every legacy reconnector (cutting its backoff short) unless no network is available. Logged even without reconnectors, to line up with inbound disconnects. | Changes, SpanMs (first to last change), Kinds (AddressChanged, Available, Unavailable, in first-seen order), Available, Notified (reconnectors woken), Exception |
+| 1029 | PowerModeChanged | Information (Debug for StatusChange) | The system suspended or resumed. A resume wakes every legacy reconnector; a suspend only marks the time, so the disconnects that follow can be matched to it. StatusChange is a battery / AC change. | Mode (Suspend, Resume, StatusChange), Notified |
 | 1030 | SendFailed | Warning (rate-limited per peer) | Sending one event to a peer failed; that event is lost for that peer (reconnecting is the transport's job). | PeerId, Type (event type name), Suppressed, Exception |
 | 1031 | SendFailuresSuppressed | Warning | Send failures after the last 1030 that were never reported individually. | PeerId, Suppressed, WindowSeconds |
 
@@ -318,5 +320,6 @@ script for a full day.)
 | Switching does nothing | 3002 Reason: NoLiveSession (session is down), EasyMouseBlocked, NoNeighbour (no machine on that edge), NoMatrixSlot |
 | Input arrives twice on a remote machine | 9004 and the two 1001 lines (Direction, Endpoint) |
 | A peer keeps reconnecting | 1015 Error text, 1016 DelayMs, 1021 / 1022 for the previous session |
+| Sessions dropped all at once | 1029 Mode Suspend / Resume and 1028 NetworkChanged just before the 1003 lines |
 | Input is slow or lost to one peer | 1030 / 1031 counts per peer, 1022 Pump |
 | Is the service alive and routing | 9001: `RoutedIn` / `RoutedOut` rising between snapshots |
