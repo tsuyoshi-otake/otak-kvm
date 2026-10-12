@@ -133,6 +133,95 @@ public sealed class PeerCertificateStoreTests : IDisposable
         store.Snapshot().ShouldBeEmpty();
     }
 
+    // #27: the token TryGetPinned hands a session ends it with its pin.
+    [Fact]
+    public void TryGetPinned_Unknown_IsFalse_WithATokenThatNeverCancels()
+    {
+        var store = new PeerCertificateStore(PeersPath);
+
+        store.TryGetPinned("aa", out var peer, out var unpinned).ShouldBeFalse();
+
+        peer.ShouldBeNull();
+        unpinned.CanBeCanceled.ShouldBeFalse();
+    }
+
+    [Fact]
+    public void Remove_CancelsTheToken_OfEverySessionOfThatPin()
+    {
+        var store = new PeerCertificateStore(PeersPath);
+        store.Upsert(Peer(1, "aa"));
+        store.Upsert(Peer(2, "bb"));
+
+        store.TryGetPinned("aa", out var peer, out var first).ShouldBeTrue();
+        store.TryGetPinned("AA", out _, out var second).ShouldBeTrue();
+        store.TryGetPinned("bb", out _, out var other).ShouldBeTrue();
+        peer!.Id.ShouldBe(1u);
+        second.ShouldBe(first);
+
+        store.Remove("aa").ShouldBeTrue();
+
+        first.IsCancellationRequested.ShouldBeTrue();
+        other.IsCancellationRequested.ShouldBeFalse();
+        store.Remove("aa").ShouldBeFalse();
+        store.TryGetPinned("aa", out _, out _).ShouldBeFalse();
+
+        store.Upsert(Peer(1, "aa"));   // paired again: a new session is not ended by the old removal
+        store.TryGetPinned("aa", out _, out var again).ShouldBeTrue();
+        again.IsCancellationRequested.ShouldBeFalse();
+    }
+
+    [Fact]
+    public void Upsert_UnderTheSameId_KeepsTheSessions_UnderAnotherId_EndsThem()
+    {
+        var store = new PeerCertificateStore(PeersPath);
+        store.Upsert(Peer(1, "aa"));
+        store.TryGetPinned("aa", out _, out var unpinned).ShouldBeTrue();
+
+        store.Upsert(Peer(1, "aa") with { Name = "renamed" });
+        unpinned.IsCancellationRequested.ShouldBeFalse();
+
+        store.Upsert(Peer(2, "aa"));
+        unpinned.IsCancellationRequested.ShouldBeTrue();
+        store.TryGetPinned("aa", out var peer, out var renewed).ShouldBeTrue();
+        peer!.Id.ShouldBe(2u);
+        renewed.IsCancellationRequested.ShouldBeFalse();
+    }
+
+    [Fact]
+    public async Task Load_EndsTheSessionsOfPinsThatAreGoneOrChanged()
+    {
+        var store = new PeerCertificateStore(PeersPath);
+        store.Upsert(Peer(1, "aa"));
+        store.Upsert(Peer(2, "bb"));
+        store.Upsert(Peer(3, "cc"));
+        store.TryGetPinned("aa", out _, out var kept).ShouldBeTrue();
+        store.TryGetPinned("bb", out _, out var changed).ShouldBeTrue();
+        store.TryGetPinned("cc", out _, out var gone).ShouldBeTrue();
+        var onDisk = new PeerCertificateStore(PeersPath);
+        onDisk.Upsert(Peer(1, "aa"));
+        onDisk.Upsert(Peer(9, "bb"));
+        await onDisk.SaveAsync();
+
+        (await store.LoadAsync()).ShouldBeNull();
+
+        kept.IsCancellationRequested.ShouldBeFalse();
+        changed.IsCancellationRequested.ShouldBeTrue();
+        gone.IsCancellationRequested.ShouldBeTrue();
+    }
+
+    [Fact]
+    public async Task Load_OfAnUnreadableFile_EndsEverySession()
+    {
+        var store = new PeerCertificateStore(PeersPath);
+        store.Upsert(Peer(1, "aa"));
+        store.TryGetPinned("aa", out _, out var unpinned).ShouldBeTrue();
+        await File.WriteAllTextAsync(PeersPath, "{ not json");
+
+        (await store.LoadAsync()).ShouldNotBeNull();
+
+        unpinned.IsCancellationRequested.ShouldBeTrue();
+    }
+
     private static PairedPeer Peer(uint id, string fingerprint) =>
         new(id, $"peer-{id}", fingerprint, PairedAtUnixSeconds: 0);
 

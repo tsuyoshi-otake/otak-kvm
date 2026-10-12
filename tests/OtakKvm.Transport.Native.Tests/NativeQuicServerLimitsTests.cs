@@ -93,9 +93,15 @@ public sealed class NativeQuicServerLimitsTests
         }
 
         await ExpectServedAsync(server, pairedCert);
-        var rejection = Rejections(log).ShouldHaveSingleItem();   // one line per Reason and minute
-        rejection.Prop<string>("Reason").ShouldBe("HandshakeFailed");
-        rejection.Level.ShouldBe(LogLevel.Information);
+
+        // One line per Reason and minute: the certificate check names the
+        // client (#27), the accept loop then sees the failed handshake.
+        var rejections = Rejections(log);
+        rejections.Select(r => r.Prop<string>("Reason")).ShouldBe(["NotPaired", "HandshakeFailed"], ignoreOrder: true);
+        var notPaired = rejections.Single(r => r.Prop<string>("Reason") == "NotPaired");
+        notPaired.Level.ShouldBe(LogLevel.Warning);
+        notPaired.Prop<string?>("Endpoint").ShouldNotBeNullOrEmpty();
+        rejections.Single(r => r.Prop<string>("Reason") == "HandshakeFailed").Level.ShouldBe(LogLevel.Information);
     }
 
     // The client gives up on the handshake (it refuses our certificate): a

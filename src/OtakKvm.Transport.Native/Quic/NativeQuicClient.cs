@@ -3,6 +3,7 @@
 using System.Net;
 using System.Net.Quic;
 using System.Net.Security;
+using System.Security.Authentication;
 using System.Security.Cryptography.X509Certificates;
 using Microsoft.Extensions.Logging;
 using OtakKvm.Core;
@@ -107,8 +108,11 @@ public static class NativeQuicClient
                         "Server did not respond with PeerHelloEvent.");
             }).ConfigureAwait(false);
 
+            var unpinned = pinnedPeers is null
+                ? CancellationToken.None
+                : AuthorizeServerHello(connection, peerHello, pinnedPeers);
             return QuicPeer.FromEstablishedConnection(
-                connection, stream!, peerHello.Origin, peerHello.DisplayName, logger, PeerDirection.Outbound);
+                connection, stream!, peerHello.Origin, peerHello.DisplayName, logger, PeerDirection.Outbound, unpinned);
         }
         catch
         {
@@ -120,6 +124,26 @@ public static class NativeQuicClient
             await connection.DisposeAsync().ConfigureAwait(false);
             throw;
         }
+    }
+
+    // The server's hello must name the machine its certificate was paired
+    // as (#27); the token ends the session when that pairing is removed.
+    private static CancellationToken AuthorizeServerHello(
+        QuicConnection connection, PeerHelloEvent hello, PeerCertificateStore pinnedPeers)
+    {
+        if (connection.RemoteCertificate is not X509Certificate2 certificate
+            || !pinnedPeers.TryGetPinned(PeerCertificateStore.ComputeFingerprint(certificate), out var paired, out var unpinned))
+        {
+            throw new AuthenticationException("The server's certificate is no longer paired.");
+        }
+
+        if (paired.Id != hello.Origin.Value)
+        {
+            throw new AuthenticationException(
+                "The server's hello names another machine than the one its certificate was paired as.");
+        }
+
+        return unpinned;
     }
 
     /// <summary>

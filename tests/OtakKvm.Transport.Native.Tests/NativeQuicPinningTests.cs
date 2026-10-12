@@ -23,7 +23,7 @@ public class NativeQuicPinningTests
         var serverStore = new PeerCertificateStore(
             Path.Combine(Path.GetTempPath(), $"pin-{Guid.NewGuid():N}.json"));
         serverStore.Upsert(new PairedPeer(
-            Id: 0xCCCCu,
+            Id: 0x2u,   // the client's MachineId: its hello must name it (#27)
             Name: "paired",
             FingerprintHex: PeerCertificateStore.ComputeFingerprint(clientCert),
             PairedAtUnixSeconds: 0));

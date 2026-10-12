@@ -1,6 +1,7 @@
 #pragma warning disable CA2252   // System.Net.Quic is marked Preview in net10.0 RC
 
 using System.Diagnostics;
+using System.Diagnostics.CodeAnalysis;
 using System.Net;
 using System.Net.Quic;
 using System.Net.Security;
@@ -24,8 +25,11 @@ namespace OtakKvm.Transport.Native.Quic;
 /// </summary>
 /// <remarks>
 /// <para>Without a <see cref="PeerCertificateStore"/> any self-signed client
-/// certificate is accepted; with one, only pinned SPKIs (or any while a
-/// pairing invitation is open).</para>
+/// certificate is accepted. With one, only pinned SPKIs complete the TLS
+/// handshake, except that an open pairing invitation lets any certificate
+/// reach the pairing handler; a hello is answered only from a pinned
+/// certificate and only when it names the machine that certificate was
+/// paired as, and the session ends when that pin is removed (#27).</para>
 /// <para>What a client can hold before it is a session is bounded (#30):
 /// the same-subnet policy refuses it before this host presents its
 /// certificate, its first frame must arrive within
@@ -277,6 +281,12 @@ public sealed class NativeQuicServer : IAsyncDisposable
                     return;
 
                 case PeerHelloEvent peerHello:
+                    if (!TryAuthorizeHello(connection, peerHello, out var unpinned, out var refusal))
+                    {
+                        LogRejected(LogLevel.Warning, remote, refusal, acceptedAt);
+                        return;
+                    }
+
                     var myHello = new PeerHelloEvent
                     {
                         Origin = _selfId,
@@ -289,7 +299,7 @@ public sealed class NativeQuicServer : IAsyncDisposable
                     await stream.FlushAsync(ct).ConfigureAwait(false);
 
                     var peer = QuicPeer.FromEstablishedConnection(
-                        connection, stream, peerHello.Origin, peerHello.DisplayName, _logger, PeerDirection.Inbound);
+                        connection, stream, peerHello.Origin, peerHello.DisplayName, _logger, PeerDirection.Inbound, unpinned);
                     handedOver = true;
                     if (!_peers.Writer.TryWrite(peer))
                     {
@@ -335,6 +345,39 @@ public sealed class NativeQuicServer : IAsyncDisposable
 
             Interlocked.Decrement(ref _pendingHandshakes);
         }
+    }
+
+    // With a store, a hello must come from a pinned certificate (an open
+    // invitation only lets an unknown one reach the pairing handler) and
+    // name the machine that certificate was paired as (#27).
+    private bool TryAuthorizeHello(
+        QuicConnection connection,
+        PeerHelloEvent hello,
+        out CancellationToken unpinned,
+        [NotNullWhen(false)] out string? refusal)
+    {
+        unpinned = CancellationToken.None;
+        refusal = null;
+        if (_pinnedPeers is null)
+        {
+            return true;
+        }
+
+        if (connection.RemoteCertificate is not X509Certificate2 certificate
+            || !_pinnedPeers.TryGetPinned(PeerCertificateStore.ComputeFingerprint(certificate), out var paired, out unpinned))
+        {
+            refusal = RejectReason.NotPaired;
+            return false;
+        }
+
+        if (paired.Id != hello.Origin.Value)
+        {
+            unpinned = CancellationToken.None;
+            refusal = RejectReason.IdentityMismatch;
+            return false;
+        }
+
+        return true;
     }
 
     private static async Task CloseQuietlyAsync(QuicConnection connection, QuicStream? stream)
@@ -409,6 +452,8 @@ public sealed class NativeQuicServer : IAsyncDisposable
         public const string HandshakeTimeout = nameof(HandshakeTimeout);
         public const string ClosedDuringSetup = nameof(ClosedDuringSetup);
         public const string InvalidHello = nameof(InvalidHello);
+        public const string NotPaired = nameof(NotPaired);
+        public const string IdentityMismatch = nameof(IdentityMismatch);
         public const string Error = nameof(Error);
     }
 
@@ -511,7 +556,7 @@ public sealed class NativeQuicServer : IAsyncDisposable
 
         if (certificate is not X509Certificate2 x)
         {
-            _logger.LogWarning("Client presented no certificate; rejecting");
+            LogRejected(LogLevel.Warning, (sender as QuicConnection)?.RemoteEndPoint, RejectReason.NotPaired);
             return false;
         }
 
@@ -526,14 +571,15 @@ public sealed class NativeQuicServer : IAsyncDisposable
         // pairing handler. The PairingRequestEvent's PIN then decides.
         if (_pairing is not null && _pairing.HasActiveInvitations)
         {
-            _logger.LogInformation(
+            _logger.LogDebug(
                 "Client fp={Fingerprint} not pinned but pairing invitation is open; allowing handshake",
                 fingerprint);
             return true;
         }
 
-        _logger.LogWarning(
-            "Client SPKI fingerprint {Fingerprint} is not pinned; rejecting", fingerprint);
+        // Once per minute (#27): every unpaired client used to log a Warning.
+        _logger.LogDebug("Client SPKI fingerprint {Fingerprint} is not pinned; rejecting", fingerprint);
+        LogRejected(LogLevel.Warning, (sender as QuicConnection)?.RemoteEndPoint, RejectReason.NotPaired);
         return false;
     }
 

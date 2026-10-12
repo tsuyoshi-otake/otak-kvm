@@ -1,3 +1,4 @@
+using System.Diagnostics.CodeAnalysis;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text.Json;
@@ -37,6 +38,11 @@ public sealed record PairedPeer(
 /// is not valid JSON is moved aside on load rather than overwritten by the
 /// next save.
 /// </para>
+/// <para>
+/// A session lives only as long as the pin that authenticated it (#27):
+/// <see cref="TryGetPinned"/> hands out a token that is cancelled when the
+/// pin is removed, re-paired under another id or gone after a load.
+/// </para>
 /// </remarks>
 public sealed class PeerCertificateStore
 {
@@ -50,6 +56,12 @@ public sealed class PeerCertificateStore
     private readonly string _path;
     private readonly Func<string, Stream> _openTemp;
     private Dictionary<string, PairedPeer> _peers = new(StringComparer.OrdinalIgnoreCase);
+
+    // One per pinned fingerprint a session was authenticated with
+    // (TryGetPinned), cancelled when that pin goes away. Never disposed: a
+    // session may register on the token after the cancel, and its callback
+    // then runs at once.
+    private readonly Dictionary<string, CancellationTokenSource> _unpinned = new(StringComparer.OrdinalIgnoreCase);
 
     public PeerCertificateStore(string? path = null)
         : this(path ?? DefaultPath, static tempPath => new FileStream(tempPath, FileMode.Create, FileAccess.Write, FileShare.None))
@@ -107,11 +119,7 @@ public sealed class PeerCertificateStore
         {
             var aside = $"{_path}.{DateTime.UtcNow:yyyyMMdd-HHmmss-fff}.unreadable";
             File.Move(_path, aside);
-            lock (_gate)
-            {
-                _peers = new(StringComparer.OrdinalIgnoreCase);
-            }
-
+            Replace(new(StringComparer.OrdinalIgnoreCase));
             return aside;
         }
 
@@ -124,12 +132,28 @@ public sealed class PeerCertificateStore
             }
         }
 
+        Replace(loaded);
+        return null;
+    }
+
+    private void Replace(Dictionary<string, PairedPeer> peers)
+    {
+        List<CancellationTokenSource> revoked = [];
         lock (_gate)
         {
-            _peers = loaded;
+            foreach (var (fingerprint, peer) in _peers)
+            {
+                if ((!peers.TryGetValue(fingerprint, out var kept) || kept.Id != peer.Id)
+                    && TakeUnpinned(fingerprint) is { } source)
+                {
+                    revoked.Add(source);
+                }
+            }
+
+            _peers = peers;
         }
 
-        return null;
+        revoked.ForEach(static source => source.Cancel());   // outside the lock: the callbacks end sessions
     }
 
     /// <summary>
@@ -211,6 +235,36 @@ public sealed class PeerCertificateStore
         }
     }
 
+    /// <summary>
+    /// Looks up the peer pinned with <paramref name="fingerprintHex"/>, and a
+    /// token that is cancelled once that pin is removed or re-paired under
+    /// another id, so a session it authenticated can end with it (#27).
+    /// </summary>
+    public bool TryGetPinned(
+        string fingerprintHex, [NotNullWhen(true)] out PairedPeer? peer, out CancellationToken unpinned)
+    {
+        ArgumentNullException.ThrowIfNull(fingerprintHex);
+        lock (_gate)
+        {
+            if (_peers.TryGetValue(fingerprintHex, out var found))
+            {
+                if (!_unpinned.TryGetValue(fingerprintHex, out var source))
+                {
+                    source = new CancellationTokenSource();
+                    _unpinned[fingerprintHex] = source;
+                }
+
+                peer = found;
+                unpinned = source.Token;
+                return true;
+            }
+        }
+
+        peer = null;
+        unpinned = CancellationToken.None;
+        return false;
+    }
+
     public bool TryGet(string fingerprintHex, out PairedPeer? peer)
     {
         lock (_gate)
@@ -226,22 +280,45 @@ public sealed class PeerCertificateStore
         return false;
     }
 
+    /// <summary>Re-pairing a fingerprint under another id ends its sessions.</summary>
     public void Upsert(PairedPeer peer)
     {
         ArgumentNullException.ThrowIfNull(peer);
+        CancellationTokenSource? revoked = null;
         lock (_gate)
         {
+            if (_peers.TryGetValue(peer.FingerprintHex, out var existing) && existing.Id != peer.Id)
+            {
+                revoked = TakeUnpinned(peer.FingerprintHex);
+            }
+
             _peers[peer.FingerprintHex] = peer;
         }
+
+        revoked?.Cancel();
     }
 
+    /// <summary>Ends the sessions this pin authenticated.</summary>
     public bool Remove(string fingerprintHex)
     {
+        CancellationTokenSource? revoked;
         lock (_gate)
         {
-            return _peers.Remove(fingerprintHex);
+            if (!_peers.Remove(fingerprintHex))
+            {
+                return false;
+            }
+
+            revoked = TakeUnpinned(fingerprintHex);
         }
+
+        revoked?.Cancel();   // outside the lock: the callbacks end sessions
+        return true;
     }
+
+    // Caller holds _gate.
+    private CancellationTokenSource? TakeUnpinned(string fingerprintHex) =>
+        _unpinned.Remove(fingerprintHex, out var source) ? source : null;
 
     public IReadOnlyCollection<PairedPeer> Snapshot()
     {

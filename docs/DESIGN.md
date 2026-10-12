@@ -426,6 +426,7 @@ otak-kvm ホスト A が Native ピア B と Legacy ピア XP の両方に接続
 - トランスポート: QUIC + TLS 1.3、自己署名証明書 + mDNS TXT の公開鍵ピンニング
 - 鍵交換: X25519 ECDH、セッション毎に新規
 - 認証: 初回ペアリング時に **ペアリング PIN (6 桁数字)** を両端で入力、PIN からの PBKDF2 で派生した MAC で公開鍵を相互認証。以降は pinned key を信頼
+- セッションの認可 (#27): ペアリング済みピアのストアがあるとき、Hello はピン留めした証明書からだけ受け付け、その証明書をペアリングしたときの MachineId を名乗っていなければ拒否する (1036 IdentityMismatch)。招待中は未ペアリングの証明書も TLS を通るが、送れるのはペアリング要求だけで、Hello は拒否する (1036 NotPaired)。ペアリングを削除する・別の ID で再ペアリングする・読み込み直した peers.json から消えると、その証明書で始まったセッションは終わる (1021 PairingRemoved)。接続する側も、サーバーの Hello がピン留め時の ID と違えば `AuthenticationException` で接続しない。MachineId が変わった (別の NIC やホスト名) ピアは、再ペアリングが必要
 - パケット暗号: AES-128-GCM (QUIC 標準) + アプリレイヤでは平文 (二重暗号不要)
 
 ### 8.2 Legacy モード (MWB 互換)

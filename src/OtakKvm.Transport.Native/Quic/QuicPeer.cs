@@ -25,6 +25,8 @@ public sealed class QuicPeer : IPeer
     private readonly CancellationTokenSource _cts = new();
     private readonly ILogger _logger;
     private readonly Action<string> _onUnknownType;
+    private readonly CancellationToken _unpinned;
+    private CancellationTokenRegistration _unpinnedRegistration;
     private Task? _readPump;
     private Task? _writePump;
     private PeerState _state = PeerState.Discovered;
@@ -41,7 +43,8 @@ public sealed class QuicPeer : IPeer
         MachineId remoteId,
         string remoteName,
         ILogger? logger,
-        PeerDirection direction)
+        PeerDirection direction,
+        CancellationToken unpinned)
     {
         _connection = connection;
         _stream = stream;
@@ -51,6 +54,7 @@ public sealed class QuicPeer : IPeer
         Direction = direction;
         RemoteEndpoint = TryFormatRemoteEndpoint(connection);
         _onUnknownType = ReportUnknownType;
+        _unpinned = unpinned;
 
         _incoming = Channel.CreateUnbounded<InputEvent>(new UnboundedChannelOptions
         {
@@ -135,18 +139,24 @@ public sealed class QuicPeer : IPeer
     /// stream as a peer. Starts the read + write pumps; callers receive the
     /// peer via a transport-owned channel.
     /// </summary>
+    /// <param name="unpinned">
+    /// Cancelled when the pairing that authenticated the remote certificate
+    /// is removed (<see cref="Pairing.PeerCertificateStore.TryGetPinned"/>);
+    /// the session then ends (#27).
+    /// </param>
     public static QuicPeer FromEstablishedConnection(
         QuicConnection connection,
         QuicStream stream,
         MachineId remoteId,
         string remoteName,
         ILogger? logger = null,
-        PeerDirection direction = PeerDirection.Unknown)
+        PeerDirection direction = PeerDirection.Unknown,
+        CancellationToken unpinned = default)
     {
         ArgumentNullException.ThrowIfNull(connection);
         ArgumentNullException.ThrowIfNull(stream);
 
-        var peer = new QuicPeer(connection, stream, remoteId, remoteName, logger, direction);
+        var peer = new QuicPeer(connection, stream, remoteId, remoteName, logger, direction, unpinned);
         peer.Start();
         return peer;
     }
@@ -169,6 +179,9 @@ public sealed class QuicPeer : IPeer
         State = PeerState.Connected;
         _readPump = Task.Run(() => RunReadPumpAsync(_cts.Token));
         _writePump = Task.Run(() => RunWritePumpAsync(_cts.Token));
+
+        // Runs at once when the pin is already gone.
+        _unpinnedRegistration = _unpinned.Register(static state => ((QuicPeer)state!).EndBecauseUnpinned(), this);
     }
 
     // Either pump stopping ends the session once (#30): the other pump is
@@ -263,6 +276,19 @@ public sealed class QuicPeer : IPeer
         }
     }
 
+    private void EndBecauseUnpinned()
+    {
+        if (TryClaimEnd())
+        {
+            _logger.LogInformation(
+                KvmLogEvents.PumpEnded,
+                "Peer {PeerId} ({Kind}) {Pump} pump ended ({Reason})",
+                Id, PeerKind.Native, "Session", "PairingRemoved");
+        }
+
+        EndSession();
+    }
+
     // A newer peer may send an event this build does not know: skip it and
     // keep the session, saying so once.
     private void ReportUnknownType(string type)
@@ -283,6 +309,7 @@ public sealed class QuicPeer : IPeer
     public async ValueTask DisposeAsync()
     {
         // A pump failing because of the dispose is not why the session ended.
+        _unpinnedRegistration.Dispose();
         EndSession();
 
         if (_readPump is not null)
