@@ -8,13 +8,15 @@ public sealed class HealthSnapshotTests
 {
     private static readonly MachineId Self = new(0x00000001u);
 
+    private static readonly AgentProcess Process = new(4242, new DateTimeOffset(2026, 10, 11, 21, 0, 0, TimeSpan.Zero));
+
     private static PeerHealth Peer(
         string id, string name, PeerState state = PeerState.Connected,
         PeerDirection direction = PeerDirection.Inbound, string? endpoint = null) =>
         new(id, name, PeerKind.Legacy, state, direction, endpoint);
 
     private static HealthSnapshot SnapshotOf(params PeerHealth[] peers) =>
-        new(Self, Self, TimeSpan.FromSeconds(5), peers, [], default, 0, 0);
+        new(Self, Self, TimeSpan.FromSeconds(5), peers, [], default, 0, 0, [], Process);
 
     [Fact]
     public async Task Collect_ReadsPeersMatrixCountersAndOwner()
@@ -44,6 +46,9 @@ public sealed class HealthSnapshotTests
         slots[(0, 1)] = outbound.Id;
         var matrix = new MachineMatrix(4, 4, slots.ToImmutable());
         var names = new Dictionary<MachineId, string> { [inbound.Id] = "pc-b" };
+        var connectionStatus = new ConnectionStatusRegistry();
+        connectionStatus.Register("pc-c", "Legacy").Failed(LinkErrorKind.NameResolution, "No such host is known.");
+        connectionStatus.Register("pc-b", "Legacy").Connected();
 
         var snapshot = HealthSnapshot.Collect(
             router,
@@ -52,7 +57,9 @@ public sealed class HealthSnapshotTests
             id => names.GetValueOrDefault(id),
             committedSwitches: 3,
             refusedSwitchAttempts: 7,
-            uptime: TimeSpan.FromMinutes(2));
+            uptime: TimeSpan.FromMinutes(2),
+            links: connectionStatus.Links,
+            process: Process);
 
         snapshot.Self.ShouldBe(Self);
         snapshot.ActiveMachine.ShouldBe(inbound.Id);
@@ -72,6 +79,13 @@ public sealed class HealthSnapshotTests
             new MatrixSlotHealth(1, 0, "0x0000000B", "pc-b"),
             new MatrixSlotHealth(0, 1, "0x0000000A", null),
         ]);
+        snapshot.Process.ShouldBe(Process);
+        snapshot.Links.ShouldBe(
+        [
+            new LinkHealth("pc-c", "Legacy", LinkPhase.Backoff, LinkErrorKind.NameResolution, connectionStatus.Links[0].Since, 1),
+            new LinkHealth("pc-b", "Legacy", LinkPhase.Up, null, connectionStatus.Links[1].Since, 0),
+        ]);
+        snapshot.LinksDown.ShouldBe(1);
     }
 
     [Fact]
@@ -80,9 +94,11 @@ public sealed class HealthSnapshotTests
         using var router = new PacketRouter { SelfId = Self };
 
         var snapshot = HealthSnapshot.Collect(
-            router, Self, MachineMatrix.Empty(4, 4), _ => null, 0, 0, TimeSpan.Zero);
+            router, Self, MachineMatrix.Empty(4, 4), _ => null, 0, 0, TimeSpan.Zero, [], Process);
 
         snapshot.Peers.ShouldBeEmpty();
+        snapshot.Links.ShouldBeEmpty();
+        snapshot.LinksDown.ShouldBe(0);
         snapshot.Matrix.ShouldBeEmpty();
         snapshot.OccupiedSlots.ShouldBe(0);
         snapshot.Router.ShouldBe(default);

@@ -200,7 +200,15 @@ public sealed class DiagnosticsLoggingTests : IDisposable
                 [new MatrixSlotHealth(1, 0, "0x0000000A", "pc-b")],
                 new RouterCounters(1, 2, 3, 4, 5, 6, 7, 8),
                 CommittedSwitches: 9,
-                RefusedSwitchAttempts: 10);
+                RefusedSwitchAttempts: 10,
+                Links:
+                [
+                    new LinkHealth("pc-c", "Legacy", LinkPhase.Backoff, LinkErrorKind.NameResolution,
+                        new DateTimeOffset(2026, 10, 11, 12, 0, 0, TimeSpan.Zero), 40),
+                    new LinkHealth("pc-b", "Legacy", LinkPhase.Up, null,
+                        new DateTimeOffset(2026, 10, 11, 21, 30, 0, TimeSpan.Zero), 0),
+                ],
+                Process: new AgentProcess(4242, new DateTimeOffset(2026, 10, 11, 21, 0, 0, TimeSpan.Zero)));
             new HealthReporter(() => snapshot, factory.CreateLogger<HealthReporter>(), TimeSpan.FromHours(1)).Report();
         });
 
@@ -222,6 +230,19 @@ public sealed class DiagnosticsLoggingTests : IDisposable
         peers[0].GetProperty("Direction").GetString().ShouldBe("Inbound");
         peers[0].GetProperty("Endpoint").GetString().ShouldBe("10.0.0.2:51234");
         p.GetProperty("Matrix")[0].GetProperty("Name").GetString().ShouldBe("pc-b");
+        p.GetProperty("LinksDown").GetInt32().ShouldBe(1);
+        var links = p.GetProperty("Links");
+        links.GetArrayLength().ShouldBe(2);
+        links[0].GetProperty("Target").GetString().ShouldBe("pc-c");
+        links[0].GetProperty("Phase").GetString().ShouldBe("Backoff");
+        links[0].GetProperty("Error").GetString().ShouldBe("NameResolution");
+        links[0].GetProperty("Attempts").GetInt32().ShouldBe(40);
+        DateTimeOffset.Parse(links[0].GetProperty("Since").GetString()!, System.Globalization.CultureInfo.InvariantCulture)
+            .ShouldBe(new DateTimeOffset(2026, 10, 11, 12, 0, 0, TimeSpan.Zero));
+        links[1].GetProperty("Phase").GetString().ShouldBe("Up");
+        p.GetProperty("ProcessId").GetInt32().ShouldBe(4242);
+        DateTimeOffset.Parse(p.GetProperty("ProcessStartedAt").GetString()!, System.Globalization.CultureInfo.InvariantCulture)
+            .ShouldBe(new DateTimeOffset(2026, 10, 11, 21, 0, 0, TimeSpan.Zero));
 
         var duplicate = events.Single(e => IdOf(e) == KvmLogEvents.DuplicatePeerSessions.Id);
         LevelOf(duplicate).ShouldBe("Warning");

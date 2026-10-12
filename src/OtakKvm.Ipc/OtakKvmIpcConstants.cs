@@ -18,6 +18,13 @@ public static class OtakKvmIpcConstants
     public const string ClipboardTextNotification = "clipboardText";
 
     /// <summary>
+    /// Service → App notification without data (<c>{}</c>): a link came up
+    /// or went down, the reason it is down changed, or a listener started or
+    /// failed. The App reads the details with <c>getState</c> (#14).
+    /// </summary>
+    public const string LinkChangedNotification = "linkChanged";
+
+    /// <summary>
     /// App → Service method with local clipboard text,
     /// <c>{ "text": string }</c>; returns <c>true</c> when it was sent to the
     /// peers, <c>false</c> when the Service refused it.

@@ -24,8 +24,10 @@ internal sealed class TrayHost : IDisposable
     private MenuItem _statusItem = null!;
     private readonly DispatcherTimer _poll;
     private IReadOnlyList<PeerSnapshot>? _lastPeers;
+    private IReadOnlyList<TrayProblem>? _lastProblems;
     private TrayState _lastState = TrayState.Disconnected;
     private bool _polling;
+    private bool _pollFailing;
     private bool _exitPromptOpen;
     private bool _disposed;
     private OtakKvmServiceClient? _pushClient;
@@ -89,6 +91,7 @@ internal sealed class TrayHost : IDisposable
                 var client = await ServiceConnection.ConnectAsync(ct);
                 client.HotkeyFired += OnHotkeyFired;
                 client.ClipboardTextReceived += OnClipboardTextReceived;
+                client.LinkChanged += OnLinkChanged;
                 _pushClient = client;
                 await client.PingAsync(ct);
                 backoff.Reset();
@@ -111,6 +114,7 @@ internal sealed class TrayHost : IDisposable
                 {
                     old.HotkeyFired -= OnHotkeyFired;
                     old.ClipboardTextReceived -= OnClipboardTextReceived;
+                    old.LinkChanged -= OnLinkChanged;
                     try { await old.DisposeAsync(); } catch { }
                     _pushClient = null;
                 }
@@ -138,6 +142,14 @@ internal sealed class TrayHost : IDisposable
         // into the dispatcher. The message never contains clipboard text.
         try { await step(); }
         catch (Exception ex) { AppErrorLog.Write(context, ex); }
+    }
+
+    private void OnLinkChanged(object? sender, EventArgs e)
+    {
+        // A link went up or down, or a listener reported: read the state now
+        // instead of on the next tick. A poll already running is not stacked;
+        // the next tick picks up anything it missed.
+        Application.Current?.Dispatcher.BeginInvoke(() => _ = PollServiceStateAsync());
     }
 
     private void OnHotkeyFired(object? sender, HotkeyFiredEventArgs e)
@@ -180,14 +192,23 @@ internal sealed class TrayHost : IDisposable
                 return;
             }
 
-            SetStatusText(TrayStatus.TooltipFor(state));
+            var now = DateTimeOffset.UtcNow;
+            var problems = TrayStatus.ProblemsFor(state, now);
+            SetStatusText(TrayStatus.TooltipFor(state, now));
             if (TrayStatus.DescribeChanges(_lastPeers, state.Peers) is { } change)
             {
                 ShowNotification(NotificationCategory.PeerState, "otak-kvm", change);
             }
 
+            if (TrayStatus.DescribeNewProblems(_lastProblems, problems) is { } problem)
+            {
+                ShowNotification(NotificationCategory.Error, "otak-kvm", problem);
+            }
+
             _lastPeers = state.Peers;
-            UpdateTrayState(TrayStatus.StateFor(state));
+            _lastProblems = problems;
+            _pollFailing = false;
+            UpdateTrayState(TrayStatus.StateFor(state, now));
         }
         catch (Exception ex)
         {
@@ -199,16 +220,19 @@ internal sealed class TrayHost : IDisposable
             SetStatusText(ex is ServiceUnavailableException
                 ? TrayStatus.ServiceDownTooltip
                 : TrayStatus.NoResponseTooltip);
-            if (_lastState != TrayState.Error
+            if (!_pollFailing
                 && ex is not (ServiceUnavailableException or TimeoutException or IOException))
             {
-                // Once per outage, not every 5 s.
+                // Once per outage, not every 5 s. A red icon alone does not
+                // mean an outage: a link problem turns it red too.
                 AppErrorLog.Write("Tray status poll failed", ex);
             }
 
-            // Forget the peers: after an outage the first answer is a new
-            // baseline, not a burst of "connected" toasts.
+            // Forget the peers and problems: after an outage the first answer
+            // is a new baseline, not a burst of toasts.
             _lastPeers = null;
+            _lastProblems = null;
+            _pollFailing = true;
             UpdateTrayState(TrayState.Error);
         }
         finally

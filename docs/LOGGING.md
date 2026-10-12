@@ -68,8 +68,8 @@ The settings in effect are logged once at startup as event 9003.
   present) is one top-level string with the stack trace.
 * `RenderedMessage` is the human sentence. Serilog quotes string values in it;
   use `Properties.*` for exact values.
-* Structured collections (`Peers`, `Matrix`, `Sessions` in 9001 / 9004) are
-  arrays of objects.
+* Structured collections (`Peers`, `Matrix`, `Links` in 9001, `Sessions` in
+  9004) are arrays of objects.
 * Timestamps carry the local UTC offset. Compare them as instants, not as text.
 
 ## Rate limiting: what "suppressed" means
@@ -116,9 +116,21 @@ occupied matrix slots, cumulative counters (`RoutedIn`, `RoutedLocal`,
 `RoutedOut`, `EchoDropped`, `UnknownTargetDropped`, `DeliveredLocal`,
 `DeliveryFailures`, `SendFailures`, `StalledSkipped`, `CommittedSwitches`,
 `RefusedSwitchAttempts`),
-the peer list (`Peers[]`: Id, Name, Kind, State, Direction, Endpoint) and the
-matrix (`Matrix[]`: X, Y, Id, Name). Counters are cumulative since service
+the peer list (`Peers[]`: Id, Name, Kind, State, Direction, Endpoint), the
+matrix (`Matrix[]`: X, Y, Id, Name), the configured outbound links
+(`Links[]`: Target, Transport, Phase, Error, Since, Attempts; `LinksDown` counts
+the ones whose Phase is not `Up`) and the process that runs the KVM
+(`ProcessId`, `ProcessStartedAt`). Counters are cumulative since service
 start, so look at differences between snapshots.
+
+A link's `Since` is when its current phase began; while attempts keep failing
+it stays at the first failure, so "down since 22:39" survives every retry.
+`Error` is the kind of the last failure (NameResolution, Unreachable, Timeout,
+Refused, Handshake, Dropped, Other); the failure text is in that attempt's
+1015 line. An outbound connection cannot tell a wrong security code or a
+subnet refusal from the peer hanging up, so both read as `Handshake`. Only the
+Legacy reconnectors report links today; there is no native outbound dialler.
+A new `ProcessId` or `ProcessStartedAt` means the session agent was restarted.
 
 MWB peers present a new MachineId on every handshake, so one physical machine
 can hold two live sessions (for example one accepted inbound and one dialled
@@ -152,7 +164,7 @@ The Exception property, when listed, is the top-level `Exception` string.
 | 1010 | ReconnectAttemptStarted | Information | Reconnect round starting. | Host, Attempt (1-based round number), Candidates |
 | 1011 | ReconnectCandidateProbing | Debug | Probing one candidate on one resolved address. The host is looked up once per round; an endpoint that refused or timed out is not dialled again for another compat in the same round. | Host, Address, Port, Compat |
 | 1012 | ReconnectCandidateRejected | Debug | One candidate did not accept on one address. | Host, Address, Port, Compat, Reason (Unreachable / Timeout / Refused / Handshake / Other), Exception |
-| 1013 | ReconnectConnected | Information | Reconnect connect succeeded. | Host, Address, Port (the endpoint actually dialled; an IPv6 address carries its zone id), Attempt (1-based round it connected on; 1 = first try), PeerId, Name |
+| 1013 | ReconnectConnected | Information | Reconnect connect succeeded. | Host, Address, Port (the endpoint actually dialled; an IPv6 address carries its zone id), Compat (the MWB key derivation that worked: Garage / PowerToys / ...), Attempt (1-based round it connected on; 1 = first try), PeerId, Name |
 | 1014 | ReconnectPeerDropped | Information | A connected session dropped and the loop will redial. | PeerId, DetectedBy (Session: the session ended itself, its 1021 / 1022 line says why; SocketPoll: the 1 s socket poll found the connection closed before the read pump did, and the reason is unknown) |
 | 1015 | ReconnectAttemptFailed | Warning | A reconnect round failed on every candidate (about every 30 s per offline peer once the backoff is at its ceiling). | Host, Attempt (failed rounds so far, this one included), Reason (the furthest stage any attempt reached: NameResolution / Unreachable / Timeout / Refused / Handshake / Other), Error, Exception (first failed round of a streak only) |
 | 1016 | ReconnectBackoff | Information | Sleeping before the next round. The delay climbs 1, 2, 4, 8, 16, 30 s (±20 % jitter) with every round that ends, and starts over only after a session that lasted 60 s or a resume notification. | Host, Attempt (failed rounds so far; 0 after a clean session end), DelayMs |
@@ -245,7 +257,7 @@ Clipboard content is never logged: only its size.
 
 | Id | Name | Level | Meaning | Properties |
 |---|---|---|---|---|
-| 9001 | HealthSnapshot | Information | Periodic health snapshot; counters are cumulative since start. | UptimeSeconds, SelfId, ActiveMachine, PeerCount, OccupiedSlots, RoutedIn, RoutedLocal, RoutedOut, EchoDropped, UnknownTargetDropped, DeliveredLocal, DeliveryFailures, SendFailures, StalledSkipped, CommittedSwitches, RefusedSwitchAttempts, Peers[] (Id, Name, Kind, State, Direction, Endpoint), Matrix[] (X, Y, Id, Name) |
+| 9001 | HealthSnapshot | Information | Periodic health snapshot; counters are cumulative since start. | UptimeSeconds, SelfId, ActiveMachine, PeerCount, OccupiedSlots, RoutedIn, RoutedLocal, RoutedOut, EchoDropped, UnknownTargetDropped, DeliveredLocal, DeliveryFailures, SendFailures, StalledSkipped, CommittedSwitches, RefusedSwitchAttempts, Peers[] (Id, Name, Kind, State, Direction, Endpoint), Matrix[] (X, Y, Id, Name), LinksDown, Links[] (Target, Transport, Phase, Error, Since, Attempts), ProcessId, ProcessStartedAt |
 | 9002 | HealthSnapshotFailed | Warning | Producing a health snapshot failed (the loop keeps running). | Exception |
 | 9003 | DiagnosticsConfigured | Information (Warning when MinimumLevel is not a known level name) | Diagnostics settings in effect, logged once at startup. | Enabled, Directory, MinimumLevel, MinimumLevelValid, HealthIntervalSeconds, RetainedFileCount, MaxFileSizeMegabytes |
 | 9004 | DuplicatePeerSessions | Warning (once per health snapshot while it holds) | Two or more live (not Lost) sessions share one display name, compared case-insensitively. Typically one machine connected both inbound and outbound under different MWB ids, so broadcast input can arrive twice. | Name, SessionCount, Sessions[] (Id, Name, Kind, State, Direction, Endpoint) |
@@ -339,6 +351,8 @@ script for a full day.)
 | A peer connects but never gets input | 1007 (the bridge rejected the session; Outcome Redial means the reconnector dials again), 4003 (no matrix slot was saved) |
 | A peer cannot connect to this machine | 1033 Reason for its address (SubnetPolicy, UnknownScheme, HandshakeTimeout); no 1033 or 1034 at all means the connection never reached the listener (firewall, port, address) |
 | A peer keeps reconnecting | 1015 Error text, 1016 DelayMs, 1021 / 1022 for the previous session |
+| A configured PC never connects (tray icon red) | 9001 `Links[]` of that Target: Phase, Error and Since say what fails and since when; then that host's 1015 lines for the exact text. A listener that did not start is a 1xxx / service Error line at start (the tray names the port) |
+| The session agent restarted | 9001 `ProcessId` / `ProcessStartedAt` changed between snapshots (the analyser marks the row `*restart`) |
 | Sessions dropped all at once | 1029 Mode Suspend / Resume and 1028 NetworkChanged just before the 1003 lines |
 | Input is slow or lost to one peer | 1030 / 1031 counts per peer, 1032 (the connection fell behind), 1022 Pump |
 | Why did a session end | 1022 Reason (Reset / TcpTimeout / WriteTimeout / IdleTimeout) or 1021 StreamEnded of that peer; 1014 DetectedBy SocketPoll means the reason was not seen |

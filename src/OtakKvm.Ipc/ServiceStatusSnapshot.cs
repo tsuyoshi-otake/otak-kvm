@@ -1,3 +1,5 @@
+using OtakKvm.Core.Diagnostics;
+
 namespace OtakKvm.Ipc;
 
 /// <summary>
@@ -5,6 +7,14 @@ namespace OtakKvm.Ipc;
 /// Keep flat and serializer-friendly (records + primitives only) so both
 /// Service and App can round-trip it over JSON.
 /// </summary>
+/// <remarks>
+/// <see cref="Links"/> and <see cref="Listeners"/> are the connection status
+/// (#14): every configured outbound link with its phase, the reason it is
+/// not up and since when, and every listener that started or failed to.
+/// <see cref="AgentStartedAt"/> and <see cref="AgentProcessId"/> identify the
+/// process that answered, so a restarted agent shows as a new start. All four
+/// are null from a Service that predates them.
+/// </remarks>
 public sealed record ServiceStatusSnapshot(
     uint SelfId,
     string SelfName,
@@ -16,7 +26,61 @@ public sealed record ServiceStatusSnapshot(
     string LegacyCompat = "Garage",
     bool LegacySecurityCodeConfigured = false,
     string? ActiveProfile = null,
-    IReadOnlyList<string>? LockedSettings = null);
+    IReadOnlyList<string>? LockedSettings = null,
+    IReadOnlyList<LinkSnapshot>? Links = null,
+    IReadOnlyList<ListenerSnapshot>? Listeners = null,
+    DateTimeOffset? AgentStartedAt = null,
+    int? AgentProcessId = null);
+
+/// <summary>
+/// One configured outbound link of <see cref="ServiceStatusSnapshot.Links"/>:
+/// a <see cref="LinkStatus"/> with its enums as names, which a reader parses
+/// back and treats an unknown name as a newer Service's value.
+/// </summary>
+public sealed record LinkSnapshot(
+    string Target,
+    string Transport,
+    string Phase,
+    LinkErrorSnapshot? LastError,
+    DateTimeOffset Since,
+    DateTimeOffset? LastSuccess,
+    DateTimeOffset? NextRetryAt,
+    int Attempts)
+{
+    /// <summary>Copy <paramref name="status"/> for the wire.</summary>
+    public static LinkSnapshot From(LinkStatus status)
+    {
+        ArgumentNullException.ThrowIfNull(status);
+        return new LinkSnapshot(
+            status.Target,
+            status.Transport,
+            status.Phase.ToString(),
+            status.LastError is { } error ? new LinkErrorSnapshot(error.Kind.ToString(), error.Message) : null,
+            status.Since,
+            status.LastSuccess,
+            status.NextRetryAt,
+            status.Attempts);
+    }
+}
+
+/// <summary>Why a <see cref="LinkSnapshot"/> is not up: a <see cref="LinkErrorKind"/> name and the failure's message.</summary>
+public sealed record LinkErrorSnapshot(string Kind, string Message);
+
+/// <summary>One listener of <see cref="ServiceStatusSnapshot.Listeners"/>; see <see cref="ListenerStatus"/>.</summary>
+public sealed record ListenerSnapshot(
+    string Name,
+    string Endpoint,
+    bool Up,
+    int? ErrorCode,
+    string? Error)
+{
+    /// <summary>Copy <paramref name="status"/> for the wire.</summary>
+    public static ListenerSnapshot From(ListenerStatus status)
+    {
+        ArgumentNullException.ThrowIfNull(status);
+        return new ListenerSnapshot(status.Name, status.Endpoint, status.Up, status.ErrorCode, status.Error);
+    }
+}
 
 /// <summary>
 /// One entry returned by <c>listProfiles</c>.

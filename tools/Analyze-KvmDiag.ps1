@@ -305,7 +305,8 @@ function Write-Grid($rows) {
     }
 
     $shown = if ($rows.Count -gt $MaxRows) { $rows | Select-Object -First $MaxRows } else { $rows }
-    $shown | Format-Table -AutoSize | Out-String -Width 400 -Stream |
+    # -Property *: without it Format-Table shows only the first 10 columns.
+    $shown | Format-Table -Property * -AutoSize | Out-String -Width 400 -Stream |
         Where-Object { $_.Trim() -ne '' } | ForEach-Object { '  ' + $_.TrimEnd() }
     if ($rows.Count -gt $MaxRows) { Write-Output "  ... $($rows.Count - $MaxRows) more rows (raise -MaxRows)" }
 }
@@ -846,7 +847,9 @@ $prev = $null
 $restarts = 0
 foreach ($e in $snapshots) {
     $p = $e.P
-    $restart = $null -ne $prev -and [long]$p['UptimeSeconds'] -lt [long]$prev['UptimeSeconds']
+    # Uptime going back, or a different process (agent restart, #14).
+    $restart = $null -ne $prev -and ([long]$p['UptimeSeconds'] -lt [long]$prev['UptimeSeconds'] -or
+        ($null -ne $p['ProcessId'] -and $null -ne $prev['ProcessId'] -and [long]$p['ProcessId'] -ne [long]$prev['ProcessId']))
     if ($restart) { $restarts++ }
     $d = {
         param([string]$name)
@@ -861,6 +864,7 @@ foreach ($e in $snapshots) {
             In = & $d 'RoutedIn'; Out = & $d 'RoutedOut'; Echo = & $d 'EchoDropped'; Unknown = & $d 'UnknownTargetDropped'
             SendFail = & $d 'SendFailures'; DelivFail = & $d 'DeliveryFailures'; Stalled = & $d 'StalledSkipped'
             Switches = $p['CommittedSwitches']; Refused = $p['RefusedSwitchAttempts']
+            LinksDown = $p['LinksDown']
         })
     $prev = $p
 }
@@ -873,6 +877,22 @@ else {
     if ($skip -gt 0) { Write-Output "  showing the latest $MaxRows of $($rows.Count) snapshots" }
     Write-Grid @($rows | Select-Object -Skip $skip)
     if ($restarts -gt 0) { Write-Output "  service restarts seen: $restarts (counters restart from 0; the row after a restart shows absolute values)" }
+
+    # Which configured links are down in the latest snapshot, why, and for how long.
+    $latest = $snapshots[-1]
+    $down = @(@($latest.P['Links']) | Where-Object { $_ -is [hashtable] -and $_['Phase'] -ne 'Up' })
+    if ($down.Count -gt 0) {
+        Write-Output "  links down at $(Format-Time $latest.T):"
+        foreach ($l in $down) {
+            # Not $since: that is the script's [string] -Since parameter.
+            $linkSince = $l['Since']
+            if ($linkSince -is [string]) { $linkSince = [DateTimeOffset]::Parse($linkSince, [cultureinfo]::InvariantCulture) }
+            elseif ($linkSince -is [datetime]) { $linkSince = [DateTimeOffset]$linkSince }
+            $downFor = if ($linkSince -is [DateTimeOffset]) { Format-Span ($latest.T - $linkSince) } else { '?' }
+            Write-Output ('    {0} [{1}] {2}, last error {3}, for {4}, {5} attempts' -f
+                $l['Target'], $l['Transport'], $l['Phase'], ($l['Error'] ?? '-'), $downFor, $l['Attempts'])
+        }
+    }
 }
 
 $errorCount = @($ordered | Where-Object { $_.Level -in 'Error', 'Fatal' }).Count

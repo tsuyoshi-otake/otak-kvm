@@ -379,6 +379,15 @@ otak-kvm ホスト A が Native ピア B と Legacy ピア XP の両方に接続
 
 状態変更は Service 側から pipe 越しに `event.peerStateChanged` として push。
 
+### 7.3 接続状態 (#14)
+
+- 設定済みの接続先 (いまは Legacy の再接続先だけ。Native の発信ダイヤラはまだない) と待ち受け (Native / Legacy / LegacyClipboard) の状態は `OtakKvm.Core.Diagnostics.ConnectionStatusRegistry` が一か所で持つ。書き込むのは `LegacyReconnector` (`ILinkStatusSink` 経由) と `KvmWorker` の待ち受け起動処理だけ。
+- 接続先ごとに `Phase` (Resolving / Connecting / Handshaking / Up / Backoff)、最後の失敗 (`LinkErrorKind`: NameResolution / Unreachable / Timeout / Refused / Handshake / Dropped / Other と原文)、`Since` (今の状態が始まった時刻。失敗が続く間は最初の失敗のまま)、`LastSuccess`、`NextRetryAt`、`Attempts` を持つ。
+- 外向き接続では、認証失敗やサブネット拒否と相手の切断を区別できない。どれも `Handshake` になる。
+- `getState` は `links` / `listeners` / `agentStartedAt` / `agentProcessId` を返す。enum は文字列なので、古い App は知らない値を「接続できません」と表示する。状態が変わると Service は `linkChanged` (データなし) を push し、トレイはすぐ `getState` を読み直す。
+- トレイは、Up でない接続先が 60 秒 (`TrayStatus.LinkGracePeriod`) 以上続くか、待ち受けが起動しなかったときに赤にし、ツールチップに「対象: 理由（継続時間）」を出す。60 秒未満は再接続中として黄色のまま。新しい問題は一度だけトースト (Error カテゴリ) で知らせる。
+- 健康スナップショット 9001 は `LinksDown`、`Links[]`、`ProcessId`、`ProcessStartedAt` を記録する (docs/LOGGING.md)。
+
 ---
 
 ## 8. セキュリティ

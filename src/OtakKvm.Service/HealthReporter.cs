@@ -103,7 +103,7 @@ public sealed class HealthReporter : IAsyncDisposable
             + "routedIn={RoutedIn} routedLocal={RoutedLocal} routedOut={RoutedOut} echoDropped={EchoDropped} "
             + "unknownTargetDropped={UnknownTargetDropped} deliveredLocal={DeliveredLocal} deliveryFailures={DeliveryFailures} "
             + "sendFailures={SendFailures} stalledSkipped={StalledSkipped} switches={CommittedSwitches} refusedAttempts={RefusedSwitchAttempts} "
-            + "peerList={@Peers} matrix={@Matrix}",
+            + "peerList={@Peers} matrix={@Matrix} linksDown={LinksDown} links={@Links} pid={ProcessId} processStartedAt={ProcessStartedAt}",
             (long)s.Uptime.TotalSeconds,
             s.Self,
             s.ActiveMachine,
@@ -121,7 +121,11 @@ public sealed class HealthReporter : IAsyncDisposable
             s.CommittedSwitches,
             s.RefusedSwitchAttempts,
             s.Peers,
-            s.Matrix);
+            s.Matrix,
+            s.LinksDown,
+            s.Links,
+            s.Process.Id,
+            s.Process.StartedAt);
 
         foreach (var group in s.FindDuplicateSessions())
         {

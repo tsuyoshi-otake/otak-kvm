@@ -47,6 +47,7 @@ internal sealed class KvmWorker(
     {
         var opts = options.Value;
         var uptime = System.Diagnostics.Stopwatch.StartNew();
+        var agentProcess = AgentProcess.Current();
         router.SelfId = ResolveSelfId();
         var selfName = !string.IsNullOrWhiteSpace(opts.SelfNameOverride)
             ? opts.SelfNameOverride
@@ -57,6 +58,10 @@ internal sealed class KvmWorker(
         LogDiagnosticsSettings(opts.Diagnostics);
 
         await using var bridge = new BridgeService(router, logger);
+
+        // What the tray, getState and the health line show about each link
+        // and listener (#14). The listeners and reconnectors below write it.
+        var connectionStatus = new ConnectionStatusRegistry(logger: logger);
 
         // Placement rules live in MatrixStore.EnsurePeer; MWB peers get a
         // fresh MachineId every handshake, so the store matches them by
@@ -88,12 +93,13 @@ internal sealed class KvmWorker(
 
         X509Certificate2? nativeCert = null;
         NativeQuicServer? nativeServer = null;
+        var nativeEndpoint = new IPEndPoint(IPAddress.IPv6Any, opts.NativeListenPort);
         try
         {
             nativeCert = SelfSignedCertificate.Generate();
             nativeServer = new NativeQuicServer(
                 nativeCert, router.SelfId, selfName,
-                new IPEndPoint(IPAddress.IPv6Any, opts.NativeListenPort),
+                nativeEndpoint,
                 logger,
                 pinnedPeers: pinnedPeers,
                 pairing: pairing,
@@ -102,6 +108,7 @@ internal sealed class KvmWorker(
             _ = PumpAcceptedAsync(nativeServer.AcceptedPeers, attachment, stoppingToken);
             logger.LogInformation(
                 "Native QUIC listener up on {Endpoint}", nativeServer.LocalEndPoint);
+            connectionStatus.ListenerStarted("Native", (nativeServer.LocalEndPoint ?? nativeEndpoint).ToString());
         }
         catch (PlatformNotSupportedException ex)
         {
@@ -112,6 +119,7 @@ internal sealed class KvmWorker(
         catch (Exception ex)
         {
             logger.LogError(ex, "Failed to start native QUIC listener");
+            connectionStatus.ListenerFailed("Native", nativeEndpoint.ToString(), ListenerFailure.ErrorCodeOf(ex), ex.Message);
             nativeCert?.Dispose();
             nativeCert = null;
             nativeServer = null;
@@ -125,6 +133,7 @@ internal sealed class KvmWorker(
         var sharedCodeUsable = SecurityCodeRules.IsAcceptable(opts.LegacySecurityCode);
         if (sharedCodeUsable)
         {
+            var legacyEndpoint = new IPEndPoint(IPAddress.IPv6Any, opts.LegacyListenPort);
             try
             {
                 var legacyCtx = new LegacyPeerContext(
@@ -134,16 +143,17 @@ internal sealed class KvmWorker(
                     Liveness: LegacyLivenessFrom(opts));
                 // The IPv6 wildcard listens dual-mode (IPv4 and IPv6), like
                 // the QUIC listener; the clipboard listener does the same.
-                legacyServer = new LegacyTcpServer(
-                    legacyCtx, new IPEndPoint(IPAddress.IPv6Any, opts.LegacyListenPort), logger);
+                legacyServer = new LegacyTcpServer(legacyCtx, legacyEndpoint, logger);
                 legacyServer.Start();
                 _ = PumpAcceptedAsync(legacyServer.AcceptedPeers, attachment, stoppingToken);
                 logger.LogInformation(
                     "Legacy MWB listener up on {Endpoint}", legacyServer.LocalEndPoint);
+                connectionStatus.ListenerStarted("Legacy", legacyServer.LocalEndPoint.ToString());
             }
             catch (Exception ex)
             {
                 logger.LogError(ex, "Failed to start legacy MWB listener");
+                connectionStatus.ListenerFailed("Legacy", legacyEndpoint.ToString(), ListenerFailure.ErrorCodeOf(ex), ex.Message);
                 legacyServer = null;
             }
         }
@@ -162,21 +172,24 @@ internal sealed class KvmWorker(
         OtakKvm.Transport.Legacy.Clipboard.LegacyClipboardChannelServer? clipboardServer = null;
         if (sharedCodeUsable)
         {
+            var clipboardEndpoint = new IPEndPoint(IPAddress.IPv6Any, opts.LegacyClipboardPort);
             try
             {
                 var clipCtx = new OtakKvm.Transport.Legacy.Clipboard.LegacyPeerLite(
                     router.SelfId, selfName, opts.LegacySecurityCode!, opts.LegacyCompat);
                 clipboardServer = new OtakKvm.Transport.Legacy.Clipboard.LegacyClipboardChannelServer(
-                    clipCtx, new IPEndPoint(IPAddress.IPv6Any, opts.LegacyClipboardPort), logger);
+                    clipCtx, clipboardEndpoint, logger);
                 clipboardServer.Start();
                 _ = RunClipboardAcceptLoopAsync(clipboardServer, stoppingToken);
                 logger.LogInformation(
                     "Legacy clipboard/file listener up on {Endpoint}",
                     clipboardServer.LocalEndPoint);
+                connectionStatus.ListenerStarted("LegacyClipboard", clipboardServer.LocalEndPoint.ToString());
             }
             catch (Exception ex)
             {
                 logger.LogError(ex, "Failed to start legacy clipboard listener");
+                connectionStatus.ListenerFailed("LegacyClipboard", clipboardEndpoint.ToString(), ListenerFailure.ErrorCodeOf(ex), ex.Message);
                 clipboardServer = null;
             }
         }
@@ -198,6 +211,13 @@ internal sealed class KvmWorker(
         var localPinnedPeers = pinnedPeers;
         var localPairing = pairing;
         ipcServer.RegisterMethod<string>("ping", (_, _) => Task.FromResult("pong"));
+
+        // A link going up or down, or a listener result, reaches the tray at
+        // once instead of on its next poll; it reads the rest with getState.
+        // NotifyAsync never throws for a client; stopping cancels it.
+        void PushLinkChanged() =>
+            _ = ipcServer.NotifyAsync(OtakKvmIpcConstants.LinkChangedNotification, new { }, stoppingToken);
+        connectionStatus.Changed += PushLinkChanged;
         var clipboardRelay = new ClipboardRelay(
             router.SelfId,
             opts.ShareClipboard,
@@ -290,7 +310,11 @@ internal sealed class KvmWorker(
                 LegacyCompat: localOpts.LegacyCompat.ToString(),
                 LegacySecurityCodeConfigured: !string.IsNullOrWhiteSpace(localOpts.LegacySecurityCode),
                 ActiveProfile: profiles.ReadActiveName(),
-                LockedSettings: locks.Keys));
+                LockedSettings: locks.Keys,
+                Links: [.. connectionStatus.Links.Select(LinkSnapshot.From)],
+                Listeners: [.. connectionStatus.Listeners.Select(ListenerSnapshot.From)],
+                AgentStartedAt: agentProcess.StartedAt,
+                AgentProcessId: agentProcess.Id));
         });
 
         // ---- Profile management ----
@@ -472,7 +496,10 @@ internal sealed class KvmWorker(
                         return Task.CompletedTask;
                     },
                     logger,
-                    endpointHistory.OptionsFor(entry.Host));
+                    endpointHistory.OptionsFor(entry.Host) with
+                    {
+                        Status = connectionStatus.Register(entry.Host, "Legacy"),
+                    });
                 reconnector.Start();
                 reconnectors.Add(reconnector);
                 var remembered = endpointHistory.Get(entry.Host);
@@ -632,7 +659,9 @@ internal sealed class KvmWorker(
                     matrixStore.NameOf,
                     switcher.CommittedSwitches,
                     switcher.RefusedAttempts,
-                    uptime.Elapsed),
+                    uptime.Elapsed,
+                    connectionStatus.Links,
+                    agentProcess),
                 logger,
                 healthInterval,
                 beforeSnapshot: () =>
@@ -687,6 +716,7 @@ internal sealed class KvmWorker(
 
         Microsoft.Win32.SystemEvents.PowerModeChanged -= OnPowerModeChanged;
         networkMonitor.Dispose();
+        connectionStatus.Changed -= PushLinkChanged;
 
         foreach (var r in reconnectors)
         {

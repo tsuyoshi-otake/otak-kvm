@@ -4,15 +4,20 @@ namespace OtakKvm.Core.Tests;
 
 /// <summary>
 /// Clock the test moves by hand. Timestamps tick at <see cref="TimeSpan.TicksPerSecond"/>,
-/// so <see cref="TimeProvider.GetElapsedTime(long, long)"/> is exact.
+/// so <see cref="TimeProvider.GetElapsedTime(long, long)"/> is exact; the wall
+/// clock starts at <see cref="Start"/> and moves with them.
 /// </summary>
 internal sealed class DiagnosticManualClock : TimeProvider
 {
+    public static readonly DateTimeOffset Start = new(2026, 10, 11, 22, 39, 0, TimeSpan.Zero);
+
     private long _ticks;
 
     public override long TimestampFrequency => TimeSpan.TicksPerSecond;
 
     public override long GetTimestamp() => Interlocked.Read(ref _ticks);
+
+    public override DateTimeOffset GetUtcNow() => Start + TimeSpan.FromTicks(Interlocked.Read(ref _ticks));
 
     public void Advance(TimeSpan by) => Interlocked.Add(ref _ticks, by.Ticks);
 }

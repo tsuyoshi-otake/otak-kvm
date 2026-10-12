@@ -1,10 +1,13 @@
+using OtakKvm.Core.Diagnostics;
+
 namespace OtakKvm.Transport.Legacy.Session;
 
 /// <summary>
 /// Optional knobs of a <see cref="LegacyReconnector"/>. The defaults are the
-/// production behaviour; tests pin the clock and the jitter source.
+/// production behaviour; tests pin the clock and the jitter source. A record,
+/// so a caller can add to options built elsewhere with <c>with</c>.
 /// </summary>
-public sealed class LegacyReconnectorOptions
+public sealed record LegacyReconnectorOptions
 {
     /// <summary>
     /// A session that stayed up at least this long counts as healthy and
@@ -58,6 +61,13 @@ public sealed class LegacyReconnectorOptions
     /// them. An exception is logged and does not affect the session.
     /// </summary>
     public Action<LegacyConnectionCandidate, System.Net.IPAddress>? WinnerChanged { get; init; }
+
+    /// <summary>
+    /// Where the loop reports each stage of its connect cycle (#14), so the
+    /// tray and <c>getState</c> can say why the peer is not connected and
+    /// since when. Called on the loop thread; null reports nothing.
+    /// </summary>
+    public ILinkStatusSink? Status { get; init; }
 
     /// <summary>Clock for the backoff sleeps and session durations.</summary>
     public TimeProvider TimeProvider { get; init; } = TimeProvider.System;

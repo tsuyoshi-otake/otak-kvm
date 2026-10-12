@@ -26,7 +26,14 @@ public sealed class HealthReporterTests
         [new MatrixSlotHealth(0, 0, "0xA0000001", null)],
         new RouterCounters(1, 2, 3, 4, 5, 6, 7, 8, StalledSkipped: 11),
         CommittedSwitches: 9,
-        RefusedSwitchAttempts: 10);
+        RefusedSwitchAttempts: 10,
+        Links:
+        [
+            new LinkHealth("pc-c", "Legacy", LinkPhase.Backoff, LinkErrorKind.Timeout, DateTimeOffset.UnixEpoch, 5),
+            new LinkHealth("pc-d", "Legacy", LinkPhase.Connecting, null, DateTimeOffset.UnixEpoch, 1),
+            new LinkHealth("pc-a", "Legacy", LinkPhase.Up, null, DateTimeOffset.UnixEpoch, 0),
+        ],
+        Process: new AgentProcess(4242, new DateTimeOffset(2026, 10, 11, 21, 0, 0, TimeSpan.Zero)));
 
     private static async Task WaitUntilAsync(Func<bool> condition)
     {
@@ -74,6 +81,10 @@ public sealed class HealthReporterTests
         line.Prop<IReadOnlyList<PeerHealth>>("@Peers").Select(p => p.Name).ShouldBe(["pc-a", "pc-b"]);
         line.Prop<IReadOnlyList<MatrixSlotHealth>>("@Matrix").ShouldHaveSingleItem().Id.ShouldBe("0xA0000001");
         line.Message.ShouldContain("uptime=125s");
+        line.Prop<int>("LinksDown").ShouldBe(2);
+        line.Prop<IReadOnlyList<LinkHealth>>("@Links").Select(l => l.Target).ShouldBe(["pc-c", "pc-d", "pc-a"]);
+        line.Prop<int>("ProcessId").ShouldBe(4242);
+        line.Prop<DateTimeOffset>("ProcessStartedAt").ShouldBe(new DateTimeOffset(2026, 10, 11, 21, 0, 0, TimeSpan.Zero));
     }
 
     [Fact]

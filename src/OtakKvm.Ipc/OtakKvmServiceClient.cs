@@ -46,8 +46,26 @@ public sealed class OtakKvmServiceClient : IAsyncDisposable
     /// </summary>
     public event EventHandler<ClipboardTextReceivedEventArgs>? ClipboardTextReceived;
 
+    /// <summary>
+    /// Raised when the service reports a connection status change (a link
+    /// up or down, a new reason, a listener result); read the details with
+    /// <see cref="GetStateAsync"/>.
+    /// </summary>
+    public event EventHandler? LinkChanged;
+
     private void OnNotificationReceived(object? sender, RpcNotificationEventArgs e)
     {
+        if (e.Method == OtakKvmIpcConstants.LinkChangedNotification)
+        {
+            try
+            {
+                LinkChanged?.Invoke(this, EventArgs.Empty);
+            }
+            catch { }
+
+            return;
+        }
+
         if (e.Params is not { } p)
         {
             return;
