@@ -655,9 +655,15 @@ foreach ($h in $hostEvents.Keys) {
         $key = "u$n"
         $text = $null
         switch ($e.Id) {
-            1013 { $text = 'connected       peer {0} after {1} failed round(s)' -f (Format-Machine $e.P['PeerId']), ([int]$e.P['Attempt'] - 1) }
+            1013 {
+                $at = if ($e.P['Address']) { ' at {0} port {1}' -f $e.P['Address'], $e.P['Port'] } else { '' }
+                $text = 'connected       peer {0}{1} after {2} failed round(s)' -f (Format-Machine $e.P['PeerId']), $at, ([int]$e.P['Attempt'] - 1)
+            }
             1014 { $text = 'session dropped   peer {0}' -f (Format-Machine $e.P['PeerId']) }
-            1015 { $text = 'round FAILED     {0}' -f (Limit-Text ([string]$e.P['Error'])); $key = '1015|' + $e.P['Error'] }
+            1015 {
+                $why = if ($e.P['Reason']) { '[{0}] ' -f $e.P['Reason'] } else { '' }
+                $text = 'round FAILED     {0}{1}' -f $why, (Limit-Text ([string]$e.P['Error'])); $key = '1015|' + $e.P['Error']
+            }
             1016 { $text = 'backoff          {0} ms' -f $e.P['DelayMs']; $key = '1016|' + $e.P['DelayMs'] }
             1017 { $text = 'woken            network resume'; $key = '1017' }
             1018 { $text = 'LOOP STOPPED     {0}' -f $e.P['Reason'] }

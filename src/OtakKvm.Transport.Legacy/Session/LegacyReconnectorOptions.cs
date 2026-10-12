@@ -22,6 +22,21 @@ public sealed class LegacyReconnectorOptions
     /// </summary>
     public TimeSpan WakeCoalescingWindow { get; init; } = TimeSpan.FromMilliseconds(200);
 
+    /// <summary>
+    /// Looks the host name up once per round; every candidate of the round
+    /// dials the addresses it returned. Null uses
+    /// <see cref="System.Net.Dns.GetHostAddressesAsync(string, CancellationToken)"/>.
+    /// A host given as an IP literal is never looked up.
+    /// </summary>
+    public Func<string, CancellationToken, Task<System.Net.IPAddress[]>>? Resolver { get; init; }
+
+    /// <summary>
+    /// How long one lookup may take before the round falls back to the last
+    /// address that worked. A failing LLMNR / mDNS lookup takes about 2.5 s,
+    /// so this leaves room for a slow but working one.
+    /// </summary>
+    public TimeSpan ResolveTimeout { get; init; } = TimeSpan.FromSeconds(5);
+
     /// <summary>Clock for the backoff sleeps and session durations.</summary>
     public TimeProvider TimeProvider { get; init; } = TimeProvider.System;
 

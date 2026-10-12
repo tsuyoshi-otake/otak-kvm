@@ -43,19 +43,19 @@ public static class KvmLogEvents
     /// <summary>Information. Reconnect round starting. Host, Attempt (1-based round number), Candidates.</summary>
     public static readonly EventId ReconnectAttemptStarted = new(1010, nameof(ReconnectAttemptStarted));
 
-    /// <summary>Debug. Probing one candidate. Host, Port, Compat.</summary>
+    /// <summary>Debug. Probing one candidate on one resolved address. Host, Address, Port, Compat.</summary>
     public static readonly EventId ReconnectCandidateProbing = new(1011, nameof(ReconnectCandidateProbing));
 
-    /// <summary>Debug. One candidate did not accept. Host, Port, Compat, Exception.</summary>
+    /// <summary>Debug. One candidate did not accept on one address. Host, Address, Port, Compat, Reason (Unreachable | Timeout | Refused | Handshake | Other), Exception.</summary>
     public static readonly EventId ReconnectCandidateRejected = new(1012, nameof(ReconnectCandidateRejected));
 
-    /// <summary>Information. Connect succeeded. Host, Attempt (1-based round it connected on; 1 = first try), PeerId, Name.</summary>
+    /// <summary>Information. Connect succeeded. Host, Address, Port (the endpoint actually dialled), Attempt (1-based round it connected on; 1 = first try), PeerId, Name.</summary>
     public static readonly EventId ReconnectConnected = new(1013, nameof(ReconnectConnected));
 
     /// <summary>Information. A connected session dropped and the loop will redial. PeerId.</summary>
     public static readonly EventId ReconnectPeerDropped = new(1014, nameof(ReconnectPeerDropped));
 
-    /// <summary>Warning. A reconnect round failed on every candidate. Host, Attempt (failed rounds so far, this one included), Error, Exception.</summary>
+    /// <summary>Warning. A reconnect round failed on every candidate. Host, Attempt (failed rounds so far, this one included), Reason (furthest stage reached: NameResolution | Unreachable | Timeout | Refused | Handshake | Other), Error, Exception.</summary>
     public static readonly EventId ReconnectAttemptFailed = new(1015, nameof(ReconnectAttemptFailed));
 
     /// <summary>Information. Sleeping before the next round. Host, Attempt (failed rounds so far; 0 after a clean session end), DelayMs.</summary>
@@ -87,6 +87,9 @@ public static class KvmLogEvents
 
     /// <summary>Debug. A received legacy packet failed its magic or checksum check and was skipped. PeerId, Kind, Outcome (InvalidMagic|InvalidChecksum).</summary>
     public static readonly EventId PacketSkipped = new(1025, nameof(PacketSkipped));
+
+    /// <summary>Information. A reconnect round's name lookup failed or timed out. Host, Error, Fallback (the last address that worked, or none).</summary>
+    public static readonly EventId ReconnectResolveFailed = new(1026, nameof(ReconnectResolveFailed));
 
     /// <summary>Warning (rate-limited per peer). Sending to a peer failed. PeerId, Type, Suppressed (failures since the last report), Exception.</summary>
     public static readonly EventId SendFailed = new(1030, nameof(SendFailed));

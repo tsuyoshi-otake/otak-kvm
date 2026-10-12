@@ -148,11 +148,11 @@ The Exception property, when listed, is the top-level `Exception` string.
 | 1005 | PeerDetachedHandlerFailed | Warning | A PeerDetached subscriber threw. | PeerId, Exception |
 | 1006 | PumpEndedWithError | Debug | A peer's incoming channel completed with an error. | PeerId, Exception |
 | 1010 | ReconnectAttemptStarted | Information | Reconnect round starting. | Host, Attempt (1-based round number), Candidates |
-| 1011 | ReconnectCandidateProbing | Debug | Probing one candidate endpoint. | Host, Port, Compat |
-| 1012 | ReconnectCandidateRejected | Debug | One candidate did not accept. | Host, Port, Compat, Exception |
-| 1013 | ReconnectConnected | Information | Reconnect connect succeeded. | Host, Attempt (1-based round it connected on; 1 = first try), PeerId, Name |
+| 1011 | ReconnectCandidateProbing | Debug | Probing one candidate on one resolved address. The host is looked up once per round; an endpoint that refused or timed out is not dialled again for another compat in the same round. | Host, Address, Port, Compat |
+| 1012 | ReconnectCandidateRejected | Debug | One candidate did not accept on one address. | Host, Address, Port, Compat, Reason (Unreachable / Timeout / Refused / Handshake / Other), Exception |
+| 1013 | ReconnectConnected | Information | Reconnect connect succeeded. | Host, Address, Port (the endpoint actually dialled; an IPv6 address carries its zone id), Attempt (1-based round it connected on; 1 = first try), PeerId, Name |
 | 1014 | ReconnectPeerDropped | Information | A connected session dropped and the loop will redial. | PeerId |
-| 1015 | ReconnectAttemptFailed | Warning | A reconnect round failed on every candidate (about every 30 s per offline peer once the backoff is at its ceiling). | Host, Attempt (failed rounds so far, this one included), Error, Exception (first failed round of a streak only) |
+| 1015 | ReconnectAttemptFailed | Warning | A reconnect round failed on every candidate (about every 30 s per offline peer once the backoff is at its ceiling). | Host, Attempt (failed rounds so far, this one included), Reason (the furthest stage any attempt reached: NameResolution / Unreachable / Timeout / Refused / Handshake / Other), Error, Exception (first failed round of a streak only) |
 | 1016 | ReconnectBackoff | Information | Sleeping before the next round. The delay climbs 1, 2, 4, 8, 16, 30 s (±20 % jitter) with every round that ends, and starts over only after a session that lasted 60 s or a resume notification. | Host, Attempt (failed rounds so far; 0 after a clean session end), DelayMs |
 | 1017 | ReconnectWoken | Information | Backoff cut short by a network-resume notification. Further notifications within 200 ms join the same round. | Host |
 | 1018 | ReconnectLoopStopped | Information (Error when faulted) | The reconnect loop ended. | Host, Reason (Cancelled / Faulted), Exception when Faulted |
@@ -163,6 +163,7 @@ The Exception property, when listed, is the top-level `Exception` string.
 | 1023 | PeerTeardownStepFailed | Debug | A best-effort teardown step failed or timed out. | PeerId, Kind, Step, Exception when it threw |
 | 1024 | ControlPacketSendFailed | Debug | A keep-alive or hello control packet could not be sent. | PeerId, Kind, PacketType, Exception |
 | 1025 | PacketSkipped | Debug | A received legacy packet failed its magic or checksum check and was skipped. Clipboard drops (6003) count these per transfer. | PeerId, Kind, Outcome (InvalidMagic, InvalidChecksum) |
+| 1026 | ReconnectResolveFailed | Information | A reconnect round's name lookup failed or timed out (5 s). The round dials the last address that worked instead; with none, it fails with Reason NameResolution. | Host, Error, Fallback (address, or none) |
 | 1030 | SendFailed | Warning (rate-limited per peer) | Sending one event to a peer failed; that event is lost for that peer (reconnecting is the transport's job). | PeerId, Type (event type name), Suppressed, Exception |
 | 1031 | SendFailuresSuppressed | Warning | Send failures after the last 1030 that were never reported individually. | PeerId, Suppressed, WindowSeconds |
 

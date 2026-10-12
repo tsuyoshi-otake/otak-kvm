@@ -1,3 +1,5 @@
+using System.Net;
+using System.Net.Sockets;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using OtakKvm.Core;
@@ -24,6 +26,11 @@ namespace OtakKvm.Transport.Legacy.Session;
 /// accepts the handshake. The winning candidate is stuck first on the
 /// next reconnect so steady-state reconnects don't pay the full probe
 /// cost.</para>
+/// <para>Addresses: each round looks the host up once
+/// (<see cref="LegacyReconnectorOptions.Resolver"/>) and every candidate
+/// dials those addresses. The address of the last session leads while the
+/// lookup still returns it, and is dialled alone when the lookup fails, so
+/// a flaky LLMNR / mDNS answer no longer blocks a peer that is up.</para>
 /// <para>Backoff schedule (per-round delay): 1s, 2s, 4s, 8s, 16s, 30s-cap,
 /// each spread by ±20 % so peers that dropped together do not redial
 /// together. Every round that ends (a failed connect or a dropped session)
@@ -53,6 +60,8 @@ public sealed class LegacyReconnector : IAsyncDisposable
     private readonly TimeProvider _time;
     private readonly TimeSpan _healthySession;
     private readonly TimeSpan _wakeCoalescingWindow;
+    private readonly Func<string, CancellationToken, Task<IPAddress[]>> _resolver;
+    private readonly TimeSpan _resolveTimeout;
     private readonly CancellationTokenSource _cts = new();
 
     // At most one pending wake, so notifications never pile up into a run
@@ -66,6 +75,9 @@ public sealed class LegacyReconnector : IAsyncDisposable
     private int _resumeRequested;
     private Task? _loop;
     private LegacyConnectionCandidate? _lastWinner;
+
+    // The address the last session ran on (zone id included); loop-thread only.
+    private IPAddress? _lastGoodAddress;
 
     /// <summary>
     /// Single-candidate convenience constructor. Used for code paths where
@@ -120,6 +132,8 @@ public sealed class LegacyReconnector : IAsyncDisposable
         _time = options.TimeProvider;
         _healthySession = options.HealthySession;
         _wakeCoalescingWindow = options.WakeCoalescingWindow;
+        _resolver = options.Resolver ?? Dns.GetHostAddressesAsync;
+        _resolveTimeout = options.ResolveTimeout;
         _backoff = CreateBackoff(options.Random);
     }
 
@@ -204,7 +218,7 @@ public sealed class LegacyReconnector : IAsyncDisposable
         }
     }
 
-    private async Task<LegacyPeer?> TryConnectRoundAsync(CancellationToken ct)
+    private async Task<RoundWinner> ConnectRoundAsync(CancellationToken ct)
     {
         // When only one candidate is configured we keep the historic
         // 60-second connect timeout so slow WANs still succeed. With
@@ -215,46 +229,184 @@ public sealed class LegacyReconnector : IAsyncDisposable
             ? SingleCandidateTimeout
             : ProbeCandidateTimeout;
 
+        // One lookup per round: a flaky LLMNR / mDNS answer used to cost
+        // every candidate its own 2.5 s failure.
+        var (addresses, resolveError) = await ResolveAsync(ct).ConfigureAwait(false);
+        if (addresses.Count == 0)
+        {
+            throw new ReconnectRoundFailedException(
+                LegacyConnectFailure.NameResolution,
+                $"Name resolution for {_host} failed and no address has worked yet: {resolveError?.Message}",
+                resolveError);
+        }
+
+        var furthest = LegacyConnectFailure.Other;
+        Exception? furthestError = null;
+
+        // An endpoint that refused or timed out will not answer another
+        // compat in the same round, so each one is dialled at most once.
+        var deadEndpoints = new HashSet<IPEndPoint>();
         foreach (var cand in OrderedCandidates())
         {
-            if (ct.IsCancellationRequested)
+            foreach (var address in addresses)
             {
-                return null;
-            }
+                ct.ThrowIfCancellationRequested();
+                var endpoint = new IPEndPoint(address, cand.Port);
+                if (deadEndpoints.Contains(endpoint))
+                {
+                    continue;
+                }
 
-            _logger.LogDebug(
-                KvmLogEvents.ReconnectCandidateProbing,
-                "Legacy reconnector probing {Host}:{Port} [{Compat}]",
-                _host, cand.Port, cand.Compat);
+                _logger.LogDebug(
+                    KvmLogEvents.ReconnectCandidateProbing,
+                    "Legacy reconnector probing {Host} at {Address} port {Port} [{Compat}]",
+                    _host, address.ToString(), cand.Port, cand.Compat);
 
-            try
-            {
                 using var probeCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
                 probeCts.CancelAfter(perCandidateTimeout);
 
-                var ctx = _contextFactory(cand.Compat);
-                var peer = await LegacyPeer.ConnectAsync(
-                    _host, cand.Port, ctx, _logger, probeCts.Token).ConfigureAwait(false);
+                var tcp = LegacyPeer.NewClientSocket(address.AddressFamily);
+                try
+                {
+                    await tcp.ConnectAsync(endpoint, probeCts.Token).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (!ct.IsCancellationRequested)
+                {
+                    tcp.Dispose();
+                    deadEndpoints.Add(endpoint);
+                    Reject(address, cand, ClassifyTcpFailure(ex), ex);
+                    continue;
+                }
+                catch
+                {
+                    tcp.Dispose();
+                    throw;
+                }
 
-                _lastWinner = cand;
-                return peer;
-            }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested)
-            {
-                return null;
-            }
-            catch (Exception ex)
-            {
-                _logger.LogDebug(
-                    KvmLogEvents.ReconnectCandidateRejected,
-                    ex,
-                    "Legacy reconnector candidate {Host}:{Port} [{Compat}] did not accept",
-                    _host, cand.Port, cand.Compat);
+                try
+                {
+                    var peer = await LegacyPeer.HandshakeAsClientAsync(
+                        tcp, _host, _contextFactory(cand.Compat), _logger, probeCts.Token).ConfigureAwait(false);
+                    _lastWinner = cand;
+                    _lastGoodAddress = address;
+                    return new RoundWinner(peer, endpoint);
+                }
+                catch (Exception ex) when (!ct.IsCancellationRequested)
+                {
+                    // The address answered; only this compat (or the code) is wrong.
+                    Reject(address, cand, LegacyConnectFailure.Handshake, ex);
+                }
             }
         }
 
-        return null;
+        var detail = resolveError is null
+            ? string.Empty
+            : $"; name resolution failed ({resolveError.Message}), dialled the last address that worked";
+        throw new ReconnectRoundFailedException(
+            furthest,
+            $"No candidate accepted the connection ({furthest}): {furthestError?.Message}{detail}",
+            furthestError);
+
+        void Reject(IPAddress address, LegacyConnectionCandidate cand, LegacyConnectFailure reason, Exception ex)
+        {
+            _logger.LogDebug(
+                KvmLogEvents.ReconnectCandidateRejected,
+                ex,
+                "Legacy reconnector candidate {Host} at {Address} port {Port} [{Compat}] did not accept ({Reason})",
+                _host, address.ToString(), cand.Port, cand.Compat, reason);
+
+            // The round reports the furthest stage any attempt reached.
+            if (reason >= furthest)
+            {
+                furthest = reason;
+                furthestError = ex;
+            }
+        }
     }
+
+    /// <summary>
+    /// The addresses this round dials, best first. Falls back to the last
+    /// address that worked when the lookup fails or times out.
+    /// </summary>
+    private async Task<(IReadOnlyList<IPAddress> Addresses, Exception? Error)> ResolveAsync(CancellationToken ct)
+    {
+        if (AddressLiteral(_host) is { } literal)
+        {
+            return ([literal], null);
+        }
+
+        Exception error;
+        try
+        {
+            using var resolveCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            resolveCts.CancelAfter(_resolveTimeout);
+            var fresh = await _resolver(_host, resolveCts.Token)
+                .WaitAsync(resolveCts.Token).ConfigureAwait(false);
+            var usable = fresh
+                .Where(a => a.AddressFamily is AddressFamily.InterNetwork or AddressFamily.InterNetworkV6)
+                .Distinct()
+                .ToArray();
+            if (usable.Length > 0)
+            {
+                return (OrderAddresses(usable, _lastGoodAddress), null);
+            }
+
+            error = new InvalidOperationException($"{_host} resolved to no IPv4 or IPv6 address");
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            error = new TimeoutException(
+                $"Name resolution for {_host} took longer than {(long)_resolveTimeout.TotalMilliseconds} ms");
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            error = ex;
+        }
+
+        var fallback = _lastGoodAddress;
+        _logger.LogInformation(
+            KvmLogEvents.ReconnectResolveFailed,
+            "Legacy reconnector could not resolve {Host}: {Error} (falling back to {Fallback})",
+            _host, error.Message, fallback?.ToString() ?? "none");
+        return (fallback is null ? [] : [fallback], error);
+    }
+
+    /// <summary>
+    /// Fresh lookup results come first and win: the last good address leads
+    /// only while the lookup still returns it. An IPv6 link-local address
+    /// whose zone id changed is a different address, so the stale one is
+    /// dropped instead of being dialled on the wrong interface.
+    /// </summary>
+    internal static IReadOnlyList<IPAddress> OrderAddresses(IReadOnlyList<IPAddress> fresh, IPAddress? lastGood)
+    {
+        if (lastGood is null || !fresh.Contains(lastGood))
+        {
+            return fresh;
+        }
+
+        return [lastGood, .. fresh.Where(a => !a.Equals(lastGood))];
+    }
+
+    /// <summary>How far a failed TCP connect got, for the round's Reason.</summary>
+    internal static LegacyConnectFailure ClassifyTcpFailure(Exception ex) => ex switch
+    {
+        OperationCanceledException => LegacyConnectFailure.Timeout,
+        SocketException { SocketErrorCode: SocketError.ConnectionRefused } => LegacyConnectFailure.Refused,
+        SocketException { SocketErrorCode: SocketError.TimedOut } => LegacyConnectFailure.Timeout,
+        SocketException
+        {
+            SocketErrorCode: SocketError.HostUnreachable or SocketError.NetworkUnreachable
+                or SocketError.HostDown or SocketError.NetworkDown or SocketError.AddressNotAvailable,
+        } => LegacyConnectFailure.Unreachable,
+        _ => LegacyConnectFailure.Other,
+    };
+
+    // A host written as an address is dialled as is. The shape check keeps
+    // a numeric host name such as "1234" from parsing as 0.0.4.210.
+    private static IPAddress? AddressLiteral(string host) =>
+        (host.Contains(':') || host.Count(c => c == '.') == 3) && IPAddress.TryParse(host, out var address)
+            ? address
+            : null;
 
     private async Task RunLoopAsync(CancellationToken ct)
     {
@@ -274,17 +426,14 @@ public sealed class LegacyReconnector : IAsyncDisposable
                     "Legacy reconnector connecting to {Host} (attempt {Attempt}, {Candidates} candidate(s))",
                     _host, failedRounds + 1, _candidates.Count);
 
-                peer = await TryConnectRoundAsync(ct).ConfigureAwait(false);
-                if (peer is null)
-                {
-                    throw new InvalidOperationException("No candidate accepted the connection");
-                }
+                var winner = await ConnectRoundAsync(ct).ConfigureAwait(false);
+                peer = winner.Peer;
 
                 connectedAt = _time.GetTimestamp();
                 _logger.LogInformation(
                     KvmLogEvents.ReconnectConnected,
-                    "Legacy reconnector connected to {Host} on attempt {Attempt}: peer {PeerId} '{Name}'",
-                    _host, failedRounds + 1, peer.Id, peer.DisplayName);
+                    "Legacy reconnector connected to {Host} at {Address} port {Port} on attempt {Attempt}: peer {PeerId} '{Name}'",
+                    _host, winner.Endpoint.Address.ToString(), winner.Endpoint.Port, failedRounds + 1, peer.Id, peer.DisplayName);
                 failedRounds = 0;
 
                 await _onConnected(peer, ct).ConfigureAwait(false);
@@ -306,6 +455,9 @@ public sealed class LegacyReconnector : IAsyncDisposable
             catch (Exception ex)
             {
                 failedRounds++;
+                var reason = ex is ReconnectRoundFailedException round
+                    ? round.Reason
+                    : LegacyConnectFailure.Other;
 
                 // The stack is identical every round of an outage: keep it
                 // for the first failure, then only the message.
@@ -314,15 +466,15 @@ public sealed class LegacyReconnector : IAsyncDisposable
                     _logger.LogWarning(
                         KvmLogEvents.ReconnectAttemptFailed,
                         ex,
-                        "Legacy reconnector attempt {Attempt} for {Host} failed (all candidates): {Error}",
-                        failedRounds, _host, ex.Message);
+                        "Legacy reconnector attempt {Attempt} for {Host} failed ({Reason}): {Error}",
+                        failedRounds, _host, reason, ex.Message);
                 }
                 else
                 {
                     _logger.LogWarning(
                         KvmLogEvents.ReconnectAttemptFailed,
-                        "Legacy reconnector attempt {Attempt} for {Host} failed (all candidates): {Error}",
-                        failedRounds, _host, ex.Message);
+                        "Legacy reconnector attempt {Attempt} for {Host} failed ({Reason}): {Error}",
+                        failedRounds, _host, reason, ex.Message);
                 }
             }
             finally
@@ -454,8 +606,39 @@ public sealed class LegacyReconnector : IAsyncDisposable
     }
 }
 
+/// <summary>How far the furthest attempt of a failed round got, from nowhere to a refused handshake.</summary>
+internal enum LegacyConnectFailure
+{
+    /// <summary>Not one of the known stages, e.g. the session hook threw.</summary>
+    Other,
+
+    /// <summary>The host name did not resolve and no address had worked before.</summary>
+    NameResolution,
+
+    /// <summary>No route to the address (host or network unreachable, down).</summary>
+    Unreachable,
+
+    /// <summary>The TCP connect got no answer in time.</summary>
+    Timeout,
+
+    /// <summary>The host answered but nothing listens on the port.</summary>
+    Refused,
+
+    /// <summary>TCP connected but the MWB handshake failed (compat or security code).</summary>
+    Handshake,
+}
+
+/// <summary>A reconnect round in which no candidate produced a session.</summary>
+internal sealed class ReconnectRoundFailedException(LegacyConnectFailure reason, string message, Exception? inner)
+    : Exception(message, inner)
+{
+    public LegacyConnectFailure Reason { get; } = reason;
+}
+
 /// <summary>
 /// One port/compat pair the reconnector will probe in order. Use a list
 /// of these to auto-detect which MWB variant a peer is actually running.
 /// </summary>
 public readonly record struct LegacyConnectionCandidate(int Port, MwbCompat Compat);
+
+internal readonly record struct RoundWinner(LegacyPeer Peer, IPEndPoint Endpoint);

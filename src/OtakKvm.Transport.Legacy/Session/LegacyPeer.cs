@@ -210,15 +210,49 @@ public sealed class LegacyPeer : IPeer
         ArgumentNullException.ThrowIfNull(context);
         ArgumentException.ThrowIfNullOrEmpty(host);
 
-        var tcp = new TcpClient
-        {
-            NoDelay = true,
-            SendTimeout = 500,
-        };
+        var tcp = NewClientSocket();
         try
         {
             await tcp.ConnectAsync(host, controlPort, ct).ConfigureAwait(false);
+        }
+        catch
+        {
+            tcp.Dispose();
+            throw;
+        }
 
+        return await HandshakeAsClientAsync(tcp, host, context, logger, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// A client socket with the options every legacy dial uses. Without an
+    /// address family the socket picks one per resolved address, as
+    /// <see cref="TcpClient()"/> does.
+    /// </summary>
+    internal static TcpClient NewClientSocket(AddressFamily? family = null)
+    {
+        var tcp = family is { } f ? new TcpClient(f) : new TcpClient();
+        tcp.NoDelay = true;
+        tcp.SendTimeout = 500;
+        return tcp;
+    }
+
+    /// <summary>
+    /// Run the client-side handshake over a TCP connection that is already
+    /// up and return the started peer. Takes ownership of
+    /// <paramref name="tcp"/>: it is closed when the handshake fails.
+    /// Kept apart from the TCP connect so the reconnector can tell an
+    /// unreachable address from a peer that answered but refused us.
+    /// </summary>
+    internal static async Task<LegacyPeer> HandshakeAsClientAsync(
+        TcpClient tcp,
+        string hostLabel,
+        LegacyPeerContext context,
+        ILogger? logger,
+        CancellationToken ct)
+    {
+        try
+        {
             var streams = await MwbSecureStreams.OpenAsync(
                 tcp.GetStream(), context.SecurityCode, context.Compat, ct).ConfigureAwait(false);
             HandshakeResult result;
@@ -243,7 +277,7 @@ public sealed class LegacyPeer : IPeer
             }
 
             var peer = new LegacyPeer(
-                tcp, streams, result.RemoteId, result.RemoteName ?? host, context, PeerDirection.Outbound, logger);
+                tcp, streams, result.RemoteId, result.RemoteName ?? hostLabel, context, PeerDirection.Outbound, logger);
             peer.Start();
             return peer;
         }
