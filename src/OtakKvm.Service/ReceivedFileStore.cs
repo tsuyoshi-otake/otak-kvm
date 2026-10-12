@@ -95,22 +95,18 @@ internal static class ReceivedFileStore
             for (var n = 0; n < MaxNameAttempts; n++)
             {
                 var candidate = Path.Combine(directory, n == 0 ? name : $"{stem} ({n}){extension}");
-                if (Exists(candidate))
-                {
-                    continue;
-                }
-
                 try
                 {
+                    // The move itself refuses a taken name, so a file that
+                    // appears at the same moment is never replaced.
                     File.Move(temp, candidate, overwrite: false);
+                    return candidate;
                 }
                 catch (IOException) when (Exists(candidate))
                 {
-                    // Taken between the check and the move: try the next name.
-                    continue;
+                    // Taken by a file or a folder (File.Move reports both as
+                    // IOException): try the next name.
                 }
-
-                return candidate;
             }
 
             throw new IOException($"No free name after {MaxNameAttempts} attempts.");

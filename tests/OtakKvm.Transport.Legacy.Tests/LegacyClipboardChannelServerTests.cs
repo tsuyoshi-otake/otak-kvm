@@ -119,6 +119,27 @@ public sealed class LegacyClipboardChannelServerTests
     }
 
     [Fact]
+    public async Task ConnectionThatStopsAfterTheHandshake_IsCutAtTheSetupDeadline()
+    {
+        // Scheme detection has a timeout of its own; this sender gets past
+        // it and through the handshake, then never sends the header.
+        using var cts = Timeout(TimeSpan.FromSeconds(10));
+        var setup = TimeSpan.FromMilliseconds(500);
+        var limits = LegacyClipboardLimits.Default with { SetupTimeout = setup };
+        await using var server = RunningClipboardServer.Start(ServerContext, _log, limits: limits);
+
+        await using (var sender = await RawSender.ConnectAsync(server.EndPoint, cts.Token))
+        {
+            await sender.ReadUntilClosedAsync(cts.Token);
+        }
+
+        var entry = await SingleRejectionAsync(cts.Token);
+        entry.Prop<string>("Reason").ShouldBe("SetupTimeout");
+        entry.Prop<long>("ElapsedMs").ShouldBeGreaterThanOrEqualTo((long)setup.TotalMilliseconds - 100);
+        server.Received.Reader.TryRead(out _).ShouldBeFalse();
+    }
+
+    [Fact]
     public async Task PayloadThatStops_IsCutAfterTheIdleTimeout()
     {
         using var cts = Timeout(TimeSpan.FromSeconds(20));
@@ -143,12 +164,14 @@ public sealed class LegacyClipboardChannelServerTests
     public async Task PayloadThatTrickles_IsCutAtTheTransferDeadline()
     {
         using var cts = Timeout(TimeSpan.FromSeconds(20));
-        // Bytes every 100 ms keep the 400 ms idle timer from firing; only
-        // the deadline for the whole transfer ends it.
-        var whole = TimeSpan.FromMilliseconds(1200);
+        // Bytes every 100 ms keep the 1 s idle timer from firing; only the
+        // deadline for the whole transfer ends it. The idle timer has 900 ms
+        // of slack, so a busy machine that delays a write does not trip it
+        // (400 ms did, once, right after a build).
+        var whole = TimeSpan.FromMilliseconds(2500);
         var limits = LegacyClipboardLimits.Default with
         {
-            ReadIdleTimeout = TimeSpan.FromMilliseconds(400),
+            ReadIdleTimeout = TimeSpan.FromSeconds(1),
             TransferTimeout = whole,
         };
         await using var server = RunningClipboardServer.Start(ServerContext, _log, limits: limits);
