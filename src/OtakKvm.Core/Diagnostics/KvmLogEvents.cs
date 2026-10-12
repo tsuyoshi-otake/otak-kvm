@@ -135,6 +135,9 @@ public static class KvmLogEvents
     /// <summary>Information for Paired, Warning otherwise. A native pairing request on this host (the inviter) ended. Paired: Endpoint, Outcome, PeerId, Name (the joiner's, now pinned). Refused (one line per Reason and 60 s): Endpoint, Outcome, Reason (NotEnabled | NoCertificate | NoInvitation | AttemptsExhausted | InvalidShare | NotConfirmed | ConfirmationMismatch | InvitationEnded), AttemptsLeft (on the open invitation, 0 when none is open), NotLogged. Closed (once per invitation, when its last allowed attempt failed): Outcome, Attempts.</summary>
     public static readonly EventId NativePairing = new(1038, nameof(NativePairing));
 
+    /// <summary>Information for WindowEnded, Warning otherwise. What a legacy session wrote and read in the first second after this PC switched to that peer (#6): packet types, wire sizes, destination kinds and timing, never coordinates, key codes or clipboard content. One line per trace; a switch during a running trace is counted in it. PeerId, Kind, Direction (Inbound|Outbound), Outcome (WindowEnded, or the reason the session ended: the 1021/1022 Reason), ElapsedMs (switch to outcome), Switches, SentPackets, SentBytes, ReceivedPackets, ReceivedBytes, Packets (the first 16 as "+ms Out|In Type[:mouse kind] sizeB Peer|Self|All|None|Other", then "and N more"), Counts (packets per direction and type).</summary>
+    public static readonly EventId SwitchTrace = new(1039, nameof(SwitchTrace));
+
     // ---- 2xxx: routing -----------------------------------------------------
 
     /// <summary>Information. Peer added to the router. PeerId, Kind.</summary>

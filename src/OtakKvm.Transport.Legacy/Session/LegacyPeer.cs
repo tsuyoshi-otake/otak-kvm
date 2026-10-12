@@ -53,6 +53,7 @@ public sealed class LegacyPeer : IPeer
     private readonly long _startedAt = Stopwatch.GetTimestamp();
     private readonly ILogger _logger;
     private readonly LegacyClipboardReassembler _clipboardReassembler = new();
+    private readonly LegacySwitchTrace _switchTrace = new();
     private Task? _readPump;
     private Task? _writePump;
     private Task? _keepAlivePump;
@@ -437,7 +438,7 @@ public sealed class LegacyPeer : IPeer
             try
             {
                 var deadline = StartWriteDeadline();
-                await _writer.WriteAsync(packet, deadline).ConfigureAwait(false);
+                await WriteTracedAsync(packet, deadline).ConfigureAwait(false);
                 await _writer.FlushAsync(deadline).ConfigureAwait(false);
                 EndWriteDeadline();
             }
@@ -476,7 +477,7 @@ public sealed class LegacyPeer : IPeer
                 var check = _watchdog.Check(Elapsed);
                 if (check.Expired)
                 {
-                    if (TryClaimEnd())
+                    if (TryClaimEnd(LegacyEndReason.IdleTimeout))
                     {
                         _logger.LogWarning(
                             KvmLogEvents.PumpFailed,
@@ -512,7 +513,7 @@ public sealed class LegacyPeer : IPeer
 
     private void EndAfterWriteTimeout(string pump)
     {
-        if (TryClaimEnd())
+        if (TryClaimEnd(LegacyEndReason.WriteTimeout))
         {
             _logger.LogWarning(
                 KvmLogEvents.PumpFailed,
@@ -526,9 +527,74 @@ public sealed class LegacyPeer : IPeer
     /// <summary>
     /// True for the first caller only: that caller reports why the session
     /// ended, so the failures that the teardown then causes in the other
-    /// pumps are not reported as the reason.
+    /// pumps are not reported as the reason. The first caller also ends a
+    /// running switch trace with <paramref name="reason"/> (its 1039 line
+    /// comes just before the caller's own line).
     /// </summary>
-    private bool TryClaimEnd() => Interlocked.Exchange(ref _ended, 1) == 0;
+    private bool TryClaimEnd(string reason)
+    {
+        if (Interlocked.Exchange(ref _ended, 1) != 0)
+        {
+            return false;
+        }
+
+        LogSwitchTrace(_switchTrace.End(reason, Elapsed));
+        return true;
+    }
+
+    /// <summary>
+    /// A switch to this peer is about to be written: trace what follows for
+    /// <see cref="LegacySwitchTrace.Window"/> (#6).
+    /// </summary>
+    private void StartSwitchTrace()
+    {
+        if (_switchTrace.Start(Elapsed) is { } generation)
+        {
+            _ = ExpireSwitchTraceAsync(generation);
+        }
+    }
+
+    private async Task ExpireSwitchTraceAsync(int generation)
+    {
+        try
+        {
+            await Task.Delay(LegacySwitchTrace.Window, _cts.Token).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is OperationCanceledException or ObjectDisposedException)
+        {
+            // Disposed: TryClaimEnd already ended the trace.
+            return;
+        }
+
+        LogSwitchTrace(_switchTrace.Expire(generation, Elapsed));
+    }
+
+    private void LogSwitchTrace(LegacySwitchTraceSummary? trace)
+    {
+        if (trace is null)
+        {
+            return;
+        }
+
+        _logger.Log(
+            trace.WindowEnded ? LogLevel.Information : LogLevel.Warning,
+            KvmLogEvents.SwitchTrace,
+            "Peer {PeerId} ({Kind}, {Direction}) after the switch to it: {Outcome} at +{ElapsedMs} ms; {Switches} switches; "
+                + "sent {SentPackets} packets ({SentBytes} bytes), received {ReceivedPackets} ({ReceivedBytes} bytes): {Packets}; "
+                + "per type: {Counts}",
+            Id, PeerKind.Legacy, Direction, trace.Outcome, trace.ElapsedMs, trace.Switches,
+            trace.SentPackets, trace.SentBytes, trace.ReceivedPackets, trace.ReceivedBytes, trace.Packets, trace.Counts);
+    }
+
+    /// <summary>
+    /// Writes one packet of the session. Every write goes through here so the
+    /// switch trace sees all of them. Callers hold <c>_writeGate</c>.
+    /// </summary>
+    private async ValueTask WriteTracedAsync(LegacyDATA packet, CancellationToken deadline)
+    {
+        await _writer.WriteAsync(packet, deadline).ConfigureAwait(false);
+        _switchTrace.RecordSent(Elapsed, packet, Id);
+    }
 
     /// <summary>
     /// A pump threw. The first failure is the reason the session ended
@@ -537,7 +603,7 @@ public sealed class LegacyPeer : IPeer
     private void ReportPumpFailure(string pump, Exception ex)
     {
         var reason = LegacyEndReason.FromException(ex);
-        if (TryClaimEnd())
+        if (TryClaimEnd(reason))
         {
             _logger.LogWarning(
                 KvmLogEvents.PumpFailed,
@@ -582,7 +648,7 @@ public sealed class LegacyPeer : IPeer
                 {
                     case FrameReadOutcome.EndOfStream:
                     case FrameReadOutcome.TruncatedFrame:
-                        var reason = TryClaimEnd()
+                        var reason = TryClaimEnd(LegacyEndReason.StreamEnded)
                             ? LegacyEndReason.StreamEnded
                             : LegacyEndReason.AfterSessionEnded;
                         _logger.Log(
@@ -595,6 +661,7 @@ public sealed class LegacyPeer : IPeer
                     case FrameReadOutcome.InvalidChecksum:
                         // Bytes arrived, so the peer is alive even if they are garbage.
                         _watchdog.FrameReceived(Elapsed, heartbeat: false);
+                        _switchTrace.RecordInvalid(Elapsed, frame.Outcome);
                         skippedPackets++;
                         _logger.LogDebug(
                             KvmLogEvents.PacketSkipped,
@@ -602,7 +669,7 @@ public sealed class LegacyPeer : IPeer
                             Id, PeerKind.Legacy, frame.Outcome);
                         if (errors.MarkInvalidPacket())
                         {
-                            if (TryClaimEnd())
+                            if (TryClaimEnd(LegacyEndReason.InvalidPacketThreshold))
                             {
                                 _logger.LogWarning(
                                     KvmLogEvents.PumpFailed,
@@ -617,6 +684,7 @@ public sealed class LegacyPeer : IPeer
                 }
 
                 _watchdog.FrameReceived(Elapsed, IsHeartbeat(frame.Packet.Type));
+                _switchTrace.RecordReceived(Elapsed, frame.Packet, _context.SelfId);
                 errors.MarkValidPacket();
 
                 var ts = _context.Clock.UnixNanosNow();
@@ -700,6 +768,13 @@ public sealed class LegacyPeer : IPeer
         {
             while (await _outgoing.DequeueAsync(ct).ConfigureAwait(false) is { } evt)
             {
+                // MWB has no packet for it (FromInputEvent drops it below);
+                // it marks where the switch trace starts.
+                if (evt is MachineFocusEvent focus && focus.Target == Id)
+                {
+                    StartSwitchTrace();
+                }
+
                 await _writeGate.WaitAsync(ct).ConfigureAwait(false);
                 try
                 {
@@ -723,7 +798,7 @@ public sealed class LegacyPeer : IPeer
                         // packets, and each one only has to make progress.
                         foreach (var p in packets)
                         {
-                            await _writer.WriteAsync(p, StartWriteDeadline()).ConfigureAwait(false);
+                            await WriteTracedAsync(p, StartWriteDeadline()).ConfigureAwait(false);
                             EndWriteDeadline();
                         }
 
@@ -739,7 +814,7 @@ public sealed class LegacyPeer : IPeer
                         continue;
                     }
 
-                    await _writer.WriteAsync(packet.Value, StartWriteDeadline()).ConfigureAwait(false);
+                    await WriteTracedAsync(packet.Value, StartWriteDeadline()).ConfigureAwait(false);
                     EndWriteDeadline();
                 }
                 finally
@@ -788,7 +863,7 @@ public sealed class LegacyPeer : IPeer
         {
             // Claimed first, so a pump that fails because of the teardown
             // below logs at Debug instead of reporting it as the reason.
-            if (TryClaimEnd())
+            if (TryClaimEnd(LegacyEndReason.Disposed))
             {
                 _logger.LogDebug(
                     KvmLogEvents.PumpEnded,

@@ -69,6 +69,19 @@ internal sealed class ResettingTcpProxy : IAsyncDisposable
     /// </summary>
     public void StopReadingClients() => _stalled = true;
 
+    /// <summary>
+    /// Sends <paramref name="bytes"/> to every client as if the upstream had
+    /// sent them. Only use it while the upstream sends nothing, or the bytes
+    /// land inside one of its frames.
+    /// </summary>
+    public void InjectToClients(byte[] bytes)
+    {
+        foreach (var pair in _pairs)
+        {
+            pair.Client.Send(bytes);
+        }
+    }
+
     private async Task AcceptLoopAsync()
     {
         try
