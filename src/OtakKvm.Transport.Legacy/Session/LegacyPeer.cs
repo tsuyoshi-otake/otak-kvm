@@ -63,7 +63,7 @@ public sealed class LegacyPeer : IPeer
 
     // Deadline of the write in progress; only touched under _writeGate.
     private readonly CancellationTokenSource _writeDeadline;
-    private string? _endReason;
+    private int _ended;
     private Task? _disposeTask;
 
     private static readonly TimeSpan PumpShutdownTimeout = TimeSpan.FromSeconds(2);
@@ -476,7 +476,7 @@ public sealed class LegacyPeer : IPeer
                 var check = _watchdog.Check(Elapsed);
                 if (check.Expired)
                 {
-                    if (TryClaimEnd(LegacyEndReason.IdleTimeout))
+                    if (TryClaimEnd())
                     {
                         _logger.LogWarning(
                             KvmLogEvents.PumpFailed,
@@ -512,7 +512,7 @@ public sealed class LegacyPeer : IPeer
 
     private void EndAfterWriteTimeout(string pump)
     {
-        if (TryClaimEnd(LegacyEndReason.WriteTimeout))
+        if (TryClaimEnd())
         {
             _logger.LogWarning(
                 KvmLogEvents.PumpFailed,
@@ -524,11 +524,11 @@ public sealed class LegacyPeer : IPeer
     }
 
     /// <summary>
-    /// Records why the session ended; only the first caller wins, so the
-    /// failures that the teardown then causes in the other pumps are not
-    /// reported as the reason.
+    /// True for the first caller only: that caller reports why the session
+    /// ended, so the failures that the teardown then causes in the other
+    /// pumps are not reported as the reason.
     /// </summary>
-    private bool TryClaimEnd(string reason) => Interlocked.CompareExchange(ref _endReason, reason, null) is null;
+    private bool TryClaimEnd() => Interlocked.Exchange(ref _ended, 1) == 0;
 
     /// <summary>
     /// A pump threw. The first failure is the reason the session ended
@@ -537,7 +537,7 @@ public sealed class LegacyPeer : IPeer
     private void ReportPumpFailure(string pump, Exception ex)
     {
         var reason = LegacyEndReason.FromException(ex);
-        if (TryClaimEnd(reason))
+        if (TryClaimEnd())
         {
             _logger.LogWarning(
                 KvmLogEvents.PumpFailed,
@@ -582,7 +582,7 @@ public sealed class LegacyPeer : IPeer
                 {
                     case FrameReadOutcome.EndOfStream:
                     case FrameReadOutcome.TruncatedFrame:
-                        var reason = TryClaimEnd(LegacyEndReason.StreamEnded)
+                        var reason = TryClaimEnd()
                             ? LegacyEndReason.StreamEnded
                             : LegacyEndReason.AfterSessionEnded;
                         _logger.Log(
@@ -602,7 +602,7 @@ public sealed class LegacyPeer : IPeer
                             Id, PeerKind.Legacy, frame.Outcome);
                         if (errors.MarkInvalidPacket())
                         {
-                            if (TryClaimEnd(LegacyEndReason.InvalidPacketThreshold))
+                            if (TryClaimEnd())
                             {
                                 _logger.LogWarning(
                                     KvmLogEvents.PumpFailed,
@@ -788,7 +788,7 @@ public sealed class LegacyPeer : IPeer
         {
             // Claimed first, so a pump that fails because of the teardown
             // below logs at Debug instead of reporting it as the reason.
-            if (TryClaimEnd(LegacyEndReason.Disposed))
+            if (TryClaimEnd())
             {
                 _logger.LogDebug(
                     KvmLogEvents.PumpEnded,

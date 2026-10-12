@@ -6,8 +6,9 @@ namespace OtakKvm.Transport.Legacy.Tests;
 
 /// <summary>
 /// Byte-forwarding loopback proxy whose client-facing sockets can be
-/// closed abortively (linger 0 → RST) on demand, or stop being read so
-/// the client's writes back up like toward a peer that stopped reading.
+/// closed abortively (linger 0 → RST) or gracefully (FIN only) on demand,
+/// or stop being read so the client's writes back up like toward a peer
+/// that stopped reading.
 /// </summary>
 internal sealed class ResettingTcpProxy : IAsyncDisposable
 {
@@ -45,6 +46,20 @@ internal sealed class ResettingTcpProxy : IAsyncDisposable
             pair.Client.LingerState = new LingerOption(true, 0);
             pair.Client.Close();
             pair.Upstream.Close();
+        }
+    }
+
+    /// <summary>
+    /// Sends a FIN to every client and keeps reading what they send, so the
+    /// close is clean however much the client still has in flight. A
+    /// socket closed with unread data in its receive buffer sends an RST
+    /// instead, which is why closing the far LegacyPeer is not a clean close.
+    /// </summary>
+    public void EndClientsGracefully()
+    {
+        foreach (var pair in _pairs)
+        {
+            pair.Client.Shutdown(SocketShutdown.Send);
         }
     }
 

@@ -52,7 +52,8 @@ public class LegacyPeerLivenessTests
     };
 
     private static ListLogger.Entry SingleEnd(ListLogger log, int id) =>
-        log.Entries.Where(e => e.Id.Id == id && e.Level >= LogLevel.Information).ShouldHaveSingleItem();
+        log.Entries.Where(e => e.Id.Id == id && e.Level >= LogLevel.Information).ShouldHaveSingleItem(
+            string.Join(Environment.NewLine, log.Entries.Select(e => $"{e.Level} {e.Id.Id} {e.Message}")));
 
     [Fact]
     public async Task SilentPeer_IsClosedAfterMaxSilence()
@@ -224,11 +225,14 @@ public class LegacyPeerLivenessTests
         var log = new ListLogger();
         using var cts = new CancellationTokenSource(Deadline);
 
-        var peer = await LegacyPeer.ConnectAsync(
-            "127.0.0.1", server.LocalEndPoint.Port, ClientContext(null), log, cts.Token);
-        var serverSide = await server.AcceptedPeers.ReadAsync(cts.Token);
+        // Disposing the far peer is not a clean close: Windows sends an RST
+        // when the socket still holds unread bytes (the trailing handshake
+        // frames), so the FIN comes from a proxy that keeps reading.
+        await using var proxy = new ResettingTcpProxy(server.LocalEndPoint.Port);
+        var peer = await LegacyPeer.ConnectAsync("127.0.0.1", proxy.Port, ClientContext(null), log, cts.Token);
+        await using var serverSide = await server.AcceptedPeers.ReadAsync(cts.Token);
 
-        await serverSide.DisposeAsync();
+        proxy.EndClientsGracefully();
         await peer.Incoming.Completion.WaitAsync(cts.Token);
         await peer.DisposeAsync();
 
