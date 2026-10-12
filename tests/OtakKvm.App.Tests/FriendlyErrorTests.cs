@@ -74,13 +74,16 @@ public class FriendlyErrorTests
     }
 
     [Theory]
-    [InlineData("PIN is unknown or expired", "PIN が違うか")]
+    [InlineData("the invitation code did not match, or the connection was intercepted", "PIN が一致しませんでした")]
+    [InlineData("no pairing invitation is open on this host", "有効な PIN がありません")]
+    [InlineData("too many pairing attempts; the invitation is closed", "試行が多すぎた")]
+    [InlineData("the invitation was closed before pairing finished", "途中で PIN が無効")]
     [InlineData("pairing is not enabled on this host", "PIN が発行されていません")]
     [InlineData("native transport is not initialized", "サービスを再起動")]
     [InlineData("FormatException: An invalid IP address was specified.", "形式が正しくありません")]
     [InlineData("QuicException: Connection refused.", "UDP 15201")]
     [InlineData("SocketException: No such host is known.", "UDP 15201")]
-    [InlineData("AuthenticationException: remote certificate invalid", "証明書")]
+    [InlineData("AuthenticationException: remote certificate invalid", "有効な PIN がない")]
     public void DescribeJoinFailure_MapsKnownReasons(string reason, string expectedFragment)
     {
         var text = FriendlyError.DescribeJoinFailure(reason);

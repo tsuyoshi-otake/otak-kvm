@@ -147,16 +147,19 @@ public static class NativeQuicClient
     }
 
     /// <summary>
-    /// Perform a one-shot pairing handshake against <paramref name="remote"/>.
-    /// The joiner presents the out-of-band-shared <paramref name="pin"/>;
-    /// on success both sides persist each other's SPKI fingerprint to
-    /// their respective <c>peers.json</c> stores, and the joiner returns
-    /// the paired inviter's display name so the UI can confirm. The
-    /// connection is torn down after the handshake — callers should
-    /// reconnect in pinning mode for ongoing traffic.
+    /// Perform a one-shot pairing handshake against <paramref name="remote"/>:
+    /// a SPAKE2 run over the out-of-band-shared <paramref name="pin"/>, which
+    /// never crosses the wire (#28). Each side checks the other's key
+    /// confirmation, which binds the code to both machines and to the TLS
+    /// certificates each side saw, so a relay in the middle makes the pairing
+    /// fail rather than get pinned. On success both sides persist each
+    /// other's SPKI fingerprint to their respective <c>peers.json</c> stores,
+    /// and the joiner returns the paired inviter's display name so the UI can
+    /// confirm. The connection is torn down after the handshake — callers
+    /// should reconnect in pinning mode for ongoing traffic.
     /// </summary>
     /// <param name="handshakeTimeout">
-    /// Time for the request and its answer once QUIC is connected (default
+    /// Time for the whole exchange once QUIC is connected (default
     /// <see cref="NativeQuicConstants.DefaultHandshakeTimeout"/>); an inviter
     /// that has not answered by then fails the call with
     /// <see cref="TimeoutException"/>.
@@ -183,8 +186,8 @@ public static class NativeQuicClient
                 "QUIC is not available on this host (missing libmsquic).");
         }
 
-        // Pairing runs in accept-any mode on both sides; the PIN — not the
-        // cert chain — is what establishes trust.
+        // Pairing runs in accept-any mode on both sides; the SPAKE2 key
+        // confirmation — not the cert chain — is what establishes trust.
         var options = new QuicClientConnectionOptions
         {
             RemoteEndPoint = remote,
@@ -205,42 +208,83 @@ public static class NativeQuicClient
                 ?? throw new InvalidOperationException(
                     "Server did not present a certificate; cannot pair.");
 
-            var response = await WithHandshakeDeadlineAsync(timeout, ct, async deadline =>
+            var serverFingerprint = PeerCertificateStore.ComputeFingerprint(serverCert);
+            var joiner = new PairingParty(
+                selfId, selfName, PeerCertificateStore.ComputeFingerprint(clientCertificate));
+            var spake = Spake2.Start(Spake2Role.Joiner, pin);
+
+            var (outcome, paired) = await WithHandshakeDeadlineAsync(timeout, ct, async deadline =>
             {
                 var stream = await connection.OpenOutboundStreamAsync(
                     QuicStreamType.Bidirectional, deadline).ConfigureAwait(false);
 
-                var request = new PairingRequestEvent
+                await SendAsync(stream, new PairingRequestEvent
                 {
                     Origin = selfId,
                     Target = MachineId.None,
                     TimestampUnixNs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() * 1_000_000L,
-                    Pin = pin,
                     DisplayName = selfName,
-                };
-                await stream.WriteAsync(NativeEventCodec.Encode(request), deadline).ConfigureAwait(false);
-                await stream.FlushAsync(deadline).ConfigureAwait(false);
+                    Share = spake.Share,
+                }, deadline).ConfigureAwait(false);
 
-                return await DecodeReplyAsync(stream, deadline).ConfigureAwait(false)
+                PairingChallengeEvent challenge;
+                switch (await DecodeReplyAsync(stream, deadline).ConfigureAwait(false))
+                {
+                    case PairingChallengeEvent answer:
+                        challenge = answer;
+                        break;
+                    case PairingResponseEvent { Accepted: false } refused:
+                        return (Refused(refused), (PairedPeer?)null);
+                    default:
+                        throw new InvalidOperationException(
+                            "The inviter did not answer the pairing request with a challenge.");
+                }
+
+                var inviterName = challenge.DisplayName ?? string.Empty;
+                var inviter = new PairingParty(challenge.Origin, inviterName, serverFingerprint);
+                if (!spake.TryFinish(challenge.Share, joiner, inviter, out var confirmation)
+                    || !confirmation.Verify(challenge.Confirmation))
+                {
+                    // A wrong code, or a relay in the middle: confirm nothing
+                    // and close, so the other end learns nothing either.
+                    return (new PairingOutcome(false, inviterName, null, PairingReasons.CodeMismatch), null);
+                }
+
+                await SendAsync(stream, new PairingConfirmEvent
+                {
+                    Origin = selfId,
+                    Target = challenge.Origin,
+                    TimestampUnixNs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() * 1_000_000L,
+                    Confirmation = confirmation.Mine,
+                }, deadline).ConfigureAwait(false);
+
+                var response = await DecodeReplyAsync(stream, deadline).ConfigureAwait(false)
                     as PairingResponseEvent
                     ?? throw new InvalidOperationException(
-                        "Server did not respond with PairingResponseEvent.");
+                        "The inviter did not answer the pairing confirmation.");
+                if (!response.Accepted)
+                {
+                    return (Refused(response), null);
+                }
+
+                // Pin what the confirmation proved: the certificate this
+                // connection saw, under the id and name the challenge carried.
+                return (
+                    new PairingOutcome(true, inviterName, serverFingerprint, response.Reason),
+                    new PairedPeer(
+                        Id: challenge.Origin.Value,
+                        Name: inviterName,
+                        FingerprintHex: serverFingerprint,
+                        PairedAtUnixSeconds: DateTimeOffset.UtcNow.ToUnixTimeSeconds()));
             }).ConfigureAwait(false);
 
-            if (!response.Accepted)
+            if (paired is not null)
             {
-                return new PairingOutcome(false, response.DisplayName, null, response.Reason);
+                localStore.Upsert(paired);
+                await localStore.SaveAsync(ct).ConfigureAwait(false);
             }
 
-            var fingerprint = PeerCertificateStore.ComputeFingerprint(serverCert);
-            localStore.Upsert(new PairedPeer(
-                Id: response.Origin.Value,
-                Name: response.DisplayName,
-                FingerprintHex: fingerprint,
-                PairedAtUnixSeconds: DateTimeOffset.UtcNow.ToUnixTimeSeconds()));
-            await localStore.SaveAsync(ct).ConfigureAwait(false);
-
-            return new PairingOutcome(true, response.DisplayName, fingerprint, response.Reason);
+            return outcome;
         }
         finally
         {
@@ -251,6 +295,15 @@ public static class NativeQuicClient
             catch { /* best-effort */ }
             await connection.DisposeAsync().ConfigureAwait(false);
         }
+    }
+
+    private static PairingOutcome Refused(PairingResponseEvent response) =>
+        new(false, response.DisplayName ?? string.Empty, null, response.Reason);
+
+    private static async Task SendAsync(QuicStream stream, InputEvent evt, CancellationToken ct)
+    {
+        await stream.WriteAsync(NativeEventCodec.Encode(evt), ct).ConfigureAwait(false);
+        await stream.FlushAsync(ct).ConfigureAwait(false);
     }
 
     private static TimeSpan ResolveHandshakeTimeout(TimeSpan? handshakeTimeout)
@@ -286,8 +339,9 @@ public static class NativeQuicClient
 
 /// <summary>
 /// Result of <see cref="NativeQuicClient.PairAsync"/>. When
-/// <see cref="Paired"/> is false, <see cref="Reason"/> explains why
-/// (unknown PIN, expired, server refused, etc.).
+/// <see cref="Paired"/> is false, <see cref="Reason"/> explains why: one of
+/// <see cref="PairingReasons"/> (the code did not match, no invitation is
+/// open, too many attempts, and so on).
 /// </summary>
 public sealed record PairingOutcome(
     bool Paired,

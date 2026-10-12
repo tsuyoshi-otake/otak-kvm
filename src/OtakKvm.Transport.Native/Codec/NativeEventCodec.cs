@@ -53,6 +53,8 @@ public static class NativeEventCodec
         typeof(PeerGoodbyeEvent),
         typeof(MatrixUpdateEvent),
         typeof(PairingRequestEvent),
+        typeof(PairingChallengeEvent),
+        typeof(PairingConfirmEvent),
         typeof(PairingResponseEvent),
     ];
 
@@ -206,6 +208,8 @@ public static class NativeEventCodec
         nameof(PeerGoodbyeEvent) => Deserialize<PeerGoodbyeEvent>(body),
         nameof(MatrixUpdateEvent) => Deserialize<MatrixUpdateEvent>(body),
         nameof(PairingRequestEvent) => Deserialize<PairingRequestEvent>(body),
+        nameof(PairingChallengeEvent) => Deserialize<PairingChallengeEvent>(body),
+        nameof(PairingConfirmEvent) => Deserialize<PairingConfirmEvent>(body),
         nameof(PairingResponseEvent) => Deserialize<PairingResponseEvent>(body),
         _ => null,
     };

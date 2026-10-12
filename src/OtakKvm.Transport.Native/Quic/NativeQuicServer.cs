@@ -26,10 +26,15 @@ namespace OtakKvm.Transport.Native.Quic;
 /// <remarks>
 /// <para>Without a <see cref="PeerCertificateStore"/> any self-signed client
 /// certificate is accepted. With one, only pinned SPKIs complete the TLS
-/// handshake, except that an open pairing invitation lets any certificate
-/// reach the pairing handler; a hello is answered only from a pinned
-/// certificate and only when it names the machine that certificate was
-/// paired as, and the session ends when that pin is removed (#27).</para>
+/// handshake, except that an open pairing invitation with attempts left lets
+/// any certificate reach the pairing handler; a hello is answered only from
+/// a pinned certificate and only when it names the machine that certificate
+/// was paired as, and the session ends when that pin is removed (#27).</para>
+/// <para>Pairing is a SPAKE2 run over the invitation code (#28): each request
+/// that reaches the handler costs the invitation one of its
+/// <see cref="PairingService.MaxAttempts"/> attempts, the code never crosses
+/// the wire, and the joiner's certificate is pinned only after its key
+/// confirmation matched. Each pairing logs 1038 NativePairing.</para>
 /// <para>What a client can hold before it is a session is bounded (#30):
 /// the same-subnet policy refuses it before this host presents its
 /// certificate, its first frame must arrive within
@@ -255,8 +260,8 @@ public sealed class NativeQuicServer : IAsyncDisposable
         {
             // The first envelope decides the connection mode: a
             // PairingRequest means the client is trying to be added to our
-            // peers.json via a PIN we minted earlier; a PeerHello means "I am
-            // already paired, please set me up as a normal peer".
+            // peers.json with an invitation we opened earlier; a PeerHello
+            // means "I am already paired, please set me up as a normal peer".
             InputEvent? firstEnvelope;
             using (var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct))
             {
@@ -444,6 +449,24 @@ public sealed class NativeQuicServer : IAsyncDisposable
             reason, error, gate.Suppressed);
     }
 
+    // Reasons of 1038 NativePairing lines; a refusal is rate-limited like a
+    // 1036 rejection, under its own key.
+    private static class PairingLog
+    {
+        public const string Paired = nameof(Paired);
+        public const string Refused = nameof(Refused);
+        public const string Closed = nameof(Closed);
+
+        public const string NotEnabled = nameof(NotEnabled);
+        public const string NoCertificate = nameof(NoCertificate);
+        public const string NoInvitation = nameof(NoInvitation);
+        public const string AttemptsExhausted = nameof(AttemptsExhausted);
+        public const string InvalidShare = nameof(InvalidShare);
+        public const string NotConfirmed = nameof(NotConfirmed);
+        public const string ConfirmationMismatch = nameof(ConfirmationMismatch);
+        public const string InvitationEnded = nameof(InvitationEnded);
+    }
+
     private static class RejectReason
     {
         public const string SubnetPolicy = nameof(SubnetPolicy);
@@ -464,66 +487,61 @@ public sealed class NativeQuicServer : IAsyncDisposable
         public IPEndPoint Remote { get; } = remote;
     }
 
+    // SPAKE2 over the invitation code (#28): request (the joiner's share) →
+    // challenge (this side's share and confirmation) → confirm (the joiner's
+    // confirmation) → response. Every request that gets past the checks
+    // below costs the invitation one attempt, before any work it causes.
     private async Task HandlePairingAsync(
         QuicConnection connection,
         QuicStream stream,
         PairingRequestEvent request,
         CancellationToken ct)
     {
-        string reason = "pairing is not enabled on this host";
-        bool accepted = false;
-
-        if (_pairing is not null && _pinnedPeers is not null)
+        var remote = connection.RemoteEndPoint;
+        if (_pairing is null || _pinnedPeers is null)
         {
-            if (_pairing.TryConsume(request.Pin, out var invitation))
+            await RefusePairingAsync(stream, request, remote, PairingLog.NotEnabled, PairingReasons.NotEnabled, ct).ConfigureAwait(false);
+        }
+        else if (connection.RemoteCertificate is not X509Certificate2 clientCertificate)
+        {
+            await RefusePairingAsync(stream, request, remote, PairingLog.NoCertificate, PairingReasons.NoCertificate, ct).ConfigureAwait(false);
+        }
+        else if (!_pairing.TryBeginAttempt(out var attempt, out var refusal))
+        {
+            var exhausted = refusal == PairingAttemptRefusal.AttemptsExhausted;
+            await RefusePairingAsync(
+                stream, request, remote,
+                exhausted ? PairingLog.AttemptsExhausted : PairingLog.NoInvitation,
+                exhausted ? PairingReasons.AttemptsExhausted : PairingReasons.NoInvitation,
+                ct).ConfigureAwait(false);
+        }
+        else
+        {
+            try
             {
-                // TLS gave us the client's cert. Persist its SPKI.
-                var clientCert = connection.RemoteCertificate as X509Certificate2;
-                if (clientCert is null)
-                {
-                    reason = "no client certificate presented";
-                }
-                else
-                {
-                    var fingerprint = PeerCertificateStore.ComputeFingerprint(clientCert);
-                    _pinnedPeers.Upsert(new PairedPeer(
-                        Id: request.Origin.Value,
-                        Name: request.DisplayName,
-                        FingerprintHex: fingerprint,
-                        PairedAtUnixSeconds: DateTimeOffset.UtcNow.ToUnixTimeSeconds()));
-                    await _pinnedPeers.SaveAsync(ct).ConfigureAwait(false);
-                    accepted = true;
-                    reason = $"paired (invitation created {invitation!.CreatedAtUtc:u})";
-                    _logger.LogInformation(
-                        "Paired new native peer {Id} '{Name}' fp={Fingerprint}",
-                        request.Origin, request.DisplayName, fingerprint);
-                }
+                await RunPairingAttemptAsync(stream, request, remote, clientCertificate, attempt, ct).ConfigureAwait(false);
             }
-            else
+            finally
             {
-                reason = "PIN is unknown or expired";
+                // Changes nothing when the attempt completed or already ended.
+                if (attempt.Fail())
+                {
+                    _logger.LogWarning(
+                        KvmLogEvents.NativePairing,
+                        "Native pairing invitation {Outcome} after {Attempts} failed attempts",
+                        PairingLog.Closed, PairingService.MaxAttempts);
+                }
             }
         }
 
-        var response = new PairingResponseEvent
-        {
-            Origin = _selfId,
-            Target = request.Origin,
-            TimestampUnixNs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() * 1_000_000L,
-            Accepted = accepted,
-            DisplayName = _selfName,
-            Reason = reason,
-        };
-        await stream.WriteAsync(NativeEventCodec.Encode(response), ct).ConfigureAwait(false);
-        await stream.FlushAsync(ct).ConfigureAwait(false);
-
         // CloseAsync is an immediate close: the joiner's read fails with
         // "Connection aborted by peer" even for an answer that was already
-        // sent, leaving it unpaired while this side has consumed the PIN and
-        // pinned its certificate. The joiner closes the connection once it
-        // has read the answer (its read side ending is that signal, as it
-        // never finishes its write side), so wait for that, bounded by
-        // PairingCloseGrace and by server shutdown, then close either way.
+        // sent, leaving it unpaired while this side has consumed the
+        // invitation and pinned its certificate. The joiner closes the
+        // connection once it has read the answer (its read side ending is
+        // that signal, as it never finishes its write side), so wait for
+        // that, bounded by PairingCloseGrace and by server shutdown, then
+        // close either way.
         try
         {
             await stream.ReadsClosed.WaitAsync(PairingCloseGrace, ct).ConfigureAwait(false);
@@ -539,6 +557,129 @@ public sealed class NativeQuicServer : IAsyncDisposable
             await connection.CloseAsync(0x00).ConfigureAwait(false);
         }
         catch { /* best-effort */ }
+    }
+
+    private async Task RunPairingAttemptAsync(
+        QuicStream stream,
+        PairingRequestEvent request,
+        IPEndPoint remote,
+        X509Certificate2 clientCertificate,
+        PairingAttempt attempt,
+        CancellationToken ct)
+    {
+        // Both sides put the machines and the certificates they saw into the
+        // transcript: a relay that terminates TLS shows each side another
+        // certificate, so the confirmations cannot match.
+        var joinerName = request.DisplayName ?? string.Empty;
+        var joiner = new PairingParty(
+            request.Origin, joinerName, PeerCertificateStore.ComputeFingerprint(clientCertificate));
+        var inviter = new PairingParty(
+            _selfId, _selfName, PeerCertificateStore.ComputeFingerprint(_serverCertificate));
+        var spake = Spake2.Start(Spake2Role.Inviter, attempt.Invitation.Pin);
+        if (!spake.TryFinish(request.Share, joiner, inviter, out var confirmation))
+        {
+            await RefusePairingAsync(stream, request, remote, PairingLog.InvalidShare, PairingReasons.InvalidShare, ct).ConfigureAwait(false);
+            return;
+        }
+
+        PairingConfirmEvent? confirm;
+        using (var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct))
+        {
+            deadline.CancelAfter(_limits.HandshakeTimeout);
+            try
+            {
+                await SendAsync(stream, new PairingChallengeEvent
+                {
+                    Origin = _selfId,
+                    Target = request.Origin,
+                    TimestampUnixNs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() * 1_000_000L,
+                    DisplayName = _selfName,
+                    Share = spake.Share,
+                    Confirmation = confirmation.Mine,
+                }, deadline.Token).ConfigureAwait(false);
+                confirm = await NativeEventCodec.DecodeAsync(
+                    stream, NativeQuicConstants.MaxHandshakeFrameBytes, onUnknownType: null, deadline.Token).ConfigureAwait(false)
+                    as PairingConfirmEvent;
+            }
+            catch (Exception ex) when (!ct.IsCancellationRequested
+                && ex is OperationCanceledException or QuicException or IOException
+                    or InvalidDataException or NotSupportedException or JsonException)
+            {
+                confirm = null;
+            }
+        }
+
+        if (confirm is null)
+        {
+            // The joiner closed, timed out or sent something else. A joiner
+            // whose check of this side's confirmation failed (a wrong code,
+            // or a relay in the middle) closes without confirming.
+            LogPairingRefused(remote, PairingLog.NotConfirmed);
+            return;
+        }
+
+        if (!confirmation.Verify(confirm.Confirmation))
+        {
+            await RefusePairingAsync(stream, request, remote, PairingLog.ConfirmationMismatch, PairingReasons.CodeMismatch, ct).ConfigureAwait(false);
+            return;
+        }
+
+        if (!attempt.TryComplete())
+        {
+            // Replaced, cancelled or expired while this attempt ran.
+            await RefusePairingAsync(stream, request, remote, PairingLog.InvitationEnded, PairingReasons.InvitationClosed, ct).ConfigureAwait(false);
+            return;
+        }
+
+        _pinnedPeers!.Upsert(new PairedPeer(
+            Id: request.Origin.Value,
+            Name: joinerName,
+            FingerprintHex: joiner.FingerprintHex,
+            PairedAtUnixSeconds: DateTimeOffset.UtcNow.ToUnixTimeSeconds()));
+        await _pinnedPeers.SaveAsync(ct).ConfigureAwait(false);
+        _logger.LogInformation(
+            KvmLogEvents.NativePairing,
+            "Native pairing with {Endpoint}: {Outcome}, peer {PeerId} '{Name}'",
+            EndpointText.Format(remote), PairingLog.Paired, request.Origin, joinerName);
+        await SendAsync(stream, PairingResponse(request, accepted: true, PairingReasons.Paired), ct).ConfigureAwait(false);
+    }
+
+    private async Task RefusePairingAsync(
+        QuicStream stream, PairingRequestEvent request, IPEndPoint remote, string logReason, string reason, CancellationToken ct)
+    {
+        LogPairingRefused(remote, logReason);
+        await SendAsync(stream, PairingResponse(request, accepted: false, reason), ct).ConfigureAwait(false);
+    }
+
+    private PairingResponseEvent PairingResponse(PairingRequestEvent request, bool accepted, string reason) => new()
+    {
+        Origin = _selfId,
+        Target = request.Origin,
+        TimestampUnixNs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() * 1_000_000L,
+        Accepted = accepted,
+        DisplayName = _selfName,
+        Reason = reason,
+    };
+
+    // One line per Reason and RejectLogInterval, like LogRejected.
+    private void LogPairingRefused(IPEndPoint remote, string reason)
+    {
+        var gate = _rejectLog.Check("pairing:" + reason);
+        if (!gate.Emit)
+        {
+            return;
+        }
+
+        _logger.LogWarning(
+            KvmLogEvents.NativePairing,
+            "Native pairing with {Endpoint}: {Outcome} ({Reason}), {AttemptsLeft} attempts left ({NotLogged} not logged before)",
+            EndpointText.Format(remote), PairingLog.Refused, reason, _pairing?.AttemptsLeft ?? 0, gate.Suppressed);
+    }
+
+    private static async Task SendAsync(QuicStream stream, InputEvent evt, CancellationToken ct)
+    {
+        await stream.WriteAsync(NativeEventCodec.Encode(evt), ct).ConfigureAwait(false);
+        await stream.FlushAsync(ct).ConfigureAwait(false);
     }
 
     private bool ValidateClientCertificate(
@@ -566,10 +707,10 @@ public sealed class NativeQuicServer : IAsyncDisposable
             return true;
         }
 
-        // Pairing window: while at least one active invitation exists, we
-        // temporarily accept unknown certs so the joiner can reach the
-        // pairing handler. The PairingRequestEvent's PIN then decides.
-        if (_pairing is not null && _pairing.HasActiveInvitations)
+        // Pairing window: while an invitation is open and has attempts left,
+        // an unknown certificate may reach the pairing handler; only a
+        // SPAKE2 run that proves the invitation code gets it pinned (#28).
+        if (_pairing is not null && _pairing.AttemptsLeft > 0)
         {
             _logger.LogDebug(
                 "Client fp={Fingerprint} not pinned but pairing invitation is open; allowing handshake",

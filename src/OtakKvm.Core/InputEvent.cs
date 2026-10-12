@@ -128,20 +128,44 @@ public sealed record MatrixUpdateEvent : InputEvent
 /// <summary>
 /// Sent by a joining peer as the first envelope on a fresh native
 /// connection when it is attempting to pair rather than reconnect to an
-/// already-paired peer. Carries the 6-digit PIN the inviter generated
-/// out-of-band. Transport-specific — never reaches the input HAL.
+/// already-paired peer. Carries the joiner's SPAKE2 share of the invitation
+/// code; the code itself never crosses the wire (#28). Transport-specific —
+/// never reaches the input HAL.
 /// </summary>
 public sealed record PairingRequestEvent : InputEvent
 {
-    public required string Pin { get; init; }
     public required string DisplayName { get; init; }
+    public required byte[] Share { get; init; }
 }
 
 /// <summary>
-/// Sent by the inviter after processing a <see cref="PairingRequestEvent"/>.
-/// <see cref="Accepted"/> is <see langword="true"/> when the PIN matched an
-/// active invitation and both sides have persisted each other's fingerprint
-/// in their <c>peers.json</c> store.
+/// The inviter's answer to a <see cref="PairingRequestEvent"/> it can try:
+/// its SPAKE2 share and its key confirmation, which the joiner checks before
+/// it confirms in turn with a <see cref="PairingConfirmEvent"/>.
+/// </summary>
+public sealed record PairingChallengeEvent : InputEvent
+{
+    public required string DisplayName { get; init; }
+    public required byte[] Share { get; init; }
+    public required byte[] Confirmation { get; init; }
+}
+
+/// <summary>
+/// The joiner's key confirmation, sent only after the inviter's
+/// <see cref="PairingChallengeEvent"/> confirmed the same code and the same
+/// machines.
+/// </summary>
+public sealed record PairingConfirmEvent : InputEvent
+{
+    public required byte[] Confirmation { get; init; }
+}
+
+/// <summary>
+/// The inviter's final word on a pairing: <see cref="Accepted"/> is
+/// <see langword="true"/> once both key confirmations matched and the inviter
+/// has persisted the joiner's fingerprint in its <c>peers.json</c> store.
+/// Also refuses a <see cref="PairingRequestEvent"/> straight away (no open
+/// invitation, too many attempts), with <see cref="Reason"/> saying why.
 /// </summary>
 public sealed record PairingResponseEvent : InputEvent
 {

@@ -127,6 +127,9 @@ public static class KvmLogEvents
     /// <summary>Warning, once per session. A native peer sent an event type this build does not know; it and later ones of any unknown type are skipped and the session goes on. PeerId, Kind, Type (at most 64 characters).</summary>
     public static readonly EventId UnknownEventSkipped = new(1037, nameof(UnknownEventSkipped));
 
+    /// <summary>Information for Paired, Warning otherwise. A native pairing request on this host (the inviter) ended. Paired: Endpoint, Outcome, PeerId, Name (the joiner's, now pinned). Refused (one line per Reason and 60 s): Endpoint, Outcome, Reason (NotEnabled | NoCertificate | NoInvitation | AttemptsExhausted | InvalidShare | NotConfirmed | ConfirmationMismatch | InvitationEnded), AttemptsLeft (on the open invitation, 0 when none is open), NotLogged. Closed (once per invitation, when its last allowed attempt failed): Outcome, Attempts.</summary>
+    public static readonly EventId NativePairing = new(1038, nameof(NativePairing));
+
     // ---- 2xxx: routing -----------------------------------------------------
 
     /// <summary>Information. Peer added to the router. PeerId, Kind.</summary>

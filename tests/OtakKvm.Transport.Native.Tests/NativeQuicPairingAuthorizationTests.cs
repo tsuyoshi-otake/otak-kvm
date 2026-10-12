@@ -46,7 +46,7 @@ public sealed class NativeQuicPairingAuthorizationTests
         rejection.Prop<string>("Reason").ShouldBe("NotPaired");
         rejection.Level.ShouldBe(LogLevel.Warning);
         server.AcceptedPeers.TryRead(out _).ShouldBeFalse();
-        pairing.HasActiveInvitations.ShouldBeTrue();
+        pairing.AttemptsLeft.ShouldBe(PairingService.MaxAttempts, "a refused hello costs the invitation no attempt");
 
         using var cts = new CancellationTokenSource(Patience);
         var outcome = await NativeQuicClient.PairAsync(

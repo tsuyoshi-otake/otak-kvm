@@ -1,5 +1,6 @@
 using OtakKvm.Core;
 using OtakKvm.Transport.Native.Codec;
+using OtakKvm.Transport.Native.Quic;
 
 namespace OtakKvm.Transport.Native.Tests;
 
@@ -98,6 +99,55 @@ public class NativeEventCodecTests
         json.CopyTo(framed, 4);
         using var old = new MemoryStream(framed);
         (await NativeEventCodec.DecodeAsync(old))!.Sequence.ShouldBe(0);
+    }
+
+    // #28: the SPAKE2 shares and confirmations survive the JSON envelope
+    // byte for byte, and each frame of a 63-character host name stays
+    // within the handshake frame limit.
+    [Fact]
+    public async Task PairingFrames_RoundTripTheirBytes_WithinTheHandshakeLimit()
+    {
+        var name = new string('N', 63);
+        var share = Enumerable.Range(0, 256).Select(i => (byte)i).ToArray();
+        var confirmation = Enumerable.Range(0, 32).Select(i => (byte)(255 - i)).ToArray();
+        InputEvent[] frames =
+        [
+            new PairingRequestEvent
+            {
+                Origin = new MachineId(2u), Target = MachineId.None, TimestampUnixNs = 1,
+                DisplayName = name, Share = share,
+            },
+            new PairingChallengeEvent
+            {
+                Origin = new MachineId(1u), Target = new MachineId(2u), TimestampUnixNs = 2,
+                DisplayName = name, Share = share, Confirmation = confirmation,
+            },
+            new PairingConfirmEvent
+            {
+                Origin = new MachineId(2u), Target = new MachineId(1u), TimestampUnixNs = 3,
+                Confirmation = confirmation,
+            },
+        ];
+
+        using var ms = new MemoryStream();
+        foreach (var frame in frames)
+        {
+            var bytes = NativeEventCodec.Encode(frame);
+            (bytes.Length - 4).ShouldBeLessThanOrEqualTo(NativeQuicConstants.MaxHandshakeFrameBytes);
+            ms.Write(bytes);
+        }
+
+        ms.Position = 0;
+        var request = (await NativeEventCodec.DecodeAsync(ms)).ShouldBeOfType<PairingRequestEvent>();
+        request.DisplayName.ShouldBe(name);
+        request.Share.ShouldBe(share);
+        var challenge = (await NativeEventCodec.DecodeAsync(ms)).ShouldBeOfType<PairingChallengeEvent>();
+        challenge.Target.ShouldBe(new MachineId(2u));
+        challenge.Share.ShouldBe(share);
+        challenge.Confirmation.ShouldBe(confirmation);
+        var confirm = (await NativeEventCodec.DecodeAsync(ms)).ShouldBeOfType<PairingConfirmEvent>();
+        confirm.Confirmation.ShouldBe(confirmation);
+        (await NativeEventCodec.DecodeAsync(ms)).ShouldBeNull();
     }
 
     [Fact]
