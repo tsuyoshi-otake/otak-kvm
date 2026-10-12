@@ -99,7 +99,9 @@ public sealed class NdjsonRpcHardeningTests
         var pipeName = UniquePipeName();
         await using var server = new NdjsonRpcServer(pipeName, options: new NdjsonRpcServerOptions
         {
-            NotifyTimeout = TimeSpan.FromMilliseconds(300),
+            // The production default. A tighter budget made the healthy
+            // client miss pushes too when parallel test runs loaded the CPU.
+            NotifyTimeout = TimeSpan.FromSeconds(2),
         });
         server.RegisterMethod<string>("ping", (_, _) => Task.FromResult("pong"));
         server.Start();
@@ -130,6 +132,24 @@ public sealed class NdjsonRpcHardeningTests
 
         await WaitUntilAsync(() => Volatile.Read(ref received) == pushes);
         (await healthy.CallAsync<string>("ping")).ShouldBe("pong");
+    }
+
+    [Fact]
+    public async Task ClientDispose_AfterTheServerWentAway_DoesNotThrow()
+    {
+        var pipeName = UniquePipeName();
+        var serverPipe = new NamedPipeServerStream(
+            pipeName, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
+        var accept = serverPipe.WaitForConnectionAsync();
+        var client = await NdjsonRpcClient.ConnectAsync(pipeName, TimeSpan.FromSeconds(5));
+        await accept.WaitAsync(Deadline);
+
+        await serverPipe.DisposeAsync();
+        await Should.ThrowAsync<IOException>(() => client.CallAsync<string>("ping").WaitAsync(Deadline));
+
+        // Disposal must not throw on the broken pipe: an exception here
+        // replaces whatever failure the caller was handling.
+        await client.DisposeAsync();
     }
 
     [Fact]

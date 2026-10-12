@@ -234,7 +234,17 @@ public sealed class NdjsonRpcClient : IAsyncDisposable
         _readCts.Cancel();
         try { await _readLoop.ConfigureAwait(false); } catch { }
         _reader.Dispose();
-        _writer.Dispose();
+        try
+        {
+            // Disposing flushes, which throws once the server has closed
+            // its end. Nothing is buffered (AutoFlush), so there is nothing
+            // to lose, and throwing here would hide the caller's own error.
+            _writer.Dispose();
+        }
+        catch (Exception ex) when (ex is IOException or ObjectDisposedException)
+        {
+        }
+
         _pipe.Dispose();
         _writeLock.Dispose();
         _readCts.Dispose();
