@@ -20,8 +20,8 @@ namespace OtakKvm.Transport.Native.Codec;
 /// </code>
 /// The envelope is: <c>{"type":"MouseMoveEvent","body":{...}}</c>, where
 /// <c>body</c> is the straight JSON of the concrete record (derived types
-/// are resolved by the <c>type</c> discriminator in a dictionary mapped to
-/// <see cref="KnownTypes"/>).
+/// are resolved by the <c>type</c> discriminator in
+/// <see cref="DeserializeBody"/>).
 /// </remarks>
 public static class NativeEventCodec
 {
@@ -31,32 +31,6 @@ public static class NativeEventCodec
         DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
         Converters = { new JsonStringEnumConverter(), new MachineIdJsonConverter() },
     };
-
-    /// <summary>
-    /// Concrete <see cref="InputEvent"/> types we serialize. Adding a new
-    /// event type requires appending it here <i>and</i> to
-    /// <see cref="DeserializeBody"/>. This split (instead of reflection) is
-    /// deliberate — it keeps the protocol stable and lets static analysis
-    /// catch missing cases.
-    /// </summary>
-    public static readonly IReadOnlyList<Type> KnownTypes =
-    [
-        typeof(MouseMoveEvent),
-        typeof(MouseButtonEvent),
-        typeof(MouseWheelEvent),
-        typeof(KeyEvent),
-        typeof(ClipboardTextEvent),
-        typeof(ClipboardImageEvent),
-        typeof(ClipboardFilesEvent),
-        typeof(PeerHelloEvent),
-        typeof(PeerHeartbeatEvent),
-        typeof(PeerGoodbyeEvent),
-        typeof(MatrixUpdateEvent),
-        typeof(PairingRequestEvent),
-        typeof(PairingChallengeEvent),
-        typeof(PairingConfirmEvent),
-        typeof(PairingResponseEvent),
-    ];
 
     /// <summary>
     /// Encode one event to a newly-allocated buffer including the 4-byte
@@ -193,7 +167,11 @@ public static class NativeEventCodec
         return total;
     }
 
-    /// <summary>The event in <paramref name="body"/>; <see langword="null"/> for a type this build does not know.</summary>
+    /// <summary>
+    /// The event in <paramref name="body"/>; <see langword="null"/> for a type
+    /// this build does not know. A new event type needs a case here: the
+    /// explicit list (instead of reflection) keeps the protocol stable.
+    /// </summary>
     private static InputEvent? DeserializeBody(string type, JsonElement body) => type switch
     {
         nameof(MouseMoveEvent) => Deserialize<MouseMoveEvent>(body),

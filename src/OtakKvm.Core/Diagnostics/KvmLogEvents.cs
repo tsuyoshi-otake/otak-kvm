@@ -311,4 +311,7 @@ public static class KvmLogEvents
 
     /// <summary>Information (Warning when it holds a privilege outside the kept set or cannot be read). The session agent's token privileges, logged once at startup like whoami /priv (#35): the launcher deletes all but SeChangeNotifyPrivilege, SeTcbPrivilege and SeImpersonatePrivilege. Privileges[] (Name, " (disabled)" appended when not enabled), Unneeded[], Win32Error.</summary>
     public static readonly EventId SessionAgentToken = new(9008, nameof(SessionAgentToken));
+
+    /// <summary>Information (Warning when machine-id.json could not be read or written). This PC's own machine id, logged once at startup (#23). The first start derives it from the MAC of the first adapter that is up and the host name and keeps it in machine-id.json; later starts read it back, so an adapter added later (VPN, Hyper-V) does not change it. MachineId, Source (Stored, NewFile, HostRenamed, Unreadable), Path, Saved (the file holds this id), Exception.</summary>
+    public static readonly EventId SelfIdentity = new(9009, nameof(SelfIdentity));
 }

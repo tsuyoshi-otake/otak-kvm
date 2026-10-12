@@ -1,7 +1,6 @@
 #pragma warning disable CA2252   // System.Net.Quic preview APIs
 
 using System.Net;
-using System.Net.NetworkInformation;
 using System.Security.Cryptography.X509Certificates;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
@@ -55,7 +54,7 @@ internal sealed class KvmWorker(
         var opts = options.Value;
         var uptime = System.Diagnostics.Stopwatch.StartNew();
         var agentProcess = AgentProcess.Current();
-        router.SelfId = ResolveSelfId();
+        router.SelfId = SelfIdStore.Resolve(logger);
         var selfName = !string.IsNullOrWhiteSpace(opts.SelfNameOverride)
             ? opts.SelfNameOverride
             : Environment.MachineName;
@@ -909,13 +908,4 @@ internal sealed class KvmWorker(
     {
         MaxSilence = opts.LegacyMaxSilenceSeconds > 0 ? TimeSpan.FromSeconds(opts.LegacyMaxSilenceSeconds) : null,
     };
-
-    private static MachineId ResolveSelfId()
-    {
-        var mac = NetworkInterface.GetAllNetworkInterfaces()
-            .Where(n => n.OperationalStatus == OperationalStatus.Up)
-            .Select(n => n.GetPhysicalAddress())
-            .FirstOrDefault() ?? PhysicalAddress.None;
-        return MachineId.FromMachine(Environment.MachineName, mac);
-    }
 }

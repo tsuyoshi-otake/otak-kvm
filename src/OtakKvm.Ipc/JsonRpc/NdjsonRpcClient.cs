@@ -227,7 +227,7 @@ public sealed class NdjsonRpcClient : IAsyncDisposable
     }
 
     /// <summary>Inbound lines skipped because they were not valid JSON-RPC.</summary>
-    public int MalformedLines => Volatile.Read(ref _malformedLines);
+    internal int MalformedLines => Volatile.Read(ref _malformedLines);
 
     public async ValueTask DisposeAsync()
     {

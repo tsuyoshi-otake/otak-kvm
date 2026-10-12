@@ -83,7 +83,7 @@ public sealed class SessionAgentLauncher : BackgroundService
     public Action<LauncherStatus>? StatusChanged { get; init; }
 
     /// <summary>Agents started so far (diagnostics and tests).</summary>
-    public int Launches => Volatile.Read(ref _launches);
+    internal int Launches => Volatile.Read(ref _launches);
 
     /// <summary>The last published status.</summary>
     public LauncherStatus Status => Volatile.Read(ref _status);

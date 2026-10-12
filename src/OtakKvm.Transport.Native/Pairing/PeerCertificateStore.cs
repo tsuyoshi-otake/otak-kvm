@@ -273,7 +273,7 @@ public sealed class PeerCertificateStore
         return false;
     }
 
-    public bool TryGet(string fingerprintHex, out PairedPeer? peer)
+    internal bool TryGet(string fingerprintHex, out PairedPeer? peer)
     {
         lock (_gate)
         {

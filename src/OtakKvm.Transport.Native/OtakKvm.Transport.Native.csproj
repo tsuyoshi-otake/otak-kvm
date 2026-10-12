@@ -25,6 +25,9 @@
 
   <ItemGroup>
     <InternalsVisibleTo Include="OtakKvm.Transport.Native.Tests" />
+    <!-- SelfSignedCertificate.Generate: QUIC tests of these assemblies make throwaway certificates. -->
+    <InternalsVisibleTo Include="OtakKvm.Bridge.Tests" />
+    <InternalsVisibleTo Include="OtakKvm.Service.Tests" />
   </ItemGroup>
 
 </Project>

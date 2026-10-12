@@ -96,11 +96,10 @@ Microsoft Mouse Without Borders (以下 MWB) は 2008 年に Truong Do によっ
 | プロジェクト | 責務 | 主要依存 |
 |---|---|---|
 | `OtakKvm.Core` | `InputEvent`, `IPeer`, `MachineMatrix`, `PacketRouter` などプロトコル非依存の内部ドメイン | なし (純 netstandard) |
-| `OtakKvm.Transport.Native` | QUIC トランスポート、mDNS ディスカバリ、X25519 ハンドシェイク | `System.Net.Quic`, `Makaretu.Dns` |
+| `OtakKvm.Transport.Native` | QUIC トランスポート、mDNS 広告、X25519 ハンドシェイク | `System.Net.Quic`, `Makaretu.Dns` |
 | `OtakKvm.Transport.Legacy` | MWB 互換の TCP トランスポート。`DATA` 構造体 / `PackageType` / AES-CBC 暗号の移植 | なし (MWB コードを MIT ライセンス下で参考) |
 | `OtakKvm.Bridge` | Native ⇄ Legacy 間の `InputEvent` 変換、ルーティングループ防止 | Core, Transport.* |
 | `OtakKvm.Input` | Win32 低レベルフック (WH_MOUSE_LL / WH_KEYBOARD_LL) + `SendInput` 注入 | Core |
-| `OtakKvm.Clipboard` | Native 側クリップボード転送 + MWB 互換 (制御パケットは 15101、本体転送は 15100 の別 TCP) | Core |
 | `OtakKvm.Service` | Windows Service ホスト (SYSTEM) | `Microsoft.Extensions.Hosting.WindowsServices`, 上記全部 |
 | `OtakKvm.Ipc` | App ⇄ Service 間の named pipe プロトコル | Core |
 | `OtakKvm.App` | WinUI 3 設定/状態 UI (user) | WinUI 3, Ipc |
@@ -155,14 +154,14 @@ public sealed record MatrixUpdateEvent(...) : InputEvent(...);
 ```csharp
 public readonly record struct MachineId(uint Value)
 {
-    // MWB 互換: 下位 32bit を MAC 下位 + PC名ハッシュで生成
-    // otak-kvm native: ランダム 32bit (永続化)
-    public static MachineId FromMac(PhysicalAddress mac, string hostName) { ... }
-    public static MachineId NewRandom() { ... }
+    // MWB 互換の 32bit: SHA256(MAC || UTF-8 の PC 名) の先頭 4 バイト
+    public static MachineId FromMachine(string hostName, PhysicalAddress mac) { ... }
 }
 ```
 
 MWB のマシン ID は 4 バイト整数で、MAC 下位 + ホスト名ハッシュから生成される。otak-kvm はこれと衝突しないように生成ポリシーを分けるか、マシン定義をユーザが直接管理できるようにする。
+
+**自機 ID の保存 (#23)**: 自機 ID は、初回起動時に Up の最初の NIC の MAC と PC 名から `FromMachine` で導出し、`%ProgramData%\otak-kvm\machine-id.json` に保存する (`SelfIdStore`)。以後は保存した値を使うので、VPN や Hyper-V のアダプターが増えて最初の NIC が変わっても ID は変わらない (変わると `MatrixStore.EnsurePeer` が新しい ID を (0,0) に置いてしまう)。導出し直すのは、PC 名が変わったとき (イメージの複製など。ファイルには PC 名のハッシュだけを持つ) と、ファイルが読めない・壊れているときだけ。どの場合も起動時に 9009 SelfIdentity を 1 行出す。保存に失敗しても、その回は導出した ID で動く。
 
 ### 5.3 `IPeer`
 
@@ -189,7 +188,7 @@ public interface IPeer : IAsyncDisposable
 
 ### 5.4 `MachineMatrix`
 
-ピアの 2D レイアウト (MWB 互換: 最大 4 スロットの 2x2)。otak-kvm native は最大 16 スロット (4x4) まで拡張するが、Legacy ピアには 2x2 に投影したビューを見せる。
+ピアの 2D レイアウト (MWB 互換: 最大 4 スロットの 2x2)。otak-kvm native は最大 16 スロット (4x4) まで拡張する。Legacy ピアには行列を送らない (`MatrixUpdate` に当たる MWB パケットはなく、`LegacyEventConverter.FromInputEvent` は null を返す)。
 
 ```csharp
 public sealed class MachineMatrix
@@ -197,8 +196,6 @@ public sealed class MachineMatrix
     public Size Dimensions { get; }                      // 例: (4, 4) for native
     public ImmutableDictionary<(int X, int Y), MachineId> Slots { get; }
 
-    // Legacy ピア (MWB) に見せる時は 2x2 に圧縮
-    public MachineMatrix ProjectForLegacy(MachineId legacyPeer);
 }
 ```
 
@@ -232,7 +229,7 @@ public sealed class MachineMatrix
 
 **トランスポート**: QUIC (IETF RFC 9000, TLS 1.3 baked-in)。UDP ベースなので NIC 切替で connection migration が働く。
 
-**発見**: mDNS (`_otak-kvm._udp.local`). TXT レコードに以下を含める:
+**発見**: mDNS (`_otak-kvm._udp.local`). 現状は自分を広告する (`MdnsAdvertiser`) だけで、ブラウズ (発見) 側は実装していない (未使用だった `MdnsBrowser` は #23 で削除)。発信先はペアリングで覚えた endpoint (`PairedPeer.DialEndpoint`、下の再接続戦略)。TXT レコードに以下を含める:
 ```
 ver=1
 id=<MachineId hex>
@@ -553,7 +550,6 @@ otak-kvm/
 │  ├─ OtakKvm.Transport.Legacy/
 │  ├─ OtakKvm.Bridge/
 │  ├─ OtakKvm.Input/
-│  ├─ OtakKvm.Clipboard/
 │  ├─ OtakKvm.Service/
 │  ├─ OtakKvm.Ipc/
 │  ├─ OtakKvm.App/

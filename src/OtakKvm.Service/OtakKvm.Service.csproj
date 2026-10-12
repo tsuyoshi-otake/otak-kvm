@@ -17,7 +17,6 @@
     <ProjectReference Include="..\OtakKvm.Transport.Native\OtakKvm.Transport.Native.csproj" />
     <ProjectReference Include="..\OtakKvm.Transport.Legacy\OtakKvm.Transport.Legacy.csproj" />
     <ProjectReference Include="..\OtakKvm.Input\OtakKvm.Input.csproj" />
-    <ProjectReference Include="..\OtakKvm.Clipboard\OtakKvm.Clipboard.csproj" />
     <ProjectReference Include="..\OtakKvm.Ipc\OtakKvm.Ipc.csproj" />
   </ItemGroup>
 

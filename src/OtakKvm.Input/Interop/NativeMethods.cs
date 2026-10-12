@@ -31,12 +31,10 @@ internal static partial class NativeMethods
 
     public const int WM_KEYDOWN = 0x0100;
     public const int WM_KEYUP = 0x0101;
-    public const int WM_SYSKEYDOWN = 0x0104;
     public const int WM_SYSKEYUP = 0x0105;
 
     public const int LLKHF_EXTENDED = 0x01;
     public const int LLKHF_INJECTED = 0x10;
-    public const int LLKHF_ALTDOWN = 0x20;
     public const int LLKHF_UP = 0x80;
 
     public const uint LLMHF_INJECTED = 0x01;
@@ -199,7 +197,6 @@ internal static partial class NativeMethods
 
     public const uint KEYEVENTF_EXTENDEDKEY = 0x0001;
     public const uint KEYEVENTF_KEYUP = 0x0002;
-    public const uint KEYEVENTF_UNICODE = 0x0004;
     public const uint KEYEVENTF_SCANCODE = 0x0008;
 
     [StructLayout(LayoutKind.Sequential)]
@@ -339,7 +336,6 @@ internal static partial class NativeMethods
     public const uint MONITOR_DEFAULTTONULL = 0;
     public const uint MONITOR_DEFAULTTOPRIMARY = 1;
     public const uint MONITOR_DEFAULTTONEAREST = 2;
-    public const uint MONITORINFOF_PRIMARY = 1;
 
     /// <summary><c>DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2</c>.</summary>
     public static readonly IntPtr DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4;

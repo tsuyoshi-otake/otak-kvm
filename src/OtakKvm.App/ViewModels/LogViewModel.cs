@@ -102,8 +102,6 @@ public sealed partial class LogViewModel : ObservableObject, IAutoRefreshable
         "otak-kvm",
         "logs");
 
-    public string LogDirectory => _logDirectory;
-
     public ObservableCollection<LogLine> Lines => _lines;
 
     /// <summary>

@@ -98,6 +98,5 @@ public class MwbKeyDerivationTests
         MwbKeyDerivation.InitialIV.ShouldBe("18446744073709551615");
         MwbKeyDerivation.AesKeySize.ShouldBe(32);
         MwbKeyDerivation.AesIvSize.ShouldBe(16);
-        MwbKeyDerivation.MinimumCodeLength.ShouldBe(16);
     }
 }

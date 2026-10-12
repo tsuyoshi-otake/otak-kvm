@@ -32,9 +32,6 @@ namespace OtakKvm.Transport.Legacy.Server;
 /// </remarks>
 public sealed class LegacyTcpServer : IAsyncDisposable
 {
-    public const int DefaultControlPort = 15101;
-    public const int DefaultClipboardPort = 15100;
-
     /// <summary>
     /// How long a client that passed scheme detection may take to finish the
     /// handshake. MWB answers within a few hundred milliseconds; a client

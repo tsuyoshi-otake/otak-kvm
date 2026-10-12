@@ -77,7 +77,11 @@ targeted, and remote-originated forwarding.
 integer derived via `SHA256(mac || hostname)[0..4]`. This collides with
 MWB's identifier scheme on purpose — otak-kvm peers must be indistinguishable
 from MWB peers inside an MWB machine pool. Do not widen it to 64-bit
-without an explicit design decision.
+without an explicit design decision. The service derives its own id once
+(first adapter that is up + host name) and keeps it in
+`%ProgramData%\otak-kvm\machine-id.json` (`SelfIdStore`, 9009, #23); it is
+derived again only for a different host name or an unreadable file, so a
+VPN or Hyper-V adapter added later does not change it.
 
 ### Process topology
 
@@ -143,7 +147,7 @@ show up as "locked" in the App (`ServiceConfiguration`).
 | `OtakKvm.Transport.Native` | QUIC via `System.Net.Quic`, mDNS via `Makaretu.Dns.Multicast`. |
 | `OtakKvm.Transport.Legacy` | MWB binary protocol. `DATA` struct uses `[StructLayout(LayoutKind.Explicit, Size=…)]` because the byte layout must match 2008-era MWB — do not refactor into "cleaner" records without confirming byte-compatibility. |
 | `OtakKvm.Bridge` | Pumps `InputEvent`s between `IPeer`s. Only place allowed to see both `Transport.Native` and `Transport.Legacy`. |
-| `OtakKvm.Input`, `OtakKvm.Clipboard`, `OtakKvm.Ipc`, `OtakKvm.Service`, `OtakKvm.App` | All target `net10.0-windows10.0.19041.0`. The `-windows10.0.19041.0` suffix is required; a bare `net10.0-windows` TFM combined with `SupportedOSPlatformVersion=10.0.19041.0` fails the SDK check. |
+| `OtakKvm.Input`, `OtakKvm.Ipc`, `OtakKvm.Service`, `OtakKvm.App` | All target `net10.0-windows10.0.19041.0`. The `-windows10.0.19041.0` suffix is required; a bare `net10.0-windows` TFM combined with `SupportedOSPlatformVersion=10.0.19041.0` fails the SDK check. |
 
 ### UI
 

@@ -36,7 +36,7 @@ public sealed class LegacyClipboardReassembler
     /// transfer, return the assembled <see cref="ClipboardTextEvent"/>;
     /// otherwise return <see langword="null"/>. A terminator that closes a
     /// dropped transfer also returns <see langword="null"/> and sets
-    /// <see cref="LastDroppedBytes"/>.
+    /// <see cref="LastDrop"/>.
     /// </summary>
     public ClipboardTextEvent? TryConsume(in LegacyDATA packet, long timestampUnixNs)
     {
@@ -125,15 +125,14 @@ public sealed class LegacyClipboardReassembler
     /// True when packets have been consumed but no terminator has arrived
     /// yet. Useful for diagnostics / dropped-tail detection on peer loss.
     /// </summary>
-    public bool HasPartial => _inProgress;
+    internal bool HasPartial => _inProgress;
 
     /// <summary>
     /// Buffered payload size of the transfer the last terminator closed, when
     /// that transfer was dropped (over the inline limit or undecodable); 0
-    /// when it was delivered. Lets the caller log a drop by size without
-    /// seeing the content.
+    /// when it was delivered.
     /// </summary>
-    public long LastDroppedBytes => LastDrop?.Bytes ?? 0;
+    internal long LastDroppedBytes => LastDrop?.Bytes ?? 0;
 
     /// <summary>
     /// Packet-level facts about the transfer the last terminator closed, when

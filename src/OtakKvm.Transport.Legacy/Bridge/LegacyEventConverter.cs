@@ -256,9 +256,9 @@ public static class LegacyEventConverter
     /// <summary>
     /// Convert Unix-epoch nanoseconds to MWB's <c>DateTime.Now.Ticks / 10_000</c>
     /// (milliseconds since <c>0001-01-01 00:00:00 UTC</c>). MWB uses this
-    /// monotonic-ish value for packet timestamps. Round-trip precision is
-    /// milliseconds; sub-ms rounding is acceptable because MWB uses it only
-    /// for rate-limiting diagnostics.
+    /// monotonic-ish value for packet timestamps. Precision is milliseconds;
+    /// dropping the sub-ms part is acceptable because MWB uses it only for
+    /// rate-limiting diagnostics.
     /// </summary>
     public static long TimestampToMwbTicks(long unixNs)
     {
@@ -266,12 +266,6 @@ public static class LegacyEventConverter
         // 0001-01-01 → 1970-01-01 in milliseconds
         const long UnixEpochInMwbMs = 62_135_596_800_000L;
         return UnixEpochInMwbMs + unixMs;
-    }
-
-    public static long MwbTicksToUnixNs(long mwbMs)
-    {
-        const long UnixEpochInMwbMs = 62_135_596_800_000L;
-        return (mwbMs - UnixEpochInMwbMs) * 1_000_000L;
     }
 }
 

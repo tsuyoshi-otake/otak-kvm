@@ -7,7 +7,7 @@ namespace OtakKvm.Transport.Native.Crypto;
 /// Self-signed X.509 certificates for QUIC / TLS. Peers trust each other by
 /// SPKI pin, not by chain, so only the key matters: the service's own
 /// certificate comes from <see cref="NativeIdentity"/>, whose key persists;
-/// <see cref="Generate"/> makes a throwaway one with a new key.
+/// <see cref="Generate"/> makes a throwaway one with a new key for tests.
 /// </summary>
 public static class SelfSignedCertificate
 {
@@ -18,7 +18,7 @@ public static class SelfSignedCertificate
     /// with both server and client authentication EKUs. Every call makes a
     /// new key, so a peer that pinned the previous one no longer matches.
     /// </summary>
-    public static X509Certificate2 Generate(string subject = DefaultSubject, TimeSpan? validity = null)
+    internal static X509Certificate2 Generate(string subject = DefaultSubject, TimeSpan? validity = null)
     {
         using var rsa = RSA.Create(2048);
         var request = CreateRequest(subject, rsa);

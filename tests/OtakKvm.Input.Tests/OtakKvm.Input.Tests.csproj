@@ -10,7 +10,6 @@
   <ItemGroup>
     <ProjectReference Include="..\..\src\OtakKvm.Core\OtakKvm.Core.csproj" />
     <ProjectReference Include="..\..\src\OtakKvm.Input\OtakKvm.Input.csproj" />
-    <ProjectReference Include="..\..\src\OtakKvm.Clipboard\OtakKvm.Clipboard.csproj" />
   </ItemGroup>
 
   <ItemGroup>

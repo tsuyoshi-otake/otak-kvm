@@ -16,4 +16,8 @@
     <PackageReference Include="Microsoft.Extensions.Logging" />
   </ItemGroup>
 
+  <ItemGroup>
+    <InternalsVisibleTo Include="OtakKvm.Bridge.Tests" />
+  </ItemGroup>
+
 </Project>
