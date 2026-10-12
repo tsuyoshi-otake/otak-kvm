@@ -11,8 +11,14 @@ namespace OtakKvm.Service;
 /// </summary>
 public static class LegacyCompatPlanner
 {
-    private const int GarageDefaultPort = 15101;
-    private const int PowerToysDefaultPort = 15100;
+    // MWB has one port setting, TcpPort (PowerToys settings default 15100,
+    // MouseWithoutBordersProperties.TCPPort). Its main channel listens on
+    // TcpPort + 1 and dials the peer's TcpPort + 1; TcpPort itself is the
+    // clipboard server, which never answers a control handshake
+    // (MouseWithoutBorders SocketStuff: TcpServer(TcpPort + 1) for
+    // messages, TcpServer(TcpPort) for the clipboard).
+    private const int MwbBasePort = 15100;
+    private const int MwbControlPort = MwbBasePort + 1;
 
     // Fallback order after the preferred scheme: newest first, which is
     // also strongest first (PowerToys 0.101+ derives a per-connection key).
@@ -21,50 +27,38 @@ public static class LegacyCompatPlanner
 
     /// <summary>
     /// The (port, scheme) pairs to try, in order, for an outbound peer.
-    /// The first is the declared port with <c>entry.Compat</c> (or
-    /// <paramref name="defaultCompat"/>). With <c>entry.Compat</c> unset
-    /// every other scheme is tried on that port too, since the dialling
-    /// side cannot detect the scheme — it must speak first. When the port
-    /// is one of MWB's two well-known defaults the other default is
-    /// tried as well.
+    /// The first uses <c>entry.Compat</c> (or <paramref name="defaultCompat"/>).
+    /// With <c>entry.Compat</c> unset every other scheme follows, since the
+    /// dialling side cannot detect the scheme — it must speak first.
     /// </summary>
+    /// <remarks>
+    /// The declared port is the peer's control port, as the App enters it
+    /// (default 15101). The one exception is 15100, MWB's default base port
+    /// as its settings page shows it: that is the clipboard server, so it
+    /// is dialled as 15101. Other ports are dialled as declared; a custom
+    /// MWB base port must be entered as base + 1.
+    /// </remarks>
     public static IReadOnlyList<LegacyConnectionCandidate> BuildCandidates(
         LegacyOutboundPeer entry, MwbCompat defaultCompat)
     {
         ArgumentNullException.ThrowIfNull(entry);
 
+        var port = ControlPort(entry.Port);
         var preferredCompat = entry.Compat ?? defaultCompat;
-        var compatsToTry = new List<MwbCompat> { preferredCompat };
+        var list = new List<LegacyConnectionCandidate> { new(port, preferredCompat) };
         if (entry.Compat is null)
         {
-            compatsToTry.AddRange(FallbackOrder.Where(c => c != preferredCompat));
-        }
-
-        var ports = new List<int> { entry.Port };
-        var wellKnown = new[] { GarageDefaultPort, PowerToysDefaultPort };
-        if (wellKnown.Contains(entry.Port))
-        {
-            ports.AddRange(wellKnown.Where(alt => alt != entry.Port));
-        }
-
-        // Dedup (port, compat) pairs while preserving insertion order so
-        // the user-declared combo stays first.
-        var seen = new HashSet<LegacyConnectionCandidate>();
-        var list = new List<LegacyConnectionCandidate>();
-        foreach (var port in ports)
-        {
-            foreach (var compat in compatsToTry)
-            {
-                var cand = new LegacyConnectionCandidate(port, compat);
-                if (seen.Add(cand))
-                {
-                    list.Add(cand);
-                }
-            }
+            list.AddRange(FallbackOrder
+                .Where(c => c != preferredCompat)
+                .Select(c => new LegacyConnectionCandidate(port, c)));
         }
 
         return list;
     }
+
+    /// <summary>The port to dial for a declared legacy peer port.</summary>
+    internal static int ControlPort(int declaredPort) =>
+        declaredPort == MwbBasePort ? MwbControlPort : declaredPort;
 
     /// <summary>
     /// Scheme for a one-off file upload to <paramref name="target"/>: the

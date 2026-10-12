@@ -131,6 +131,7 @@ static async Task RunKvmAsync(string[] args, AgentCommandLine? agent)
     builder.Services.AddSingleton(profileStore);
     builder.Services.AddSingleton(locks);
     builder.Services.AddSingleton<MatrixStore>();
+    builder.Services.AddSingleton<LegacyEndpointHistory>();
     builder.Services.AddSingleton<IOtakKvmClock, SystemClock>();
     builder.Services.AddSingleton<PacketRouter>();
     builder.Services.AddHostedService<KvmWorker>();

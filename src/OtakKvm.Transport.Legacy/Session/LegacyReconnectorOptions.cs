@@ -37,6 +37,28 @@ public sealed class LegacyReconnectorOptions
     /// </summary>
     public TimeSpan ResolveTimeout { get; init; } = TimeSpan.FromSeconds(5);
 
+    /// <summary>
+    /// The candidate that won before this reconnector existed (e.g. before a
+    /// service restart). It leads the first round; one that is not among the
+    /// constructor's candidates is ignored, so a stale record can never add
+    /// a port or scheme the configuration does not offer.
+    /// </summary>
+    public LegacyConnectionCandidate? InitialWinner { get; init; }
+
+    /// <summary>
+    /// The address the last session ran on before this reconnector existed.
+    /// Treated like one this reconnector found itself: it leads while the
+    /// lookup still returns it and is the fallback when the lookup fails.
+    /// </summary>
+    public System.Net.IPAddress? InitialAddress { get; init; }
+
+    /// <summary>
+    /// Called on the loop thread after a handshake succeeds with a candidate
+    /// or address other than the remembered one, so the caller can persist
+    /// them. An exception is logged and does not affect the session.
+    /// </summary>
+    public Action<LegacyConnectionCandidate, System.Net.IPAddress>? WinnerChanged { get; init; }
+
     /// <summary>Clock for the backoff sleeps and session durations.</summary>
     public TimeProvider TimeProvider { get; init; } = TimeProvider.System;
 

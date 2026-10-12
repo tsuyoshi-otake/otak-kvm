@@ -8,7 +8,7 @@ namespace OtakKvm.Service.Tests;
 public sealed class LegacyCompatPlannerTests
 {
     [Fact]
-    public void BuildCandidates_CompatUnset_TriesEverySchemeOnEachWellKnownPort_DefaultFirst()
+    public void BuildCandidates_CompatUnset_TriesEveryScheme_OnTheControlPortOnly_DefaultFirst()
     {
         var entry = new LegacyOutboundPeer { Host = "192.0.2.10", Port = 15101 };
 
@@ -19,10 +19,40 @@ public sealed class LegacyCompatPlannerTests
             new LegacyConnectionCandidate(15101, MwbCompat.Garage),
             new LegacyConnectionCandidate(15101, MwbCompat.PowerToysSalted),
             new LegacyConnectionCandidate(15101, MwbCompat.PowerToys),
-            new LegacyConnectionCandidate(15100, MwbCompat.Garage),
-            new LegacyConnectionCandidate(15100, MwbCompat.PowerToysSalted),
-            new LegacyConnectionCandidate(15100, MwbCompat.PowerToys),
         ]);
+    }
+
+    [Fact]
+    public void BuildCandidates_MwbBasePort_DialsTheControlPortAboveIt()
+    {
+        // 15100 is MWB's TcpPort: the clipboard server. Control is TcpPort + 1.
+        var entry = new LegacyOutboundPeer { Host = "192.0.2.10", Port = 15100 };
+
+        var candidates = LegacyCompatPlanner.BuildCandidates(entry, MwbCompat.PowerToys);
+
+        candidates.ShouldBe(
+        [
+            new LegacyConnectionCandidate(15101, MwbCompat.PowerToys),
+            new LegacyConnectionCandidate(15101, MwbCompat.PowerToysSalted),
+            new LegacyConnectionCandidate(15101, MwbCompat.Garage),
+        ]);
+    }
+
+    [Theory]
+    [InlineData(15100, null)]
+    [InlineData(15101, null)]
+    [InlineData(15100, MwbCompat.PowerToysSalted)]
+    [InlineData(15101, MwbCompat.Garage)]
+    [InlineData(16000, null)]
+    public void BuildCandidates_NeverDialsTheMwbClipboardPort(int port, MwbCompat? compat)
+    {
+        var entry = new LegacyOutboundPeer { Host = "192.0.2.10", Port = port, Compat = compat };
+
+        var candidates = LegacyCompatPlanner.BuildCandidates(entry, MwbCompat.Garage);
+
+        candidates.ShouldNotBeEmpty();
+        candidates.ShouldAllBe(c => c.Port != 15100);
+        candidates.Distinct().Count().ShouldBe(candidates.Count);
     }
 
     [Theory]
@@ -52,11 +82,7 @@ public sealed class LegacyCompatPlannerTests
 
         var candidates = LegacyCompatPlanner.BuildCandidates(entry, MwbCompat.Garage);
 
-        candidates.ShouldBe(
-        [
-            new LegacyConnectionCandidate(15101, MwbCompat.PowerToysSalted),
-            new LegacyConnectionCandidate(15100, MwbCompat.PowerToysSalted),
-        ]);
+        candidates.ShouldBe([new LegacyConnectionCandidate(15101, MwbCompat.PowerToysSalted)]);
     }
 
     [Fact]

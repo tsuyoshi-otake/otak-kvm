@@ -40,6 +40,7 @@ internal sealed class KvmWorker(
     IOtakKvmClock clock,
     ProfileStore profiles,
     MatrixStore matrixStore,
+    LegacyEndpointHistory endpointHistory,
     ConfigurationLocks locks) : BackgroundService
 {
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -465,12 +466,20 @@ internal sealed class KvmWorker(
                         }
                         await Task.CompletedTask;
                     },
-                    logger);
+                    logger,
+                    endpointHistory.OptionsFor(entry.Host));
                 reconnector.Start();
                 reconnectors.Add(reconnector);
+                var remembered = endpointHistory.Get(entry.Host);
                 logger.LogInformation(
-                    "Legacy reconnector started for {Host} ({Count} candidate(s))",
-                    entry.Host, candidates.Count);
+                    "Legacy reconnector started for {Host} ({Count} candidate(s), remembered {Remembered})",
+                    entry.Host,
+                    candidates.Count,
+                    remembered is null
+                        ? "none"
+                        : $"{remembered.Candidate.Port} [{remembered.Candidate.Compat}]"
+                            + (candidates.Contains(remembered.Candidate) ? string.Empty : " (no longer offered)")
+                            + $" at {remembered.Address}");
             }
         }
 

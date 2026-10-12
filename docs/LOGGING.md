@@ -164,6 +164,7 @@ The Exception property, when listed, is the top-level `Exception` string.
 | 1024 | ControlPacketSendFailed | Debug | A keep-alive or hello control packet could not be sent. | PeerId, Kind, PacketType, Exception |
 | 1025 | PacketSkipped | Debug | A received legacy packet failed its magic or checksum check and was skipped. Clipboard drops (6003) count these per transfer. | PeerId, Kind, Outcome (InvalidMagic, InvalidChecksum) |
 | 1026 | ReconnectResolveFailed | Information | A reconnect round's name lookup failed or timed out (5 s). The round dials the last address that worked instead; with none, it fails with Reason NameResolution. | Host, Error, Fallback (address, or none) |
+| 1027 | ReconnectHistoryFailed | Warning | `%ProgramData%\otak-kvm\legacy-endpoints.json` (the control port, scheme and address each outbound legacy peer last connected on) could not be read or written, or some entries were unusable. Reconnects still work; the first round after a start probes every candidate. | Path, Operation (read, written) or Count, Exception |
 | 1030 | SendFailed | Warning (rate-limited per peer) | Sending one event to a peer failed; that event is lost for that peer (reconnecting is the transport's job). | PeerId, Type (event type name), Suppressed, Exception |
 | 1031 | SendFailuresSuppressed | Warning | Send failures after the last 1030 that were never reported individually. | PeerId, Suppressed, WindowSeconds |
 

@@ -5,8 +5,8 @@ namespace OtakKvm.Service;
 
 /// <summary>
 /// Access rules for <c>%ProgramData%\otak-kvm</c>, which holds the MWB
-/// codes (profiles), the pinned peer keys (<c>peers.json</c>) and the
-/// layout. <c>%ProgramData%</c> lets every user create files and read what
+/// codes (profiles), the pinned peer keys (<c>peers.json</c>), the
+/// layout and the remembered legacy endpoints. <c>%ProgramData%</c> lets every user create files and read what
 /// others create, so without this any local user could read the codes or
 /// plant a <c>peers.json</c> the Service would trust.
 /// </summary>

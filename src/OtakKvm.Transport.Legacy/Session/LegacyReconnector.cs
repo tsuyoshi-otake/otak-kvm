@@ -25,7 +25,9 @@ namespace OtakKvm.Transport.Legacy.Session;
 /// loop probe each in order (port + compat pairs), using whichever
 /// accepts the handshake. The winning candidate is stuck first on the
 /// next reconnect so steady-state reconnects don't pay the full probe
-/// cost.</para>
+/// cost. <see cref="LegacyReconnectorOptions.InitialWinner"/> and
+/// <see cref="LegacyReconnectorOptions.WinnerChanged"/> carry it across
+/// restarts.</para>
 /// <para>Addresses: each round looks the host up once
 /// (<see cref="LegacyReconnectorOptions.Resolver"/>) and every candidate
 /// dials those addresses. The address of the last session leads while the
@@ -62,6 +64,7 @@ public sealed class LegacyReconnector : IAsyncDisposable
     private readonly TimeSpan _wakeCoalescingWindow;
     private readonly Func<string, CancellationToken, Task<IPAddress[]>> _resolver;
     private readonly TimeSpan _resolveTimeout;
+    private readonly Action<LegacyConnectionCandidate, IPAddress>? _winnerChanged;
     private readonly CancellationTokenSource _cts = new();
 
     // At most one pending wake, so notifications never pile up into a run
@@ -134,6 +137,11 @@ public sealed class LegacyReconnector : IAsyncDisposable
         _wakeCoalescingWindow = options.WakeCoalescingWindow;
         _resolver = options.Resolver ?? Dns.GetHostAddressesAsync;
         _resolveTimeout = options.ResolveTimeout;
+        _winnerChanged = options.WinnerChanged;
+        _lastWinner = options.InitialWinner is { } remembered && candidates.Contains(remembered)
+            ? remembered
+            : null;
+        _lastGoodAddress = options.InitialAddress;
         _backoff = CreateBackoff(options.Random);
     }
 
@@ -287,8 +295,7 @@ public sealed class LegacyReconnector : IAsyncDisposable
                 {
                     var peer = await LegacyPeer.HandshakeAsClientAsync(
                         tcp, _host, _contextFactory(cand.Compat), _logger, probeCts.Token).ConfigureAwait(false);
-                    _lastWinner = cand;
-                    _lastGoodAddress = address;
+                    RecordWinner(cand, address);
                     return new RoundWinner(peer, endpoint);
                 }
                 catch (Exception ex) when (!ct.IsCancellationRequested)
@@ -321,6 +328,29 @@ public sealed class LegacyReconnector : IAsyncDisposable
                 furthest = reason;
                 furthestError = ex;
             }
+        }
+    }
+
+    private void RecordWinner(LegacyConnectionCandidate cand, IPAddress address)
+    {
+        var changed = _lastWinner != cand || !address.Equals(_lastGoodAddress);
+        _lastWinner = cand;
+        _lastGoodAddress = address;
+        if (!changed || _winnerChanged is null)
+        {
+            return;
+        }
+
+        try
+        {
+            _winnerChanged(cand, address);
+        }
+        catch (Exception ex)
+        {
+            // Remembering the winner is an optimisation for the next start;
+            // the session that just came up must not pay for it.
+            _logger.LogWarning(
+                ex, "Legacy reconnector for {Host} could not report its new endpoint", _host);
         }
     }
 

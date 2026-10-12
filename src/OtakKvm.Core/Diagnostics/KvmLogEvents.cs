@@ -91,6 +91,9 @@ public static class KvmLogEvents
     /// <summary>Information. A reconnect round's name lookup failed or timed out. Host, Error, Fallback (the last address that worked, or none).</summary>
     public static readonly EventId ReconnectResolveFailed = new(1026, nameof(ReconnectResolveFailed));
 
+    /// <summary>Warning. The remembered legacy endpoints (legacy-endpoints.json) could not be read or written, or had unusable entries; reconnects then probe every candidate. Path, Operation (read|written) or Count, Exception.</summary>
+    public static readonly EventId ReconnectHistoryFailed = new(1027, nameof(ReconnectHistoryFailed));
+
     /// <summary>Warning (rate-limited per peer). Sending to a peer failed. PeerId, Type, Suppressed (failures since the last report), Exception.</summary>
     public static readonly EventId SendFailed = new(1030, nameof(SendFailed));
 
