@@ -12,6 +12,9 @@ namespace OtakKvm.App.ViewModels;
 /// which uses it to decide where the cursor goes when it crosses a screen edge.
 /// Edits live only in this ViewModel until saved, so every path that would
 /// replace them (manual reload, auto refresh) checks <see cref="IsDirty"/> first.
+/// A save sends the revision the edit started from; the Service keeps the
+/// PCs it placed meanwhile, or refuses an edit from a layout it no longer
+/// knows (#12).
 /// </summary>
 public sealed partial class MatrixViewModel : ObservableObject, IAutoRefreshable
 {
@@ -36,6 +39,9 @@ public sealed partial class MatrixViewModel : ObservableObject, IAutoRefreshable
 
     // Bumped by every edit, save and applied load. A load that started before a bump is stale.
     private int _version;
+
+    // The Service's revision of the layout the edits started from (MatrixSnapshot.Revision).
+    private long _revision;
     private bool _autoInFlight;
     private int _failureStreak;
     private DateTime _nextAutoAttemptUtc = DateTime.MinValue;
@@ -221,22 +227,57 @@ public sealed partial class MatrixViewModel : ObservableObject, IAutoRefreshable
                 .Select(c => new MatrixSlot(c.X, c.Y, c.MachineId, c.DisplayName, c.IsSelf))
                 .ToArray();
 
-            await using var client = await ServiceConnection.ConnectAsync();
-            var saved = await client.SaveMatrixAsync(new MatrixSnapshot(Width, Height, slots));
-            if (!saved)
+            MatrixSaveResult result;
+            await using (var client = await ServiceConnection.ConnectAsync())
             {
-                ShowError(
-                    "保存に失敗しました",
-                    "サービスが配置を受け付けませんでした。もう一度保存してください。",
-                    isLoadError: false);
-                return;
+                result = await client.SaveMatrixAsync(new MatrixSnapshot(Width, Height, slots, _revision));
             }
 
-            _baseline = slots.Select(s => (s.X, s.Y, s.MachineId)).ToHashSet();
-            _version++;
-            IsDirty = false;
-            SaveResultMessage = $"保存しました（{slots.Length} 台を配置）。";
-            HasSaveResult = true;
+            switch (result.ParsedOutcome)
+            {
+                case MatrixSaveOutcome.Saved:
+                    MarkSaved(slots);
+                    _revision = result.Revision;
+                    SaveResultMessage = $"保存しました（{slots.Length} 台を配置）。";
+                    HasSaveResult = true;
+                    break;
+                case MatrixSaveOutcome.Merged:
+                    // Stored with PCs this screen does not show yet: load what was stored.
+                    MarkSaved(slots);
+                    SaveResultMessage = "保存しました。編集中に接続した PC も配置に残しています。";
+                    HasSaveResult = true;
+                    await LoadAsync(auto: false);
+                    break;
+                case MatrixSaveOutcome.Stale:
+                    await LoadAsync(auto: false);
+                    if (!HasError)
+                    {
+                        ShowError(
+                            "保存できませんでした",
+                            "編集を始めた後に配置が変わりました。最新の配置を読み込み直したので、もう一度置いて保存してください。",
+                            isLoadError: false);
+                    }
+
+                    break;
+                case MatrixSaveOutcome.Invalid:
+                    ShowError(
+                        "保存できませんでした",
+                        $"サービスがこの配置を受け付けませんでした（{result.Detail}）。配置を直してから保存してください。",
+                        isLoadError: false);
+                    break;
+                case MatrixSaveOutcome.WriteFailed:
+                    ShowError(
+                        "保存に失敗しました",
+                        "サービスが配置ファイルに書き込めませんでした。配置は変わっていません。もう一度保存してください。",
+                        isLoadError: false);
+                    break;
+                default:
+                    ShowError(
+                        "保存に失敗しました",
+                        $"サービスから分からない結果（{result.Outcome}）が返りました。再読み込みして配置を確かめてください。",
+                        isLoadError: false);
+                    break;
+            }
         }
         catch (Exception ex)
         {
@@ -246,6 +287,13 @@ public sealed partial class MatrixViewModel : ObservableObject, IAutoRefreshable
         {
             IsBusy = false;
         }
+    }
+
+    private void MarkSaved(IEnumerable<MatrixSlot> slots)
+    {
+        _baseline = slots.Select(s => (s.X, s.Y, s.MachineId)).ToHashSet();
+        _version++;
+        IsDirty = false;
     }
 
     private async Task LoadAsync(bool auto)
@@ -373,6 +421,7 @@ public sealed partial class MatrixViewModel : ObservableObject, IAutoRefreshable
 
         HasLayout = true;
         IsDirty = false;
+        _revision = matrix.Revision;
         _version++;
         UpdatePlacementMarks();
         ValidationMessage = Validate() ?? string.Empty;

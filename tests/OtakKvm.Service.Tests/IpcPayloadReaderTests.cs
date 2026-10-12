@@ -249,13 +249,37 @@ public sealed class IpcPayloadReaderTests
 
         var matrix = await RoundTripAsync("saveMatrix",
             p => IpcPayloadReader.ReadMatrix(p.GetProperty("layout")),
-            client => client.SaveMatrixAsync(sent));
+            client => client.SaveMatrixAsync(sent),
+            MatrixSaveResult.From(MatrixSaveOutcome.Saved, 1));
 
         matrix.Width.ShouldBe(2);
         matrix.Height.ShouldBe(1);
         matrix.At(0, 0).ShouldBe(new MachineId(0x11111111u));
         matrix.At(1, 0).ShouldBe(new MachineId(0x22222222u));
         matrix.Slots.Count.ShouldBe(2);
+    }
+
+    [Fact]
+    public async Task SaveMatrix_OverTheWire_KeepsTheRevision()
+    {
+        var sent = new MatrixSnapshot(1, 1, [new MatrixSlot(0, 0, 0x11111111u, "left", IsSelf: true)], Revision: 0x7000_0000_0000_0001);
+
+        var revision = await RoundTripAsync("saveMatrix",
+            p => IpcPayloadReader.ReadMatrixRevision(p.GetProperty("layout")),
+            client => client.SaveMatrixAsync(sent),
+            MatrixSaveResult.From(MatrixSaveOutcome.Saved, 1));
+
+        revision.ShouldBe(0x7000_0000_0000_0001);
+    }
+
+    [Theory]
+    [InlineData("""{"width":1,"height":1}""")]
+    [InlineData("""{"width":1,"height":1,"revision":null}""")]
+    public void ReadMatrixRevision_Missing_IsZero(string json)
+    {
+        using var doc = JsonDocument.Parse(json);
+
+        IpcPayloadReader.ReadMatrixRevision(doc.RootElement).ShouldBe(0);
     }
 
     [Fact]
@@ -266,25 +290,52 @@ public sealed class IpcPayloadReaderTests
         Should.Throw<KeyNotFoundException>(() => IpcPayloadReader.ReadMatrix(doc.RootElement));
     }
 
+    [Fact]
+    public void ReadMatrix_TwoSlotsAtOnePlace_Throws_InsteadOfKeepingTheLast()
+    {
+        using var doc = JsonDocument.Parse(
+            """{"width":2,"height":1,"slots":[{"x":0,"y":0,"machineId":1},{"x":0,"y":0,"machineId":2}]}""");
+
+        Should.Throw<ArgumentException>(() => IpcPayloadReader.ReadMatrix(doc.RootElement))
+            .Message.ShouldContain("(0,0)");
+    }
+
+    [Fact]
+    public void ReadMatrix_OneMachineInTwoSlots_Throws()
+    {
+        using var doc = JsonDocument.Parse(
+            """{"width":2,"height":1,"slots":[{"x":0,"y":0,"machineId":1},{"x":1,"y":0,"machineId":1}]}""");
+
+        Should.Throw<ArgumentException>(() => IpcPayloadReader.ReadMatrix(doc.RootElement));
+    }
+
     /// <summary>
     /// Sends one request through <see cref="OtakKvmServiceClient"/> to a pipe
     /// server whose handler parses the params with <paramref name="read"/>,
     /// and returns what the handler parsed.
     /// </summary>
-    private static async Task<T> RoundTripAsync<T>(
+    private static Task<T> RoundTripAsync<T>(
         string method,
         Func<JsonElement, T> read,
-        Func<OtakKvmServiceClient, Task<bool>> send)
+        Func<OtakKvmServiceClient, Task<bool>> send) =>
+        RoundTripAsync(method, read, send, reply: true);
+
+    /// <param name="reply">What the server answers; the client must get it back unchanged.</param>
+    private static async Task<T> RoundTripAsync<T, TReply>(
+        string method,
+        Func<JsonElement, T> read,
+        Func<OtakKvmServiceClient, Task<TReply>> send,
+        TReply reply)
     {
         var pipe = $"otak-kvm-test-{Guid.NewGuid():N}";
         await using var server = new NdjsonRpcServer(pipe);
         var parsed = new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);
-        server.RegisterMethod<bool>(method, (p, _) =>
+        server.RegisterMethod<TReply>(method, (p, _) =>
         {
             try
             {
                 parsed.SetResult(read(p!.Value));
-                return Task.FromResult(true);
+                return Task.FromResult(reply);
             }
             catch (Exception ex)
             {
@@ -296,7 +347,7 @@ public sealed class IpcPayloadReaderTests
 
         await using var client = await OtakKvmServiceClient.ConnectAsync(
             TimeSpan.FromSeconds(5), pipeName: pipe);
-        (await send(client)).ShouldBeTrue();
+        (await send(client)).ShouldBe(reply);
         return await parsed.Task.WaitAsync(TimeSpan.FromSeconds(10));
     }
 }

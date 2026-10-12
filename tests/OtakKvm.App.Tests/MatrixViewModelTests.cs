@@ -49,11 +49,12 @@ public class MatrixViewModelTests
             _server.RegisterMethod<ServiceStatusSnapshot>("getState", (_, _) => Task.FromResult(State));
             _server.RegisterMethod<IReadOnlyList<PairedPeerSnapshot>>(
                 "listPairedPeers", (_, _) => Task.FromResult(Paired));
-            _server.RegisterMethod<bool>("saveMatrix", (p, _) =>
+            _server.RegisterMethod<MatrixSaveResult>("saveMatrix", (p, _) =>
             {
                 Interlocked.Increment(ref _saveCalls);
                 var web = new JsonSerializerOptions(JsonSerializerDefaults.Web);
                 Saved = p!.Value.GetProperty("layout").Deserialize<MatrixSnapshot>(web);
+                OnSave?.Invoke();
                 return Task.FromResult(SaveResult);
             });
 
@@ -74,9 +75,9 @@ public class MatrixViewModelTests
             });
         }
 
-        /// <summary>2x2: this PC at (0,0), LAPTOP at (1,0); a third paired PC is offline and unplaced.</summary>
+        /// <summary>2x2: this PC at (0,0), LAPTOP at (1,0); a third paired PC is offline and unplaced. Revision 7.</summary>
         public MatrixSnapshot Matrix { get; set; } = new(
-            2, 2, [new MatrixSlot(0, 0, SelfId, "MYPC", true), new MatrixSlot(1, 0, LaptopId, "LAPTOP", false)]);
+            2, 2, [new MatrixSlot(0, 0, SelfId, "MYPC", true), new MatrixSlot(1, 0, LaptopId, "LAPTOP", false)], Revision: 7);
 
         public ServiceStatusSnapshot State { get; set; } = new(
             SelfId, "MYPC", null, null, null, false,
@@ -85,7 +86,10 @@ public class MatrixViewModelTests
         public IReadOnlyList<PairedPeerSnapshot> Paired { get; set; } =
             [new PairedPeerSnapshot(LaptopId, "LAPTOP", "fp2", 0), new PairedPeerSnapshot(OfflineId, "OFFLINE-NAS", "fp3", 0)];
 
-        public bool SaveResult { get; set; } = true;
+        public MatrixSaveResult SaveResult { get; set; } = MatrixSaveResult.From(MatrixSaveOutcome.Saved, 8);
+
+        /// <summary>Runs when a save arrives, before the answer; e.g. changes <see cref="Matrix"/> to what the Service stored.</summary>
+        public Action? OnSave { get; set; }
         public bool PromptAnswer { get; set; }
         public List<PromptRequest> Prompts { get; } = [];
         public MatrixSnapshot? Saved { get; private set; }
@@ -300,6 +304,7 @@ public class MatrixViewModelTests
         h.Saved.Slots.Select(s => (s.X, s.Y, s.MachineId)).OrderBy(s => s.MachineId)
             .ShouldBe(new[] { (0, 0, SelfId), (1, 0, LaptopId), (0, 1, OfflineId) });
         h.Saved.Slots.Single(s => s.MachineId == SelfId).IsSelf.ShouldBeTrue();
+        h.Saved.Revision.ShouldBe(7, "the revision the edit started from (#12)");
         vm.IsDirty.ShouldBeFalse();
         vm.HasSaveResult.ShouldBeTrue();
         vm.SaveResultMessage.ShouldContain("保存しました");
@@ -307,9 +312,85 @@ public class MatrixViewModelTests
     }
 
     [Fact]
-    public async Task Save_RejectedByTheService_KeepsTheEditsAndShowsAnError()
+    public async Task Save_Saved_TheNextSaveStartsFromTheStoredRevision()
     {
-        await using var h = new Harness { SaveResult = false };
+        await using var h = new Harness();
+        var vm = await LoadedAsync(h);
+        vm.AssignSelectedCommand.Execute(CellAt(vm, 0, 1));
+        await vm.SaveCommand.ExecuteAsync(null);
+        var loads = h.GetMatrixCalls;
+
+        vm.AssignSelectedCommand.Execute(CellAt(vm, 1, 1));
+        await vm.SaveCommand.ExecuteAsync(null);
+
+        h.Saved!.Revision.ShouldBe(8);
+        h.GetMatrixCalls.ShouldBe(loads, "a plain save needs no reload");
+    }
+
+    [Fact]
+    public async Task Save_Merged_ShowsWhatTheServiceStored_IncludingAPcThatConnectedMeanwhile()
+    {
+        await using var h = new Harness { SaveResult = MatrixSaveResult.From(MatrixSaveOutcome.Merged, 9) };
+        var vm = await LoadedAsync(h);
+        vm.AssignSelectedCommand.Execute(CellAt(vm, 0, 1)); // OFFLINE-NAS
+        h.OnSave = () => h.Matrix = new MatrixSnapshot(2, 2,
+        [
+            new MatrixSlot(0, 0, SelfId, "MYPC", true),
+            new MatrixSlot(1, 0, LaptopId, "LAPTOP", false),
+            new MatrixSlot(0, 1, OfflineId, "OFFLINE-NAS", false),
+            new MatrixSlot(1, 1, 0x99u, "NEW-PC", false),
+        ], Revision: 9);
+
+        await vm.SaveCommand.ExecuteAsync(null);
+
+        CellAt(vm, 1, 1).MachineId.ShouldBe(0x99u);
+        CellAt(vm, 0, 1).MachineId.ShouldBe(OfflineId);
+        vm.IsDirty.ShouldBeFalse();
+        vm.HasError.ShouldBeFalse();
+        vm.HasSaveResult.ShouldBeTrue();
+        vm.SaveResultMessage.ShouldContain("接続した PC");
+
+        vm.SelectedPaletteItem = vm.Palette.Single(i => i.IsEmptyEntry);
+        vm.AssignSelectedCommand.Execute(CellAt(vm, 0, 1));
+        h.SaveResult = MatrixSaveResult.From(MatrixSaveOutcome.Saved, 10);
+        await vm.SaveCommand.ExecuteAsync(null);
+        h.Saved!.Revision.ShouldBe(9);
+    }
+
+    [Fact]
+    public async Task Save_Stale_ReloadsTheLatestLayout_AndAsksToPlaceAgain()
+    {
+        await using var h = new Harness { SaveResult = MatrixSaveResult.From(MatrixSaveOutcome.Stale, 20) };
+        var vm = await LoadedAsync(h);
+        vm.AssignSelectedCommand.Execute(CellAt(vm, 0, 1));
+        h.OnSave = () => h.Matrix = new MatrixSnapshot(2, 2,
+            [new MatrixSlot(0, 0, SelfId, "MYPC", true), new MatrixSlot(1, 1, LaptopId, "LAPTOP", false)], Revision: 20);
+
+        await vm.SaveCommand.ExecuteAsync(null);
+
+        vm.HasError.ShouldBeTrue();
+        vm.IsLoadError.ShouldBeFalse();
+        vm.ErrorTitle.ShouldBe("保存できませんでした");
+        vm.ErrorMessage.ShouldContain("もう一度置いて保存");
+        vm.HasSaveResult.ShouldBeFalse();
+        vm.IsDirty.ShouldBeFalse();
+        CellAt(vm, 1, 1).MachineId.ShouldBe(LaptopId);
+        CellAt(vm, 0, 1).MachineId.ShouldBe(0u);
+
+        h.SaveResult = MatrixSaveResult.From(MatrixSaveOutcome.Saved, 21);
+        vm.AssignSelectedCommand.Execute(CellAt(vm, 0, 1));
+        await vm.SaveCommand.ExecuteAsync(null);
+        h.Saved!.Revision.ShouldBe(20);
+        vm.HasError.ShouldBeFalse();
+    }
+
+    [Fact]
+    public async Task Save_Invalid_KeepsTheEditsAndShowsTheServicesReason()
+    {
+        await using var h = new Harness
+        {
+            SaveResult = MatrixSaveResult.From(MatrixSaveOutcome.Invalid, 7, "Slot (0,1) is listed more than once."),
+        };
         var vm = await LoadedAsync(h);
         vm.AssignSelectedCommand.Execute(CellAt(vm, 0, 1));
 
@@ -318,9 +399,30 @@ public class MatrixViewModelTests
         h.SaveCalls.ShouldBe(1);
         vm.HasError.ShouldBeTrue();
         vm.IsLoadError.ShouldBeFalse("再試行 is for loading; the 保存 button repeats a save");
+        vm.ErrorMessage.ShouldContain("Slot (0,1) is listed more than once.");
         vm.IsDirty.ShouldBeTrue();
         vm.HasSaveResult.ShouldBeFalse();
         CellAt(vm, 0, 1).MachineId.ShouldBe(OfflineId);
+    }
+
+    [Theory]
+    [InlineData("WriteFailed", "書き込めませんでした")]
+    [InlineData("SomethingNewer", "SomethingNewer")]
+    public async Task Save_NotStored_KeepsTheEditsAndSaysWhy(string outcome, string shown)
+    {
+        await using var h = new Harness { SaveResult = new MatrixSaveResult(outcome, 7) };
+        var vm = await LoadedAsync(h);
+        vm.AssignSelectedCommand.Execute(CellAt(vm, 0, 1));
+        var loads = h.GetMatrixCalls;
+
+        await vm.SaveCommand.ExecuteAsync(null);
+
+        vm.HasError.ShouldBeTrue();
+        vm.ErrorMessage.ShouldContain(shown);
+        vm.IsDirty.ShouldBeTrue();
+        vm.HasSaveResult.ShouldBeFalse();
+        CellAt(vm, 0, 1).MachineId.ShouldBe(OfflineId);
+        h.GetMatrixCalls.ShouldBe(loads);
     }
 
     // ---- reload and auto refresh versus unsaved edits ----

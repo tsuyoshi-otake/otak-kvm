@@ -17,6 +17,7 @@
 | D5 | 相手側へ移った後、マウスで戻ってこられない | 相手画面上のポインタ位置を追跡しておらず、端への押し付けを検出できなかった | C_EDGE_1, C_OWN_3 |
 | D6 | 死んだ ID へ切り替わると入力が吸い込まれ、持ち主が切断しても戻らない | 切替時の到達性確認が無く、切断時の所有権回収も無かった | C_OWN_1, C_OWN_2 |
 | D7 | （実機では未観測。TLA+ が発見）① 再接続で置き換わった古いセッションの切断通知で、正常な相手から操作が戻る（F3/G2）② 切替と切断の競合で、ローカルに戻ってもカーソルが消えたまま（F6） | D6 修正後の切断ハンドラーが ID だけを見ており、確認と戻しが別ステップだった。カーソルの表示・非表示が遷移ごとの呼び出しで、所有権の書き込みと原子的でなかった | C_OWN_4, C_OWN_5 |
+| D8 | （実機では未観測。監査 #12 で発見）① App の配置を保存すると、編集中に接続したピアの配置が消える ② matrix.json の書き込み途中で落ちると、次の起動で配置が空になり、壊れたファイルも上書きで失われる ③ 同じ ID を 2 マスに置けた | `saveMatrix` が App の配置を改訂番号なしでそのまま上書きしていた。ファイルを直接上書きし、読めないファイルを退避していなかった。`MachineMatrix` と `ReadMatrix` が重複を拒否していなかった | C_MAT_7〜C_MAT_11 |
 
 ## 2. 契約一覧（Forward: 契約 → 実装 → テスト）
 
@@ -46,6 +47,11 @@
 | C_OWN_4 | S | ローカルのカーソルは「`HideCursorWhenRemote` が true かつ持ち主が自マシン以外」のときだけ隠れる。切替と切断による戻りがどの順で確定しても、ローカルに居るのに隠れたままにならない（TLA+ F6） | `MachineSwitcher._switchGate` + `ApplyCursorVisibility`（所有権から表示を導出し、変化したときだけ適用） | `MachineSwitcherAtomicityTests.CursorVisibility_FollowsOwnership`, `HideCursorWhenRemoteOff_NeverTouchesTheCursor`, `SwitchRevertedByRecheck_LeavesCursorVisible`, `ReturnRacingTheHide_LeavesCursorVisibleWhileLocal` |
 | C_OWN_5 | S | 切断による戻りは、確認した持ち主に対してだけ働く。同じ ID の新セッションが生きている場合（TLA+ F3）や、確認中に別の生きたマシンへ切り替わった場合（G2）は、操作を奪わない | `MachineSwitcher.ReturnLocalIfUnreachable`（`_switchGate` 内で確認と戻しを 1 ステップ） | `MachineSwitcherAtomicityTests.ReturnLocalIfUnreachable_SameIdStillLive_KeepsOwner`, `ReturnLocalIfUnreachable_OtherOwnerOrLocalIds_DoNothing`, `SwitchRacingTheLossCheck_IsNotUndoneByIt`, `SessionLossHandlerTests.LateDetachOfReplacedSession_KeepsHealthyOwner` |
 | C_MAT_6 | L | MWB の再接続で古いセッションが後から外れたとき、同名の生きたセッションで配置をやり直す | `SessionLossHandler.OnPeerDetached` | `LiveSessionWithSameName_IsRePlaced`, `LostOrDifferentlyNamedSessions_AreNotRePlaced` |
+| C_MAT_7 | S | matrix.json の書き込みは一時ファイル → フラッシュ → 置き換え。失敗しても元のファイルはバイト単位で残り、一時ファイルも残らない。読めない・不正なファイルは時刻付き `.bak` に写してから空で始める（4002 Operation = Read / Write / Backup） | `MatrixFile.TryWrite`, `MatrixFile.Load` | `MatrixFileTests.Write_FailingHalfway_KeepsThePreviousFile_RemovesTheTemp_AndLogsWrite`, `FirstWrite_Failing_CreatesNoFile`, `Load_UnreadableFile_KeepsATimestampedCopyWithTheSameBytes_AndLogsWhereItIs`, `Load_InvalidLayout_IsBackedUpInsteadOfHalfLoaded`（5 ケース）, `Load_WhenTheCopyFails_LogsBoth_AndStillStartsEmpty`, `MatrixStoreDiagnosticsTests.CorruptMatrixFile_StartsEmpty_KeepsACopy_AndLogsAWarningWithBothPaths` |
+| C_MAT_8 | S/L | App の保存は編集開始時の改訂番号付き。それ以降に接続で置かれたピアは保存後も残す（同名置き換えは編集で動かした先 → 元のマス → 最初の空き → 外して Dropped に数える）。ユーザーが外したピアは外れたまま。知らない改訂番号（0・負・別インスタンス・履歴 32 件より前）は Stale で何も変えない | `MatrixStore.Save`, `KeepPlacedSince` | `MatrixStoreSaveTests.Save_FromTheCurrentRevision_IsStoredAsSent_WithANewRevision`, `Save_FromBeforeAPeerConnected_KeepsThatPeerInItsSlot`, `Save_FromBeforeAReconnect_PutsTheNewIdWhereTheEditMovedTheOldOne`, `Save_FromBeforeAPeerConnected_WhenTheEditUsedItsSlot_TakesTheFirstEmptySlot`, `Save_FromBeforeAPeerConnected_WithNoRoom_DropsItAndSaysSo`, `Save_FromAnOlderRevision_StillRemovesWhatTheUserRemoved`, `Save_FromAnOlderRevision_WithNothingPlacedSince_IsSaved`, `Save_WithoutAKnownRevision_IsStale_AndChangesNothing`, `Save_WithARevisionFromAnotherInstance_IsStale`, `Save_FromBeyondTheHistory_IsStale_ButFromItsOldestEntryMerges` |
+| C_MAT_9 | S+L | 書き込みに失敗した保存はメモリも変えない（WriteFailed）。接続による配置は書き込みに失敗してもメモリに残してセッションを止めず、次の接続で書き直す。書き込み済みで変化が無ければ書き直さない | `MatrixStore.Save`（書いてから反映）, `EnsurePeer` の `_unsaved` | `MatrixStoreSaveTests.Save_WhenTheFileCannotBeWritten_ChangesNothing_SoSavingAgainWorks`, `Placement_WhenTheFileCannotBeWritten_StillPlaces_AndTheNextConnectWritesIt`, `UnchangedPlacement_AfterASuccessfulWrite_DoesNotWriteAgain`, `PeerAttachmentTests.Inbound_UnwritableMatrixFile_KeepsTheSession_AndTheSlotInMemory` |
+| C_MAT_10 | S | 1 台は 1 マスだけ。同じ位置の 2 重指定と同じ ID の 2 マスは、IPC でもファイルでも拒否し、一部だけ取り込まない | `MachineMatrix` コンストラクター, `IpcPayloadReader.ReadMatrix` | `MachineMatrixTests.Constructor_RejectsAMachineInTwoSlots`, `WithSlot_PlacingAMachineASecondTime_Throws_AndEmptyCellsMayRepeat`, `IpcPayloadReaderTests.ReadMatrix_TwoSlotsAtOnePlace_Throws_InsteadOfKeepingTheLast`, `ReadMatrix_OneMachineInTwoSlots_Throws`, `MatrixFileTests.Load_InvalidLayout_IsBackedUpInsteadOfHalfLoaded` |
+| C_MAT_11 | S+L | `saveMatrix` は必ず Saved / Merged / Stale / Invalid / WriteFailed のどれかを返し、4004 に記録する（Invalid・WriteFailed は Warning）。App は Saved で改訂番号を進め、Merged・Stale では読み込み直し、Invalid・WriteFailed・未知の結果では編集を残して理由を出す | `MatrixIpcHandler`, `MatrixSaveResult.ParsedOutcome`, `MatrixViewModel.SaveAsync` | `MatrixIpcHandlerTests.*`（7 メソッド・18 ケース）, `IpcPayloadReaderTests.SaveMatrix_OverTheWire_KeepsTheRevision`, `MatrixViewModelTests.Save_Saved_TheNextSaveStartsFromTheStoredRevision`, `Save_Merged_ShowsWhatTheServiceStored_IncludingAPcThatConnectedMeanwhile`, `Save_Stale_ReloadsTheLatestLayout_AndAsksToPlaceAgain`, `Save_Invalid_KeepsTheEditsAndShowsTheServicesReason`, `Save_NotStored_KeepsTheEditsAndSaysWhy`（2 ケース） |
 | C_EDGE_1 | S+L | 端イベントは「外向きに動き、かつ境界上で止まった」ときだけ出す。内向き・境界沿いでは出さない | `RemotePointerAccumulator.Apply` | `RemotePointerAccumulatorTests.*` |
 
 ## 3. 検出証拠（fail-before / ミューテーション）
@@ -120,6 +126,46 @@
 | M30b | L | `ReturnLocalIfUnreachable` を呼ばない | KILLED | `OwnerDropping_ReturnsControlToThisMachine`, `DetachedPeerId_IsWhatTheReturnChecks` | C_OWN_2 |
 
 M30・M30c の再試験は、どちらもアサーション失敗による検出（コンパイル失敗ではない）。テストを追加した本体ツリーでは 400/400 が成功した。
+
+#### #12 matrix 保存（2026-10-12、作業ツリー上）
+
+- 作業ツリーに 1 件ずつ注入し、該当プロジェクトをビルドして matrix 関連テスト（Core 13 件、Service 95 件、App 26 件）を流し、元に戻した。
+- 28 件すべて KILLED。コンパイルエラー 0。どれもアサーション失敗による検出。
+- 当初の 1 件（改訂番号の読み取り）は注入先の文字列が合わず適用されなかったため、2 件（R1・R2）に分けて入れ直した。
+- 上の累計スコアには含めない（ツリーも選び方も違うため）。
+
+| ID | 種別 | 注入した欠陥 | 検出したテスト（代表） | 契約 |
+|---|---|---|---|---|
+| X1 | S | `MachineMatrix` が同じ ID の 2 マスを受け入れる | `Constructor_RejectsAMachineInTwoSlots`, `WithSlot_PlacingAMachineASecondTime_Throws_AndEmptyCellsMayRepeat` | C_MAT_10 |
+| X2 | S | 改訂番号を見ず、常に送られたとおり保存する | 11 件（`Save_FromBeforeAPeerConnected_KeepsThatPeerInItsSlot`, `Save_WithoutARevision_IsStale_AndChangesNothing` ほか） | C_MAT_8 |
+| X3 | S | 書く前にメモリへ反映する | `Save_WhenTheFileCannotBeWritten_ChangesNothing_SoSavingAgainWorks`, `Save_WhenTheFileCannotBeWritten_IsWriteFailed_AndLoggedAsAWarning` | C_MAT_9 |
+| X4 | S | 再接続による置き換えを、編集で動かした先に置かない | `Save_FromBeforeAReconnect_PutsTheNewIdWhereTheEditMovedTheOldOne` | C_MAT_8 |
+| X5 | S | 編集で空いた元のマスに戻さない | `Save_FromAnOlderRevision_StillRemovesWhatTheUserRemoved` | C_MAT_8 |
+| X6 | S | 最初の空きマスを使わない | `Save_FromBeforeAPeerConnected_WhenTheEditUsedItsSlot_TakesTheFirstEmptySlot` | C_MAT_8 |
+| X7 | S | ユーザーが外したピアも戻す（元の配置にいた ID を除かない） | `Save_FromAnOlderRevision_StillRemovesWhatTheUserRemoved`, `Save_FromBeyondTheHistory_IsStale_ButFromItsOldestEntryMerges` | C_MAT_8 |
+| X8 | O | 外しただけ（Kept 0、Dropped 1）なら Merged にしない | `Save_FromBeforeAPeerConnected_WithNoRoom_DropsItAndSaysSo` | C_MAT_8 |
+| X9 | S | 書けなかった配置を次の接続で書き直さない | `Placement_WhenTheFileCannotBeWritten_StillPlaces_AndTheNextConnectWritesIt`, `Inbound_UnwritableMatrixFile_KeepsTheSession_AndTheSlotInMemory` | C_MAT_9 |
+| X10 | S | 変わらない配置を毎回書き直す | `UnchangedPlacement_AfterASuccessfulWrite_DoesNotWriteAgain` | C_MAT_9 |
+| X11 | S | 履歴を 1 件多く残す | `Save_FromBeyondTheHistory_IsStale_ButFromItsOldestEntryMerges` | C_MAT_8 |
+| X12 | S | 一時ファイルを使わず元のファイルに直接書く | `Write_FailingHalfway_KeepsThePreviousFile_RemovesTheTemp_AndLogsWrite` | C_MAT_7 |
+| X13 | S | 読めないファイルを `.bak` に写さない | 8 件（`Load_UnreadableFile_KeepsATimestampedCopyWithTheSameBytes_AndLogsWhereItIs`, `Load_InvalidLayout_IsBackedUpInsteadOfHalfLoaded` ほか） | C_MAT_7 |
+| X14 | S | 失敗した書き込みの一時ファイルを消さない | `Write_FailingHalfway_KeepsThePreviousFile_RemovesTheTemp_AndLogsWrite` | C_MAT_7 |
+| X15 | S | ファイルの同じ位置の 2 重指定を受け入れる | `Load_InvalidLayout_IsBackedUpInsteadOfHalfLoaded` | C_MAT_10 |
+| X16 | S | IPC の同じ位置の 2 重指定を受け入れる（後の方を採用） | `ReadMatrix_TwoSlotsAtOnePlace_Throws_InsteadOfKeepingTheLast`, `Save_MalformedLayout_IsInvalid_WithTheReason_AndChangesNothing` | C_MAT_10 |
+| R1 | S | 送られた改訂番号を常に 0 として読む | `SaveMatrix_OverTheWire_KeepsTheRevision`, `Save_FromTheRevisionItRead_IsSaved_AndLogged` ほか 2 件 | C_MAT_11 |
+| R2 | S | JSON の null の改訂番号を 0 として扱わない | `ReadMatrixRevision_Missing_IsZero`（null のケース） | C_MAT_11 |
+| X17 | O | WriteFailed を Information で記録する | `Save_WhenTheFileCannotBeWritten_IsWriteFailed_AndLoggedAsAWarning` | C_MAT_11 |
+| X18 | O | Invalid に理由を入れない | `Save_MalformedLayout_IsInvalid_WithTheReason_AndChangesNothing`（7 ケース） | C_MAT_11 |
+| X19 | S | `ArgumentException` を Invalid として返さない（RPC エラーになる） | `Save_MalformedLayout_IsInvalid_WithTheReason_AndChangesNothing`, `Save_WithoutParameters_IsInvalid` | C_MAT_11 |
+| X20 | S | 結果名を大文字小文字を無視して読む | `Outcome_IsReadByExactName_AndAnUnknownOneIsNotTakenForAnother` | C_MAT_11 |
+| A1 | L | Merged の後に読み込み直さない | `Save_Merged_ShowsWhatTheServiceStored_IncludingAPcThatConnectedMeanwhile` | C_MAT_11 |
+| A2 | O | Stale の後に、置き直すよう伝えない | `Save_Stale_ReloadsTheLatestLayout_AndAsksToPlaceAgain` | C_MAT_11 |
+| A3 | L | Stale の後に読み込み直さない | `Save_Stale_ReloadsTheLatestLayout_AndAsksToPlaceAgain` | C_MAT_11 |
+| A4 | S | App が改訂番号 0 を送る | 4 件（`Save_Saved_TheNextSaveStartsFromTheStoredRevision` ほか） | C_MAT_11 |
+| A5 | L | Saved の後に改訂番号を進めない | `Save_Saved_TheNextSaveStartsFromTheStoredRevision` | C_MAT_11 |
+| A6 | S | 読み込んだ改訂番号を覚えない | 3 件（`Save_Merged_ShowsWhatTheServiceStored_IncludingAPcThatConnectedMeanwhile` ほか） | C_MAT_11 |
+
+`Flush(true)` だけを外す欠陥は、テストでは観測できない（電源断を模擬しない）ため注入していない。X12 は一時ファイルとフラッシュをまとめて外したもの。
 
 #### 累計スコア
 
@@ -253,5 +299,8 @@ M3 は第 2 ラウンドの結果（KILLED）で 1 回だけ数える。第 1 �
 | テストの一時ファイル | `PairingFlowTests` は `%TEMP%\pair-server-*.json` / `pair-client-*.json` を削除しない（1 日の実行で 64 個。2026-10-08 に削除済み） | 未対応 |
 | Debug ログ量 | 既定で diag sink は Debug。長時間運用時の量は未測定（ローテーション 20 MB × 7） | 未測定 |
 | G3 置き換え中の `HasPeer` | 同じ ID のセッション置き換えでは `RemovePeer` と `AddPeer` の間に一瞬 ID が未登録になり、同時に走った切替が拒否・巻き戻されうる（安全側に倒れる UX 上の跳ね返り） | 未対応・未モデル化 |
-| マトリクス保存中の端越え | リモート端の判定は `_switchGate` 内でマトリクスを読む。`MatrixStore.Current` はファイル書き込み中と同じロックを取るため、ピア接続でマトリクスを保存している間、端越えがファイル書き込み 1 回分待たされうる | 未測定 |
+| マトリクス保存中の端越え | リモート端の判定は `_switchGate` 内でマトリクスを読む。`MatrixStore.Current` はファイル書き込み中と同じロックを取るため、ピア接続や App の保存でマトリクスを書いている間、端越えがファイル書き込み 1 回分待たされうる。#12 以降の書き込みはディスクへのフラッシュ（`Flush(true)`）を含むので、待ち時間は以前より長くなりうる | 未測定 |
+| `saveMatrix` の大きさ | 幅・高さに上限が無い。極端に大きな配置を送ると、空きマスの探索（`TryFindEmpty`）とファイルが大きくなる。呼べるのはパイプに接続できる INTERACTIVE ユーザーだけ | 未対応 |
+| matrix.json の `.bak` | 読めないファイルの写しは時刻付きで残し、自動では消さない。壊れたファイルが繰り返し見つかると増える（1 個は数 KB） | 未対応 |
+| App と Service の版の食い違い | `saveMatrix` の返り値は #12 で bool から結果レコードに変わった。同じ MSI で配るため通常は一致するが、古い App と新しい Service を組み合わせると App は保存結果を読めない | 設計上の前提（同梱） |
 | 切断ハンドラーの例外 | `BridgeService` はハンドラーの例外をログ（`PeerDetachedHandlerFailed`）に記録して握りつぶす。`ReturnLocalIfUnreachable` が例外を投げた場合、所有権は死んだ ID に残る（モデルは例外を仮定していない） | 未検証（ログで検出可能） |

@@ -1,52 +1,80 @@
 using System.Collections.Immutable;
-using System.Text.Json;
 using Microsoft.Extensions.Logging;
 using OtakKvm.Core;
-using OtakKvm.Core.Diagnostics;
+using OtakKvm.Ipc;
 
 namespace OtakKvm.Service;
 
 /// <summary>
 /// File-backed machine matrix. Persisted as JSON at
-/// <c>%ProgramData%\otak-kvm\matrix.json</c>. Updated in-place when the
-/// user edits the layout from the App; the Service reads it on
-/// construction and whenever the UI triggers a save (hot-reload).
+/// <c>%ProgramData%\otak-kvm\matrix.json</c> through <see cref="MatrixFile"/>.
+/// Updated when the user saves the layout from the App and when a peer
+/// connects (<see cref="EnsurePeer"/>).
 /// </summary>
 /// <remarks>
-/// Each slot also remembers the display name of the machine that last
+/// <para>Each slot also remembers the display name of the machine that last
 /// occupied it. MWB peers present a different MachineId on every
 /// handshake, so <see cref="EnsurePeer"/> keys auto-placement on that name;
-/// keying on the id alone fills the matrix with unreachable ghosts.
+/// keying on the id alone fills the matrix with unreachable ghosts.</para>
+/// <para>Every change gets a new <see cref="MatrixRevision.Revision"/>. The
+/// App sends back the revision its edit started from, and a save from an
+/// older revision keeps the peers placed in between (<see cref="Save"/>,
+/// #12).</para>
 /// </remarks>
 public sealed class MatrixStore
 {
-    public string FilePath { get; }
+    /// <summary>How many earlier layouts a save from an older revision can still be merged against.</summary>
+    internal const int HistoryDepth = 32;
 
-    private readonly ILogger? _logger;
+    private readonly MatrixFile _file;
     private readonly object _gate = new();
-    private MachineMatrix _current;
-    private ImmutableDictionary<MachineId, string> _names = ImmutableDictionary<MachineId, string>.Empty;
 
-    private static readonly JsonSerializerOptions SerializerOptions = new()
-    {
-        WriteIndented = true,
-    };
+    // Layouts by revision, oldest first; the last one is _current.
+    private readonly Queue<MatrixRevision> _history = new();
+    private MachineMatrix _current;
+    private ImmutableDictionary<MachineId, string> _names;
+    private long _revision;
+
+    // The last write failed, so the file is behind _current.
+    private bool _unsaved;
 
     public MatrixStore(string? pathOverride = null, ILogger<MatrixStore>? logger = null)
+        : this(pathOverride, logger, TimeProvider.System, openTemp: null)
+    {
+    }
+
+    /// <param name="openTemp">See <see cref="MatrixFile"/>; tests make writes fail with it.</param>
+    internal MatrixStore(string? pathOverride, ILogger? logger, TimeProvider time, Func<string, Stream>? openTemp)
     {
         var root = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
             "otak-kvm");
         Directory.CreateDirectory(root);
-        _logger = logger;
-        FilePath = pathOverride ?? Path.Combine(root, "matrix.json");
-        _current = Load(out var names) ?? MachineMatrix.Empty(4, 4);
-        _names = names;
+        _file = new MatrixFile(pathOverride ?? Path.Combine(root, "matrix.json"), logger, time, openTemp);
+        var stored = _file.Load();
+        _current = stored?.Matrix ?? MachineMatrix.Empty(4, 4);
+        _names = stored?.Names ?? ImmutableDictionary<MachineId, string>.Empty;
+
+        // A random start, so a revision the App got from an earlier process
+        // is never taken for one of this process's layouts.
+        _revision = Random.Shared.NextInt64(1, long.MaxValue / 2);
+        _history.Enqueue(new MatrixRevision(_current, _revision));
     }
+
+    public string FilePath => _file.FilePath;
 
     public MachineMatrix Current
     {
         get { lock (_gate) { return _current; } }
+    }
+
+    /// <summary>The current layout and its revision, read together.</summary>
+    public MatrixRevision Snapshot()
+    {
+        lock (_gate)
+        {
+            return new MatrixRevision(_current, _revision);
+        }
     }
 
     /// <summary>Last known display name of a machine placed in the matrix.</summary>
@@ -59,17 +87,120 @@ public sealed class MatrixStore
     }
 
     /// <summary>
-    /// Replace the layout (user edit from the App). Names are kept for the
-    /// machines that remain in the new layout.
+    /// Replace the layout with a user edit from the App. Names are kept for
+    /// the machines that remain in the stored layout.
     /// </summary>
-    public void Save(MachineMatrix matrix)
+    /// <param name="layout">The edited layout.</param>
+    /// <param name="baseRevision">The revision the edit started from.</param>
+    /// <returns>
+    /// <list type="bullet">
+    /// <item><description><see cref="MatrixSaveOutcome.Saved"/>: the base is
+    /// the current revision; stored as sent.</description></item>
+    /// <item><description><see cref="MatrixSaveOutcome.Merged"/>: the base is
+    /// an older revision still in the history, and peers were placed since
+    /// then that the edit does not have. Stored with them (see
+    /// <see cref="KeepPlacedSince"/>); with nothing to keep it is
+    /// <see cref="MatrixSaveOutcome.Saved"/>.</description></item>
+    /// <item><description><see cref="MatrixSaveOutcome.Stale"/>: the base is
+    /// unknown (0, from an earlier process, or older than
+    /// <see cref="HistoryDepth"/> changes). Nothing changes.</description></item>
+    /// <item><description><see cref="MatrixSaveOutcome.WriteFailed"/>: the
+    /// file could not be written. Nothing changes, in memory either, so the
+    /// user can simply save again.</description></item>
+    /// </list>
+    /// </returns>
+    public MatrixSave Save(MachineMatrix layout, long baseRevision)
     {
-        ArgumentNullException.ThrowIfNull(matrix);
+        ArgumentNullException.ThrowIfNull(layout);
         lock (_gate)
         {
-            var present = matrix.Slots.Values.ToHashSet();
-            Commit(matrix, _names.Where(kvp => present.Contains(kvp.Key)).ToImmutableDictionary());
+            var stored = layout;
+            var kept = 0;
+            var dropped = 0;
+            if (baseRevision != _revision)
+            {
+                var origin = _history.FirstOrDefault(h => h.Revision == baseRevision);
+                if (baseRevision == 0 || origin is null)
+                {
+                    return new MatrixSave(MatrixSaveOutcome.Stale, _revision, 0, 0);
+                }
+
+                stored = KeepPlacedSince(origin.Matrix, layout, _current, out kept, out dropped);
+            }
+
+            var present = stored.Slots.Values.ToHashSet();
+            var names = _names.Where(kvp => present.Contains(kvp.Key)).ToImmutableDictionary();
+            if (!_file.TryWrite(stored, names))
+            {
+                return new MatrixSave(MatrixSaveOutcome.WriteFailed, _revision, 0, 0);
+            }
+
+            _unsaved = false;
+            Apply(stored, names);
+            var outcome = kept > 0 || dropped > 0 ? MatrixSaveOutcome.Merged : MatrixSaveOutcome.Saved;
+            return new MatrixSave(outcome, _revision, kept, dropped);
         }
+    }
+
+    /// <summary>
+    /// The edit (<paramref name="saved"/>) wins, plus every machine placed
+    /// since <paramref name="origin"/> (in <paramref name="current"/>, not in
+    /// <paramref name="origin"/>) that the edit does not have. The user could
+    /// not have seen those, so leaving them out is not a removal. Each one,
+    /// in reading order of its current slot:
+    /// <list type="number">
+    /// <item><description>took its slot over from a machine that is gone
+    /// now (a reconnect under a new id, a reused ghost slot) → goes where the
+    /// edit put that machine;</description></item>
+    /// <item><description>otherwise → its current slot, when the edit left
+    /// it empty;</description></item>
+    /// <item><description>otherwise → the first empty slot in reading
+    /// order;</description></item>
+    /// <item><description>otherwise it is dropped (counted); it is placed
+    /// again when it next connects.</description></item>
+    /// </list>
+    /// Machines in <paramref name="origin"/> that the edit removed stay removed.
+    /// </summary>
+    private static MachineMatrix KeepPlacedSince(
+        MachineMatrix origin, MachineMatrix saved, MachineMatrix current, out int kept, out int dropped)
+    {
+        kept = 0;
+        dropped = 0;
+        var result = saved;
+        var originIds = origin.Slots.Values.ToHashSet();
+        var currentIds = current.Slots.Values.ToHashSet();
+        foreach (var ((x, y), id) in current.Slots.OrderBy(kvp => kvp.Key.Y).ThenBy(kvp => kvp.Key.X))
+        {
+            if (originIds.Contains(id) || TryFindSlot(result, id, out _))
+            {
+                continue;
+            }
+
+            var previous = origin.At(x, y);
+            if (previous != MachineId.None
+                && !currentIds.Contains(previous)
+                && TryFindSlot(result, previous, out var moved))
+            {
+                result = result.WithSlot(moved.X, moved.Y, id);
+            }
+            else if (x < result.Width && y < result.Height && result.At(x, y) == MachineId.None)
+            {
+                result = result.WithSlot(x, y, id);
+            }
+            else if (TryFindEmpty(result, out var empty))
+            {
+                result = result.WithSlot(empty.X, empty.Y, id);
+            }
+            else
+            {
+                dropped++;
+                continue;
+            }
+
+            kept++;
+        }
+
+        return result;
     }
 
     /// <summary>
@@ -180,83 +311,69 @@ public sealed class MatrixStore
         return false;
     }
 
+    private static bool TryFindEmpty(MachineMatrix matrix, out (int X, int Y) slot)
+    {
+        for (var y = 0; y < matrix.Height; y++)
+        {
+            for (var x = 0; x < matrix.Width; x++)
+            {
+                if (matrix.At(x, y) == MachineId.None)
+                {
+                    slot = (x, y);
+                    return true;
+                }
+            }
+        }
+
+        slot = default;
+        return false;
+    }
+
+    // An unchanged placement still writes when the last write failed, so the
+    // file catches up on the next connect.
     private void CommitIfChanged(MachineMatrix matrix, ImmutableDictionary<MachineId, string> names)
     {
         if (!ReferenceEquals(matrix, _current) || !ReferenceEquals(names, _names))
         {
             Commit(matrix, names);
         }
+        else if (_unsaved)
+        {
+            _unsaved = !_file.TryWrite(_current, _names);
+        }
     }
 
-    // Caller holds _gate. Writing under the lock keeps the file in step with
-    // _current when a UI save and a peer connect race.
+    // Caller holds _gate. Memory first: the session must route by its slot
+    // even when the file cannot be written (#7). The write failure is
+    // logged by MatrixFile and retried with the next placement.
     private void Commit(MachineMatrix matrix, ImmutableDictionary<MachineId, string> names)
+    {
+        Apply(matrix, names);
+        _unsaved = !_file.TryWrite(matrix, names);
+    }
+
+    private void Apply(MachineMatrix matrix, ImmutableDictionary<MachineId, string> names)
     {
         _current = matrix;
         _names = names;
-        var dto = new MatrixDto(
-            matrix.Width,
-            matrix.Height,
-            [.. matrix.Slots.Select(kvp => new SlotDto(
-                kvp.Key.X,
-                kvp.Key.Y,
-                kvp.Value.Value,
-                names.TryGetValue(kvp.Value, out var name) ? name : null))]);
-        File.WriteAllText(FilePath, JsonSerializer.Serialize(dto, SerializerOptions));
-    }
-
-    private MachineMatrix? Load(out ImmutableDictionary<MachineId, string> names)
-    {
-        names = ImmutableDictionary<MachineId, string>.Empty;
-        if (!File.Exists(FilePath))
+        _revision++;
+        _history.Enqueue(new MatrixRevision(matrix, _revision));
+        while (_history.Count > HistoryDepth)
         {
-            return null;
-        }
-
-        try
-        {
-            using var stream = File.OpenRead(FilePath);
-            var dto = JsonSerializer.Deserialize<MatrixDto>(stream, SerializerOptions);
-            if (dto is null)
-            {
-                return null;
-            }
-
-            var builder = ImmutableDictionary.CreateBuilder<(int, int), MachineId>();
-            var nameBuilder = ImmutableDictionary.CreateBuilder<MachineId, string>();
-            foreach (var s in dto.Slots)
-            {
-                var id = new MachineId(s.MachineId);
-                builder[(s.X, s.Y)] = id;
-                if (!string.IsNullOrWhiteSpace(s.Name))
-                {
-                    nameBuilder[id] = s.Name;
-                }
-            }
-
-            var matrix = new MachineMatrix(dto.Width, dto.Height, builder.ToImmutable());
-            names = nameBuilder.ToImmutable();
-            return matrix;
-        }
-        catch (Exception ex)
-        {
-            // An unreadable file means an empty layout until the next save
-            // overwrites it; say so instead of failing silently.
-            _logger?.LogWarning(
-                KvmLogEvents.MatrixFailed,
-                ex,
-                "Matrix file {Path} could not be read; starting with an empty layout",
-                FilePath);
-            return null;
+            _history.Dequeue();
         }
     }
-
-    private sealed record MatrixDto(int Width, int Height, IReadOnlyList<SlotDto> Slots);
-
-    // Name is optional so matrix.json files written before names were
-    // persisted still load.
-    private sealed record SlotDto(int X, int Y, uint MachineId, string? Name = null);
 }
+
+/// <summary>A layout and the revision that identifies it.</summary>
+public sealed record MatrixRevision(MachineMatrix Matrix, long Revision);
+
+/// <summary>Result of <see cref="MatrixStore.Save"/>.</summary>
+/// <param name="Outcome">What happened; see <see cref="MatrixStore.Save"/>.</param>
+/// <param name="Revision">The stored layout's revision, or the current one when nothing was stored.</param>
+/// <param name="Kept">Peers placed since the edit's revision that were added to it.</param>
+/// <param name="Dropped">Peers placed since the edit's revision that did not fit.</param>
+public readonly record struct MatrixSave(MatrixSaveOutcome Outcome, long Revision, int Kept, int Dropped);
 
 /// <summary>Outcome of <see cref="MatrixStore.EnsurePeer"/>.</summary>
 public enum PeerPlacementKind

@@ -257,10 +257,12 @@ public sealed class OtakKvmServiceClient : IAsyncDisposable
 
     /// <summary>
     /// Replace the layout. Width/Height + Slots determine cell contents.
-    /// Slots not present are treated as empty.
+    /// Slots not present are treated as empty. Send the
+    /// <see cref="MatrixSnapshot.Revision"/> of the layout the edit started
+    /// from; see <see cref="MatrixSaveOutcome"/> for what can come back.
     /// </summary>
-    public Task<bool> SaveMatrixAsync(MatrixSnapshot layout, CancellationToken ct = default) =>
-        CallAsync<bool>("saveMatrix", new { layout }, ct);
+    public Task<MatrixSaveResult> SaveMatrixAsync(MatrixSnapshot layout, CancellationToken ct = default) =>
+        CallAsync<MatrixSaveResult>("saveMatrix", new { layout }, ct);
 
     /// <summary>
     /// Move the input to <paramref name="machineId"/> (0 = the Service's own

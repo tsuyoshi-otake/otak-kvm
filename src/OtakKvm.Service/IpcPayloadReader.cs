@@ -135,8 +135,10 @@ public static class IpcPayloadReader
     /// Matrix layout (the <c>layout</c> member of <c>saveMatrix</c>) →
     /// <see cref="MachineMatrix"/>. Width, Height and each slot's X, Y and
     /// MachineId are required; a missing one throws
-    /// <see cref="KeyNotFoundException"/>, which the IPC server returns to
-    /// the caller as an error. A missing Slots member means an empty layout.
+    /// <see cref="KeyNotFoundException"/>. Two slots at the same place, a
+    /// machine in two slots or a slot outside the size throw
+    /// <see cref="ArgumentException"/> (#12). A missing Slots member means an
+    /// empty layout.
     /// </summary>
     public static MachineMatrix ReadMatrix(JsonElement layout)
     {
@@ -150,12 +152,28 @@ public static class IpcPayloadReader
                 var x = GetRequired(s, nameof(MatrixSlot.X)).GetInt32();
                 var y = GetRequired(s, nameof(MatrixSlot.Y)).GetInt32();
                 var id = GetRequired(s, nameof(MatrixSlot.MachineId)).GetUInt32();
+                if (builder.ContainsKey((x, y)))
+                {
+                    throw new ArgumentException($"Slot ({x},{y}) is listed more than once.");
+                }
+
                 builder[(x, y)] = new MachineId(id);
             }
         }
 
         return new MachineMatrix(width, height, builder.ToImmutable());
     }
+
+    /// <summary>
+    /// The revision a <c>saveMatrix</c> layout was edited from
+    /// (<see cref="MatrixSnapshot.Revision"/>); 0 when the member is missing,
+    /// which <see cref="MatrixStore.Save"/> treats as unknown.
+    /// </summary>
+    public static long ReadMatrixRevision(JsonElement layout) =>
+        TryGetMember(layout, nameof(MatrixSnapshot.Revision), out var revision)
+            && revision.ValueKind != JsonValueKind.Null
+            ? revision.GetInt64()
+            : 0;
 
     /// <summary>
     /// A code member: a sent code is validated and used; none sent keeps the

@@ -256,8 +256,9 @@ The Exception property, when listed, is the top-level `Exception` string.
 | Id | Name | Level | Meaning | Properties |
 |---|---|---|---|---|
 | 4001 | MatrixPlacement | Debug for Ignored and AlreadyPresent, Information for placements, Warning for NoRoom | A peer was placed in (or found in) the matrix. | PeerId, Name, Placement (placement kind name), SlotX, SlotY (-1 when not placed), Replaced (previous occupant, 0x00000000 when none) |
-| 4002 | MatrixFailed | Warning | The stored matrix file could not be read, so the service starts with an empty layout. | Path, Exception |
-| 4003 | MatrixPlacementFailed | Warning | Placing a session in the matrix threw (for example matrix.json could not be written). The session stays connected and routes input; placement runs again when it next connects. | PeerId, Name, Exception |
+| 4002 | MatrixFailed | Warning | matrix.json could not be used. Read: it is unreadable or not a valid layout (bad JSON, two slots at one place, a machine in two slots, a slot outside the size); a copy was kept as Backup and the layout starts empty. Write: the previous file is unchanged; a save from the App reports WriteFailed, a placement keeps the slot in memory and the next placement writes again. Backup: the copy of an unreadable file failed (then Read follows with Backup empty). | Path, Operation (Read, Write, Backup), Backup (`matrix.json.<UTC yyyyMMdd-HHmmss>.bak`, Read only), Exception |
+| 4003 | MatrixPlacementFailed | Warning | Placing a session in the matrix threw. The session stays connected and routes input; placement runs again when it next connects. A file that cannot be written is 4002, not this. | PeerId, Name, Exception |
+| 4004 | MatrixSaved | Information for Saved, Merged and Stale, Warning for Invalid and WriteFailed | The App saved the layout. Merged: peers connected while the user edited and were kept (Kept) or did not fit (Dropped). Stale: the edit started from a layout this process does not know (a restart, more than 32 changes since, or an App without revisions); nothing was stored and the App reloads. | Outcome, Width, Height, SlotCount, BaseRevision (the revision the edit started from, 0 when unknown), Revision (stored, or current when nothing was stored), Kept, Dropped, Exception (Invalid) |
 
 ### 5xxx IPC
 
@@ -378,6 +379,7 @@ script for a full day.)
 | Switching does nothing | 3002 Reason: NoLiveSession (session is down), EasyMouseBlocked, NoNeighbour (no machine on that edge), NoMatrixSlot |
 | Input arrives twice on a remote machine | 9004 and the two 1001 lines (Direction, Endpoint) |
 | A peer connects but never gets input | 1007 (the bridge rejected the session; Outcome Redial means the reconnector dials again), 4003 (no matrix slot was saved) |
+| A saved layout is not what the App showed, or the layout came back empty | 4004 Outcome (Merged: peers that connected during the edit were added; Stale / Invalid / WriteFailed: nothing was stored), 4002 Operation Read with Backup (the old file is kept there) or Write |
 | A peer cannot connect to this machine | 1033 Reason for its address (SubnetPolicy, UnknownScheme, HandshakeTimeout); no 1033 or 1034 at all means the connection never reached the listener (firewall, port, address) |
 | A peer keeps reconnecting | 1015 Error text, 1016 DelayMs, 1021 / 1022 for the previous session; during a long outage one 1035 every 10 minutes (set `MinimumLevel` to `Verbose` to see every round) |
 | A configured PC never connects (tray icon red) | 9001 `Links[]` of that Target: Phase, Error and Since say what fails and since when; then that host's 1015 lines for the exact text. A listener that did not start is a 1xxx / service Error line at start (the tray names the port) |

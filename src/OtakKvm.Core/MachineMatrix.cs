@@ -7,6 +7,10 @@ namespace OtakKvm.Core;
 /// machines on a 2x2 layout; otak-kvm native allows larger grids and reduces
 /// to a 2x2 view when projecting for a legacy peer.
 /// </summary>
+/// <remarks>
+/// A machine holds at most one slot: with the same id in two slots its
+/// neighbours would depend on dictionary order (#12).
+/// </remarks>
 public sealed record MachineMatrix
 {
     public int Width { get; }
@@ -29,11 +33,17 @@ public sealed record MachineMatrix
 
         ArgumentNullException.ThrowIfNull(slots);
 
-        foreach (var ((x, y), _) in slots)
+        var placed = new HashSet<MachineId>();
+        foreach (var ((x, y), id) in slots)
         {
             if (x < 0 || x >= width || y < 0 || y >= height)
             {
                 throw new ArgumentException($"Slot ({x},{y}) is outside {width}x{height} matrix.", nameof(slots));
+            }
+
+            if (id != MachineId.None && !placed.Add(id))
+            {
+                throw new ArgumentException($"Machine {id} is in more than one slot.", nameof(slots));
             }
         }
 

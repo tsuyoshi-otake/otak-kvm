@@ -28,7 +28,7 @@ public sealed class MatrixStoreDiagnosticsTests : IDisposable
     }
 
     [Fact]
-    public void CorruptMatrixFile_StartsEmptyAndLogsAWarningWithThePath()
+    public void CorruptMatrixFile_StartsEmpty_KeepsACopy_AndLogsAWarningWithBothPaths()
     {
         File.WriteAllText(_path, "{ this is not json");
         var log = new DiagnosticLogCapture<MatrixStore>();
@@ -39,6 +39,8 @@ public sealed class MatrixStoreDiagnosticsTests : IDisposable
         var warning = log.WithId(KvmLogEvents.MatrixFailed.Id).ShouldHaveSingleItem();
         warning.Level.ShouldBe(LogLevel.Warning);
         warning.Prop<string>("Path").ShouldBe(_path);
+        warning.Prop<string>("Operation").ShouldBe("Read");
+        File.ReadAllText(warning.Prop<string>("Backup")).ShouldBe("{ this is not json");
         warning.Exception.ShouldNotBeNull();
     }
 

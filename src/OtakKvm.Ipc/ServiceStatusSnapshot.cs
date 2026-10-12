@@ -1,3 +1,4 @@
+using System.Text.Json.Serialization;
 using OtakKvm.Core.Diagnostics;
 
 namespace OtakKvm.Ipc;
@@ -168,9 +169,60 @@ public sealed record JoinResult(
 /// Slot list is serializer-friendly: ordered list of (X, Y, MachineId,
 /// DisplayName). Empty cells are not included.
 /// </summary>
+/// <param name="Revision">
+/// Identifies this layout. <c>saveMatrix</c> sends back the revision the
+/// edit started from, so the Service can keep peers it placed meanwhile
+/// (#12). 0 = unknown (a Service or App from before revisions).
+/// </param>
 public sealed record MatrixSnapshot(
     int Width,
     int Height,
-    IReadOnlyList<MatrixSlot> Slots);
+    IReadOnlyList<MatrixSlot> Slots,
+    long Revision = 0);
 
 public sealed record MatrixSlot(int X, int Y, uint MachineId, string DisplayName, bool IsSelf);
+
+/// <summary>What <c>saveMatrix</c> did with a layout.</summary>
+public enum MatrixSaveOutcome
+{
+    /// <summary>Stored as sent.</summary>
+    Saved,
+
+    /// <summary>
+    /// Stored, plus the peers the Service placed after the edit's revision
+    /// that the layout did not have. Reload to see what was stored.
+    /// </summary>
+    Merged,
+
+    /// <summary>
+    /// Not stored: the edit's revision is unknown to the Service (too old,
+    /// from before a restart, or 0). Reload and edit again.
+    /// </summary>
+    Stale,
+
+    /// <summary>Not stored: the layout is malformed (for example a machine in two slots).</summary>
+    Invalid,
+
+    /// <summary>Not stored: matrix.json could not be written. Nothing changed.</summary>
+    WriteFailed,
+}
+
+/// <summary>
+/// Returned by <c>saveMatrix</c>. <see cref="Outcome"/> is a
+/// <see cref="MatrixSaveOutcome"/> name; a reader treats a name it does not
+/// know as not stored.
+/// </summary>
+/// <param name="Revision">The stored layout's revision, or the current one when nothing was stored.</param>
+/// <param name="Detail">Why a layout was not stored, for the UI.</param>
+public sealed record MatrixSaveResult(string Outcome, long Revision, string? Detail = null)
+{
+    public static MatrixSaveResult From(MatrixSaveOutcome outcome, long revision, string? detail = null) =>
+        new(outcome.ToString(), revision, detail);
+
+    /// <summary>The outcome, or <see langword="null"/> for a name this build does not know (exact names only, never numbers).</summary>
+    [JsonIgnore]
+    public MatrixSaveOutcome? ParsedOutcome =>
+        Enum.GetNames<MatrixSaveOutcome>().Contains(Outcome, StringComparer.Ordinal)
+            ? Enum.Parse<MatrixSaveOutcome>(Outcome)
+            : null;
+}

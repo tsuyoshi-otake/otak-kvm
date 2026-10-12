@@ -208,11 +208,14 @@ public static class KvmLogEvents
     /// <summary>Debug for Ignored and AlreadyPresent, Information for placements, Warning for NoRoom. A peer was placed in (or found in) the matrix. PeerId, Name, Placement (PeerPlacementKind name), SlotX, SlotY (-1 when not placed), Replaced (previous occupant, 0x00000000 when none).</summary>
     public static readonly EventId MatrixPlacement = new(4001, nameof(MatrixPlacement));
 
-    /// <summary>Warning. The stored matrix file could not be read, so the service starts with an empty layout. Path, Exception.</summary>
+    /// <summary>Warning. matrix.json could not be used. Operation Read: unreadable or not a valid layout; a copy was kept as Backup (null when the copy failed too) and the layout starts empty. Operation Write: the previous file is unchanged (the layout in memory still applies; the next placement writes again). Operation Backup: the copy of an unreadable file failed. Path, Operation (Read | Write | Backup), Backup, Exception.</summary>
     public static readonly EventId MatrixFailed = new(4002, nameof(MatrixFailed));
 
-    /// <summary>Warning. Placing a session in the matrix threw (for example matrix.json could not be written). The session stays connected and routes input; placement runs again when it next connects. PeerId, Name, Exception.</summary>
+    /// <summary>Warning. Placing a session in the matrix threw. The session stays connected and routes input; placement runs again when it next connects. PeerId, Name, Exception.</summary>
     public static readonly EventId MatrixPlacementFailed = new(4003, nameof(MatrixPlacementFailed));
+
+    /// <summary>Information for Saved, Merged and Stale, Warning for Invalid and WriteFailed. The App saved the layout (saveMatrix). Outcome (MatrixSaveOutcome name), BaseRevision (the revision the edit started from), Revision (stored, or current when nothing was stored), SlotCount (slots sent), Kept (peers placed since BaseRevision that were added), Dropped (such peers that did not fit), Exception for Invalid.</summary>
+    public static readonly EventId MatrixSaved = new(4004, nameof(MatrixSaved));
 
     // ---- 5xxx: IPC ---------------------------------------------------------
 

@@ -137,11 +137,13 @@ public sealed class PeerAttachmentTests
     [Fact]
     public async Task Inbound_UnwritableMatrixFile_KeepsTheSession_AndTheSlotInMemory()
     {
-        // The real store: its directory is missing, so every save throws.
-        // The slot is still taken in memory, so a reconnect finds it and
-        // the next change that saves writes the file again.
+        // The real store: its directory is missing, so every write fails.
+        // The store logs that (4002) and keeps the slot in memory, so the
+        // placement itself succeeds, a reconnect finds the slot and the next
+        // placement tries the file again (#12).
         var path = Path.Combine(Path.GetTempPath(), $"otak-kvm-missing-{Guid.NewGuid():N}", "matrix.json");
-        var store = new MatrixStore(path);
+        var storeLog = new DiagnosticLogCapture<MatrixStore>();
+        var store = new MatrixStore(path, storeLog);
         var self = new MachineId(0x11111111u);
         var attachment = new PeerAttachment(
             (peer, disposeOnDetach) => _attached.Add((peer, disposeOnDetach)),
@@ -152,12 +154,14 @@ public sealed class PeerAttachmentTests
         (await attachment.AttachInboundAsync(peer)).ShouldBeTrue();
 
         peer.DisposeCount.ShouldBe(0);
-        _log.WithId(4003).ShouldHaveSingleItem().Exception.ShouldBeAssignableTo<IOException>();
+        _log.WithId(4003).ShouldBeEmpty();
+        storeLog.WithId(4002).ShouldHaveSingleItem().Exception.ShouldBeAssignableTo<IOException>();
         store.Current.Slots.Values.ShouldContain(PeerId);
 
         attachment.PlaceInMatrix(peer);
-        _log.WithId(4001).ShouldHaveSingleItem().Prop<PeerPlacementKind>("Placement")
-            .ShouldBe(PeerPlacementKind.AlreadyPresent);
+        _log.WithId(4001).Select(e => e.Prop<PeerPlacementKind>("Placement"))
+            .ShouldBe([PeerPlacementKind.PlacedEmpty, PeerPlacementKind.AlreadyPresent]);
+        storeLog.WithId(4002).Count.ShouldBe(2, "the unchanged placement retries the write");
         File.Exists(path).ShouldBeFalse();
     }
 

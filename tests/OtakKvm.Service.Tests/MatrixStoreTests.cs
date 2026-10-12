@@ -69,7 +69,7 @@ public sealed class MatrixStoreTests : IDisposable
     public void AlreadyPlacedPeer_IsLeftWhereTheUserPutIt()
     {
         var store = new MatrixStore(_path);
-        store.Save(MachineMatrix.Empty(4, 4).WithSlot(0, 0, Self).WithSlot(2, 1, new MachineId(0x5u)));
+        store.Save(MachineMatrix.Empty(4, 4).WithSlot(0, 0, Self).WithSlot(2, 1, new MachineId(0x5u)), store.Snapshot().Revision);
 
         var placement = store.EnsurePeer(Self, new MachineId(0x5u), "pc-e", NoneConnected);
 
@@ -134,7 +134,7 @@ public sealed class MatrixStoreTests : IDisposable
     {
         var store = new MatrixStore(_path);
         store.Save(new MachineMatrix(2, 1, ImmutableDictionary<(int, int), MachineId>.Empty
-            .Add((0, 0), Self)));
+            .Add((0, 0), Self)), store.Snapshot().Revision);
         store.EnsurePeer(Self, new MachineId(0x1u), "pc-b", NoneConnected);
 
         var placement = store.EnsurePeer(Self, new MachineId(0x2u), "pc-c", NoneConnected);
@@ -163,7 +163,7 @@ public sealed class MatrixStoreTests : IDisposable
         store.EnsurePeer(Self, new MachineId(0x1u), "pc-b", NoneConnected);
 
         // UI moves pc-b below self.
-        store.Save(MachineMatrix.Empty(4, 4).WithSlot(0, 0, Self).WithSlot(0, 1, new MachineId(0x1u)));
+        store.Save(MachineMatrix.Empty(4, 4).WithSlot(0, 0, Self).WithSlot(0, 1, new MachineId(0x1u)), store.Snapshot().Revision);
 
         store.NameOf(new MachineId(0x1u)).ShouldBe("pc-b");
         new MatrixStore(_path).NameOf(new MachineId(0x1u)).ShouldBe("pc-b");

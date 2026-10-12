@@ -418,38 +418,9 @@ internal sealed class KvmWorker(
             }
         });
 
-        ipcServer.RegisterMethod<MatrixSnapshot>("getMatrix", (_, _) =>
-        {
-            var current = matrixStore.Current;
-            var slots = current.Slots
-                .OrderBy(kvp => kvp.Key.Y).ThenBy(kvp => kvp.Key.X)
-                .Select(kvp =>
-                {
-                    var id = kvp.Value;
-                    var isSelf = id == router.SelfId;
-                    var displayName = isSelf
-                        ? selfName
-                        : router.Peers.FirstOrDefault(p => p.Id == id)?.DisplayName
-                            ?? matrixStore.NameOf(id)
-                            ?? $"0x{id.Value:X8}";
-                    return new MatrixSlot(kvp.Key.X, kvp.Key.Y, id.Value, displayName, isSelf);
-                })
-                .ToArray();
-            return Task.FromResult(new MatrixSnapshot(current.Width, current.Height, slots));
-        });
-        ipcServer.RegisterMethod<bool>("saveMatrix", (p, _) =>
-        {
-            if (p is null || !p.Value.TryGetProperty("layout", out var layoutProp))
-            {
-                return Task.FromResult(false);
-            }
-
-            var matrix = IpcPayloadReader.ReadMatrix(layoutProp);
-            matrixStore.Save(matrix);
-            logger.LogInformation(
-                "Matrix saved ({Width}x{Height}, {Count} slots)", matrix.Width, matrix.Height, matrix.Slots.Count);
-            return Task.FromResult(true);
-        });
+        var matrixRequests = new MatrixIpcHandler(matrixStore, router.SelfId, selfName, () => router.Peers, logger);
+        ipcServer.RegisterMethod<MatrixSnapshot>("getMatrix", matrixRequests.GetAsync);
+        ipcServer.RegisterMethod<MatrixSaveResult>("saveMatrix", matrixRequests.SaveAsync);
         // The switcher is built after the server starts; requests fail with
         // an error until it is bound below (#13).
         var switchRequests = new IpcSwitchHandler(logger);
