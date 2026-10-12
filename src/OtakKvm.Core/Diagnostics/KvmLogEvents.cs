@@ -185,6 +185,21 @@ public static class KvmLogEvents
     /// <summary>Information. The input desktop or the session changed (lock, unlock, UAC prompt, Ctrl+Alt+Del screen, session connect / disconnect), so the hook's modifier state was cleared and keys or buttons still recorded as held were released (each batch logged as 3040 with the same Reason). Reason (DesktopSwitch or a SessionSwitchReason name), ModifiersWereDown (true when a stale Ctrl / Alt / Shift was cleared).</summary>
     public static readonly EventId InputStateReset = new(3041, nameof(InputStateReset));
 
+    /// <summary>Error. A low-level hook callback threw; the event went on to Windows and the hook keeps running. The first report is immediate, later ones at most once a minute per hook with the count since the previous report. Kind (Mouse | Keyboard), Count, ExceptionType, StackTrace (of the first; never the exception message, which can carry a key code).</summary>
+    public static readonly EventId InputHookFault = new(3050, nameof(InputHookFault));
+
+    /// <summary>Warning. Low-level hook callbacks ran for the threshold (100 ms, a third of LowLevelHooksTimeout) or longer; Windows skips and eventually removes a hook that keeps timing out. At most once a minute per hook. Kind, Count, MaxMs, ThresholdMs.</summary>
+    public static readonly EventId InputHookSlow = new(3051, nameof(InputHookSlow));
+
+    /// <summary>Warning for the first reinstall of an outage, Debug for the later ones (10 s backoff doubling to 5 min). Windows saw input the hooks did not (they were probably removed), so they were reinstalled. SilentMs (how much newer the input was than the hooks' last callback), Outcome (Reinstalled | Failed | PumpUnresponsive), Reinstalls (attempts in this outage), Exception when Failed.</summary>
+    public static readonly EventId InputHookSilent = new(3052, nameof(InputHookSilent));
+
+    /// <summary>Information. The hooks saw input again after 3052 reinstalls; the outage is over. Reinstalls, SinceReinstallMs.</summary>
+    public static readonly EventId InputHookResumed = new(3053, nameof(InputHookResumed));
+
+    /// <summary>Critical. Installing the hooks failed or did not finish within the deadline, so input capture did not start and the agent stops (the launcher starts it again). TimeoutMs, Exception.</summary>
+    public static readonly EventId InputHooksStartFailed = new(3054, nameof(InputHooksStartFailed));
+
     // ---- 4xxx: matrix ------------------------------------------------------
 
     /// <summary>Debug for Ignored and AlreadyPresent, Information for placements, Warning for NoRoom. A peer was placed in (or found in) the matrix. PeerId, Name, Placement (PeerPlacementKind name), SlotX, SlotY (-1 when not placed), Replaced (previous occupant, 0x00000000 when none).</summary>

@@ -205,6 +205,11 @@ The Exception property, when listed, is the top-level `Exception` string.
 | 3030 | HotkeyFired | Information | A global hotkey fired. | Action (an enum name, never a key code) |
 | 3040 | HeldInputReleased | Information | Keys or mouse buttons still held were released so none stays down. Switch: the input moved away from Peer (the previous owner); its releases were injected on this PC or sent to Peer. PeerLost: Peer disconnected while keys it pressed on this PC were down; they were released here. DesktopSwitch or a session reason (SessionLock, SessionUnlock, ConsoleConnect, ...): logged next to 3041; keys recorded as held on Peer were released because their key-ups could no longer be seen. | Released (count, never which keys), Peer, Reason (Switch / PeerLost / DesktopSwitch / a SessionSwitchReason name) |
 | 3041 | InputStateReset | Information | The input desktop (lock screen, UAC prompt, Ctrl+Alt+Del screen) or the session changed. The hooks see no input meanwhile, so the hook's modifier state was cleared and held keys were released (3040 per machine) to keep a lost Ctrl / Alt release from turning a later key into a hotkey. | Reason (DesktopSwitch or a SessionSwitchReason name), ModifiersWereDown (true when a stale Ctrl / Alt / Shift was cleared) |
+| 3050 | InputHookFault | Error (first at once, then at most once a minute per hook) | A low-level hook callback threw. The event went on to Windows and the hook keeps running; Count is the number since the previous report. | Kind (Mouse / Keyboard), Count, ExceptionType, StackTrace (of the first; never the exception message) |
+| 3051 | InputHookSlow | Warning (at most once a minute per hook) | Hook callbacks ran for ThresholdMs (100 ms, a third of the 300 ms LowLevelHooksTimeout) or longer. Windows skips a callback that times out and, after repeated timeouts, removes the hook without notice. | Kind, Count, MaxMs, ThresholdMs |
+| 3052 | InputHookSilent | Warning for the first reinstall of an outage, Debug for later ones | Windows saw input (GetLastInputInfo) more than 3 s newer than the hooks' last callback while the hook thread's desktop had input, so the hooks were reinstalled. Later attempts back off from 10 s, doubling to 5 min. PumpUnresponsive: the hook thread did not run the reinstall within 2 s (it is stuck); no second one is queued until it has run. | SilentMs, Outcome (Reinstalled / Failed / PumpUnresponsive), Reinstalls (attempts in this outage), Exception when Failed |
+| 3053 | InputHookResumed | Information | The hooks saw input again after the 3052 reinstalls; the outage is over. | Reinstalls, SinceReinstallMs |
+| 3054 | InputHooksStartFailed | Critical | Installing the hooks threw or did not finish within the deadline (5 s). Input capture did not start; the agent stops and the launcher starts it again. | TimeoutMs, Exception |
 
 ### 4xxx matrix
 
@@ -262,6 +267,9 @@ contain is fixed:
 * Exceptions are logged as text. Their messages and stack traces can contain
   local build paths and, for socket errors, endpoint addresses; review a file
   before sharing it outside the team.
+* Hook callback faults (3050) carry the exception type and stack trace only:
+  an exception message raised while handling a key can contain its key code.
+  The hook callbacks themselves never log; the watchdog reports for them.
 * Per-event logging (mouse move at about 1 kHz, every routed packet) is never at
   Information or Debug; it exists only at Trace (2009, 3005), guarded by an
   `IsEnabled` check, and only runs when `MinimumLevel` is `Verbose`.
@@ -325,6 +333,7 @@ script for a full day.)
 | Symptom | Look at |
 |---|---|
 | Cursor stuck on a remote machine | 3004 timeline, then 1003 / 1021 / 1022 of that machine, then 3020 (did control return?) |
+| Edge crossing and hotkeys stop working while the service runs | 3052 (the hooks went silent and were reinstalled; 3053 when they work again), 3051 (callbacks ran long, the usual reason Windows removes a hook), 3050 (callbacks threw), 3054 (the hooks never started) |
 | Switching does nothing | 3002 Reason: NoLiveSession (session is down), EasyMouseBlocked, NoNeighbour (no machine on that edge), NoMatrixSlot |
 | Input arrives twice on a remote machine | 9004 and the two 1001 lines (Direction, Endpoint) |
 | A peer connects but never gets input | 1007 (the bridge rejected the session; Outcome Redial means the reconnector dials again), 4003 (no matrix slot was saved) |

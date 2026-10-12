@@ -23,12 +23,26 @@ public readonly record struct LowLevelMouseEvent(
 /// installed from a thread that is pumping messages (see
 /// <see cref="HookMessageThread"/>).
 /// </summary>
+/// <remarks>
+/// The callback never throws: an exception from the sink is recorded in the
+/// <see cref="HookHealth"/> and the event goes on to Windows (#36). An
+/// exception escaping a hook callback would end the hook thread or the
+/// process.
+/// </remarks>
 public sealed class LowLevelMouseHook : IDisposable
 {
+    private readonly HookHealth? _health;
     private NativeMethods.HookProc? _callback;
     private IntPtr _hook;
     private Action<LowLevelMouseEvent>? _sink;
     private Func<LowLevelMouseEvent, bool>? _absorbingSink;
+
+    public LowLevelMouseHook()
+        : this(null)
+    {
+    }
+
+    internal LowLevelMouseHook(HookHealth? health) => _health = health;
 
     /// <summary>
     /// Install a non-absorbing hook. <paramref name="sink"/> is invoked on
@@ -51,8 +65,11 @@ public sealed class LowLevelMouseHook : IDisposable
     {
         ArgumentNullException.ThrowIfNull(sink);
         InstallCore();
-        _absorbingSink = sink;
+        UseSink(sink);
     }
+
+    /// <summary>Set the absorbing sink without asking Windows for the hook (tests call <see cref="Dispatch"/>).</summary>
+    internal void UseSink(Func<LowLevelMouseEvent, bool> sink) => _absorbingSink = sink;
 
     private void InstallCore()
     {
@@ -74,38 +91,54 @@ public sealed class LowLevelMouseHook : IDisposable
 
     private IntPtr HookProc(int nCode, IntPtr wParam, IntPtr lParam)
     {
-        if (nCode != NativeMethods.HC_ACTION)
+        if (nCode == NativeMethods.HC_ACTION && Dispatch(wParam.ToInt32(), lParam))
         {
-            return NativeMethods.CallNextHookEx(_hook, nCode, wParam, lParam);
-        }
-
-        var data = Marshal.PtrToStructure<NativeMethods.MSLLHOOKSTRUCT>(lParam);
-        var msg = wParam.ToInt32();
-        var wheelDelta = (short)((data.MouseData >> 16) & 0xFFFF);
-        var xButton = (data.MouseData >> 16) & 0xFFFF;
-
-        var evt = new LowLevelMouseEvent(
-            WindowMessage: msg,
-            X: data.X,
-            Y: data.Y,
-            WheelDelta: wheelDelta,
-            XButton: xButton,
-            Flags: data.Flags,
-            TimestampMs: data.Time);
-
-        if (_absorbingSink is { } absorbing)
-        {
-            if (absorbing(evt))
-            {
-                return new IntPtr(1);
-            }
-        }
-        else
-        {
-            _sink?.Invoke(evt);
+            return new IntPtr(1);
         }
 
         return NativeMethods.CallNextHookEx(_hook, nCode, wParam, lParam);
+    }
+
+    /// <summary>
+    /// Run the sink for one <c>HC_ACTION</c> event. Returns
+    /// <see langword="true"/> to swallow it. Never throws: a sink exception
+    /// is recorded as a fault and the event is passed on.
+    /// </summary>
+    internal bool Dispatch(int windowMessage, IntPtr lParam)
+    {
+        var started = _health?.Enter() ?? 0;
+        try
+        {
+            var data = Marshal.PtrToStructure<NativeMethods.MSLLHOOKSTRUCT>(lParam);
+            var wheelDelta = (short)((data.MouseData >> 16) & 0xFFFF);
+            var xButton = (data.MouseData >> 16) & 0xFFFF;
+
+            var evt = new LowLevelMouseEvent(
+                WindowMessage: windowMessage,
+                X: data.X,
+                Y: data.Y,
+                WheelDelta: wheelDelta,
+                XButton: xButton,
+                Flags: data.Flags,
+                TimestampMs: data.Time);
+
+            if (_absorbingSink is { } absorbing)
+            {
+                return absorbing(evt);
+            }
+
+            _sink?.Invoke(evt);
+            return false;
+        }
+        catch (Exception ex)
+        {
+            _health?.Fault(HookKind.Mouse, ex);
+            return false;
+        }
+        finally
+        {
+            _health?.Exit(HookKind.Mouse, started);
+        }
     }
 
     public void Dispose()
@@ -117,6 +150,7 @@ public sealed class LowLevelMouseHook : IDisposable
         }
 
         _sink = null;
+        _absorbingSink = null;
         _callback = null;
     }
 }

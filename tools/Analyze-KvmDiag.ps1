@@ -179,7 +179,7 @@ if ($Since) {
 # Everything below this set is skipped by a cheap substring test, without parsing JSON.
 $relevantIds = [System.Collections.Generic.HashSet[int]]::new([int[]](
         1001, 1003, 1005, 1007, 1010, 1013, 1014, 1015, 1016, 1017, 1018, 1021, 1022, 1028, 1029, 1030, 1031, 1032, 1033, 1034,
-        2002, 2003, 2004, 2005, 2013, 2014, 3001, 3002, 3003, 3004, 3010, 3020, 4001, 4002, 4003, 5003, 9001, 9002, 9003, 9004))
+        2002, 2003, 2004, 2005, 2013, 2014, 3001, 3002, 3003, 3004, 3010, 3020, 3050, 3051, 3052, 3053, 3054, 4001, 4002, 4003, 5003, 9001, 9002, 9003, 9004))
 $levelCounts = [ordered]@{ Verbose = 0; Debug = 0; Information = 0; Warning = 0; Error = 0; Fatal = 0 }
 $events = [System.Collections.Generic.List[DiagEvent]]::new()
 $totalLines = 0
@@ -720,6 +720,25 @@ foreach ($e in (Select-ById @(1028, 1029))) {
     else {
         'network changed  {0} change(s) within {1} ms ({2}), available={3}, woke {4} reconnector(s)' -f
         $e.P['Changes'], $e.P['SpanMs'], $e.P['Kinds'], $e.P['Available'], $e.P['Notified']
+    }
+
+    $items.Add((New-Entry $e.T "u$n" ('{0}  [{1}]' -f $text, $e.Id)))
+}
+
+Write-Timeline $items
+
+# ---- input hooks
+Write-Section 'Input hooks (callback faults, slow callbacks, silent hooks)'
+$items = [System.Collections.Generic.List[object]]::new()
+$n = 0
+foreach ($e in (Select-ById @(3050, 3051, 3052, 3053, 3054))) {
+    $n++
+    $text = switch ($e.Id) {
+        3050 { 'callback threw   {0} x{1}: {2}' -f $e.P['Kind'], $e.P['Count'], $e.P['ExceptionType'] }
+        3051 { 'slow callback    {0} x{1}, longest {2} ms (threshold {3} ms)' -f $e.P['Kind'], $e.P['Count'], $e.P['MaxMs'], $e.P['ThresholdMs'] }
+        3052 { 'hooks silent     {0} ms -> {1} (attempt {2})' -f $e.P['SilentMs'], $e.P['Outcome'], $e.P['Reinstalls'] }
+        3053 { 'hooks resumed    after {0} reinstall(s), {1} ms after the last' -f $e.P['Reinstalls'], $e.P['SinceReinstallMs'] }
+        default { 'hooks did not start (deadline {0} ms)' -f $e.P['TimeoutMs'] }
     }
 
     $items.Add((New-Entry $e.T "u$n" ('{0}  [{1}]' -f $text, $e.Id)))

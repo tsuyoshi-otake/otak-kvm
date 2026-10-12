@@ -94,6 +94,14 @@ internal static partial class NativeMethods
     public static partial int GetMessageW(
         out MSG lpMsg, IntPtr hWnd, uint wMsgFilterMin, uint wMsgFilterMax);
 
+    public const uint PM_NOREMOVE = 0x0000;
+    public const uint WM_APP = 0x8000;
+
+    [LibraryImport("user32.dll", EntryPoint = "PeekMessageW")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static partial bool PeekMessageW(
+        out MSG lpMsg, IntPtr hWnd, uint wMsgFilterMin, uint wMsgFilterMax, uint wRemoveMsg);
+
     [LibraryImport("user32.dll", EntryPoint = "TranslateMessage")]
     [return: MarshalAs(UnmanagedType.Bool)]
     public static partial bool TranslateMessage(in MSG lpMsg);
@@ -110,6 +118,38 @@ internal static partial class NativeMethods
 
     [LibraryImport("kernel32.dll")]
     public static partial uint GetCurrentThreadId();
+
+    // ---------- Input activity and the input desktop (user32) ----------
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct LASTINPUTINFO
+    {
+        public uint cbSize;
+        public uint dwTime;
+    }
+
+    [LibraryImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static partial bool GetLastInputInfo(ref LASTINPUTINFO plii);
+
+    public const uint DESKTOP_READOBJECTS = 0x0001;
+    public const int UOI_NAME = 2;
+
+    [LibraryImport("user32.dll", SetLastError = true)]
+    public static partial IntPtr OpenInputDesktop(
+        uint dwFlags, [MarshalAs(UnmanagedType.Bool)] bool fInherit, uint dwDesiredAccess);
+
+    [LibraryImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static partial bool CloseDesktop(IntPtr hDesktop);
+
+    [LibraryImport("user32.dll", SetLastError = true)]
+    public static partial IntPtr GetThreadDesktop(uint dwThreadId);
+
+    [LibraryImport("user32.dll", EntryPoint = "GetUserObjectInformationW", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static unsafe partial bool GetUserObjectInformationW(
+        IntPtr hObj, int nIndex, void* pvInfo, uint nLength, out uint lpnLengthNeeded);
 
     // ---------- Hook payload structs (user32) ----------
 

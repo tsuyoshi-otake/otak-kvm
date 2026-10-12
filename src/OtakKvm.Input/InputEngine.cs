@@ -31,10 +31,13 @@ public sealed class InputEngine : IDisposable
     private readonly Channel<InputEvent> _captured;
     private readonly HotkeyProcessor _hotkeys = new();
     private readonly EdgeDetector _edgeDetector = new();
+    private readonly HookHealth _hookHealth = new();
+    private readonly Lock _hookGate = new();   // hook (re)install vs. Dispose
     private HookMessageThread? _pump;
     private LowLevelMouseHook? _mouseHook;
     private LowLevelKeyboardHook? _keyboardHook;
     private DesktopSwitchWatcher? _desktopSwitch;
+    private HookWatchdog? _watchdog;
     private MachineId _selfId = MachineId.None;
     private MachineSwitcher? _switcher;
     private OtakKvm.Input.State.CursorOwnership? _ownership;
@@ -140,15 +143,31 @@ public sealed class InputEngine : IDisposable
     /// </summary>
     public ChannelReader<InputEvent> Captured => _captured.Reader;
 
+    /// <summary>What the hook callbacks record about themselves (#36).</summary>
+    internal HookHealth HookHealth => _hookHealth;
+
     /// <summary>
     /// Install WH_MOUSE_LL + WH_KEYBOARD_LL and start the hook pump. Must
     /// be called from a thread that can safely create additional threads;
-    /// idempotent against repeat calls.
+    /// idempotent against repeat calls once it has succeeded.
     /// </summary>
     /// <param name="selfId">
     /// MachineId to stamp on every captured event's <see cref="InputEvent.Origin"/>.
     /// </param>
-    public void Start(MachineId selfId)
+    /// <remarks>
+    /// Throws when the hooks cannot be installed or do not finish within
+    /// <see cref="HookMessageThread.DefaultStartTimeout"/>, after logging
+    /// <see cref="KvmLogEvents.InputHooksStartFailed"/>; nothing is left
+    /// running and a later call tries again. Once started, a
+    /// <see cref="HookWatchdog"/> reports hook faults and slow callbacks and
+    /// reinstalls hooks that Windows removed (#36).
+    /// </remarks>
+    public void Start(MachineId selfId) => Start(selfId, HookMessageThread.DefaultStartTimeout, installHooks: null);
+
+    /// <param name="selfId">See <see cref="Start(MachineId)"/>.</param>
+    /// <param name="startTimeout">Deadline for installing the hooks.</param>
+    /// <param name="installHooks">Runs on the hook thread instead of installing the low-level hooks (tests).</param>
+    internal void Start(MachineId selfId, TimeSpan startTimeout, Action? installHooks)
     {
         if (_started)
         {
@@ -158,23 +177,102 @@ public sealed class InputEngine : IDisposable
         ObjectDisposedException.ThrowIf(_disposed, this);
 
         _selfId = selfId;
-        _pump = new HookMessageThread(_logger);
-        _pump.Start(_ =>
+        var pump = new HookMessageThread(_logger);
+        _pump = pump;
+        try
         {
-            _mouseHook = new LowLevelMouseHook();
-            _mouseHook.Install(OnMouseCapturedAbsorbing);
-            _keyboardHook = new LowLevelKeyboardHook();
-            _keyboardHook.Install(OnKeyboardCaptured);
-            _desktopSwitch = new DesktopSwitchWatcher();
-            if (!_desktopSwitch.Install(() => ResetInputState("DesktopSwitch")))
+            pump.Start(
+                _ =>
+                {
+                    (installHooks ?? InstallInputHooks)();
+                    _desktopSwitch = new DesktopSwitchWatcher();
+                    if (!_desktopSwitch.Install(() => ResetInputState("DesktopSwitch")))
+                    {
+                        _logger.LogWarning(
+                            "Desktop switch notifications unavailable; key state is reset on session changes only");
+                    }
+                },
+                startTimeout);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogCritical(
+                KvmLogEvents.InputHooksStartFailed,
+                ex,
+                "Input hooks failed to start (deadline {TimeoutMs} ms); input capture is off",
+                (long)startTimeout.TotalMilliseconds);
+            lock (_hookGate)
             {
-                _logger.LogWarning(
-                    "Desktop switch notifications unavailable; key state is reset on session changes only");
+                DisposeInputHooks();
             }
-        });
 
+            _desktopSwitch?.Dispose();
+            _desktopSwitch = null;
+            pump.Dispose();
+            _pump = null;
+            throw;
+        }
+
+        _hookHealth.MarkInstalled();
+        _watchdog = new HookWatchdog(
+            _hookHealth,
+            ReinstallHooksAsync,
+            InputActivityProbe.LastInputTick,
+            () => InputActivityProbe.IsInputDesktopOf(pump.ThreadId),
+            _logger);
+        _watchdog.Start();
         _started = true;
         _logger.LogInformation("Input engine started (self={SelfId})", _selfId);
+    }
+
+    // On the hook thread.
+    private void InstallInputHooks()
+    {
+        lock (_hookGate)
+        {
+            _mouseHook = new LowLevelMouseHook(_hookHealth);
+            _mouseHook.Install(OnMouseCapturedAbsorbing);
+            _keyboardHook = new LowLevelKeyboardHook(_hookHealth);
+            _keyboardHook.Install(OnKeyboardCaptured);
+        }
+    }
+
+    // Caller holds _hookGate.
+    private void DisposeInputHooks()
+    {
+        _mouseHook?.Dispose();
+        _mouseHook = null;
+        _keyboardHook?.Dispose();
+        _keyboardHook = null;
+    }
+
+    /// <summary>
+    /// Remove and install both low-level hooks again on the hook thread
+    /// (<see cref="HookWatchdog"/>, when Windows removed them). Does nothing
+    /// once the engine is disposed. The task does not complete while the
+    /// hook thread is stuck; the watchdog bounds its wait.
+    /// </summary>
+    internal Task ReinstallHooksAsync()
+    {
+        if (_pump is not { } pump)
+        {
+            return Task.FromException(new ObjectDisposedException(nameof(InputEngine), "Input capture is not running."));
+        }
+
+        return pump.InvokeAsync(() =>
+        {
+            lock (_hookGate)
+            {
+                if (_disposed)
+                {
+                    return;
+                }
+
+                DisposeInputHooks();
+                InstallInputHooks();
+                _hookHealth.MarkInstalled();
+            }
+        });
     }
 
     /// <summary>
@@ -446,6 +544,7 @@ public sealed class InputEngine : IDisposable
         }
 
         _disposed = true;
+        _watchdog?.Dispose();
         if (_ownership is not null && _ownershipSwitchedHandler is not null)
         {
             _ownership.Switched -= _ownershipSwitchedHandler;
@@ -456,8 +555,11 @@ public sealed class InputEngine : IDisposable
         {
             _switcher.RemoteEntered -= OnRemoteEntered;
         }
-        _mouseHook?.Dispose();
-        _keyboardHook?.Dispose();
+        lock (_hookGate)
+        {
+            DisposeInputHooks();
+        }
+
         _desktopSwitch?.Dispose();
         _pump?.Dispose();
         _captured.Writer.TryComplete();

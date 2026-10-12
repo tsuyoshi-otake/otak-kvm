@@ -645,6 +645,9 @@ internal sealed class KvmWorker(
 
         if (opts.CaptureInput)
         {
+            // Throws when the hooks fail or do not install within the
+            // deadline (3054): the host stops and the launcher starts the
+            // agent again, instead of running on with no capture (#36).
             engine.Start(router.SelfId);
             captureDrain = Task.Run(
                 () => DrainCapturedAsync(engine, stoppingToken),
