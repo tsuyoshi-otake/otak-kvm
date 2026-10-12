@@ -180,7 +180,9 @@ something already exists:
   limits (100 MB, setup / idle / whole-transfer deadlines, 4 at once)
   are `LegacyClipboardLimits`; `OtakKvm.Service/ReceivedTransferHandler.cs`
   saves `file:*` labels through `ReceivedFileStore` (safe name, never
-  overwrites) under `%USERPROFILE%\Downloads\otak-kvm\`.
+  overwrites) into the signed-in user's `Downloads\otak-kvm\`; the
+  installed agent (SYSTEM) writes it as that user through
+  `ReceivedFilesLocation.cs` (`WTSQueryUserToken` + impersonation).
 - Profiles / matrix persistence: `OtakKvm.Service/{ProfileStore,MatrixStore}.cs`
 - Subnet gate: `OtakKvm.Transport.Native/Validation/SubnetValidator.cs`
   (wired into the QUIC, Legacy control and 15100 clipboard accept paths)

@@ -260,7 +260,7 @@ public static class KvmLogEvents
     /// <summary>Information. A complete transfer arrived on the MWB clipboard/file port (15100). Kind (Text | Image | File | Other), Bytes, PeerId, Name, Compat, ElapsedMs. Never the label, file name or content.</summary>
     public static readonly EventId ClipboardTransferReceived = new(6005, nameof(ClipboardTransferReceived));
 
-    /// <summary>Information when saved, Warning otherwise. What happened to a file received on 15100. Outcome (Saved | UnsafeName | WriteFailed), PeerId, Bytes, ExceptionType (WriteFailed only; never the message, which names the path). Never the file name or path.</summary>
+    /// <summary>Information when saved, Warning otherwise. What happened to a file received on 15100; it is written as the user signed in to the agent's session, into their Downloads\otak-kvm. Outcome (Saved | UnsafeName | NoUserSession | WriteFailed), PeerId, Bytes, ExceptionType and ErrorCode (an HRESULT) for WriteFailed only (never the message, which names the path). Never the file name or path.</summary>
     public static readonly EventId ReceivedFile = new(6006, nameof(ReceivedFile));
 
     // ---- 9xxx: health ------------------------------------------------------

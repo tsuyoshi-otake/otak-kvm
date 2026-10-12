@@ -755,9 +755,7 @@ internal sealed class KvmWorker(
         OtakKvm.Transport.Legacy.Clipboard.LegacyClipboardChannelServer server,
         CancellationToken ct)
     {
-        var handler = new ReceivedTransferHandler(
-            logger,
-            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads", "otak-kvm"));
+        var handler = new ReceivedTransferHandler(logger, IReceivedFilesLocation.ForThisProcess());
         try
         {
             await server.RunAsync(handler.HandleAsync, ct).ConfigureAwait(false);
