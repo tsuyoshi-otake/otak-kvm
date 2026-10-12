@@ -30,6 +30,25 @@ public class LegacyEventConverterTests
     }
 
     [Fact]
+    public void FromInputEvent_AddressesThePacketToTheTarget_AndBroadcastsOnlyWithoutOne()
+    {
+        // #25: MWB peers read Des, so a targeted event must carry the owner's id.
+        var key = new KeyEvent
+        {
+            Origin = Origin,
+            Target = Target,
+            TimestampUnixNs = Ts,
+            VirtualKey = 0x41,
+            ScanCode = 0x1E,
+            State = KeyState.Down,
+        };
+
+        LegacyEventConverter.FromInputEvent(key, "HOST", 1)!.Value.Des.ShouldBe(Target.Value);
+        LegacyEventConverter.FromInputEvent(key with { Target = MachineId.None }, "HOST", 2)!.Value.Des
+            .ShouldBe(255u);   // MWB ID.ALL
+    }
+
+    [Fact]
     public void MouseMove_RoundTrips()
     {
         var source = new MouseMoveEvent

@@ -408,6 +408,9 @@ otak-kvm ホスト A が Native ピア B と Legacy ピア XP の両方に接続
 - `SetWindowsHookEx(WH_MOUSE_LL, ...)` と `WH_KEYBOARD_LL`
 - メッセージループは Service の専用スレッド (STA)
 - カーソルが画面端を越えたら「移動中」モードに入り、以降の入力を `InputEvent` に変換してピアに送信
+- 送信する入力の宛先 (`Target`) は入力を持っているマシン (`CursorOwnership.ActiveMachine`)。全員宛て (`MachineId.None`) は ALL PC モードのときだけ。3 台以上でも、入力を持っていないピアには届かない (#25)
+- キーとマウスボタンは `CapturedInputGate` を通す。押したキーの解放は、押したときの宛先に送る。入力の持ち主が変わったら、前の持ち主でまだ押されているキーとボタンを離す（自マシンなら解放を注入、ピアならそのピア宛てに解放を送る）。3040 HeldInputReleased (Reason=Switch) に件数を記録する (#9)
+- フックの `ModifierState` は切り替えでリセットしない。物理キーはまだ押されており、Ctrl+Alt を押したまま F2 → F3 と続けるホットキーはこの状態を使う
 - MWB の `InputHook.cs` が完成度高いので初版はほぼそのまま移植 (MIT, 帰属表記必須)
 
 ### 10.2 注入 (受信側)
@@ -415,6 +418,7 @@ otak-kvm ホスト A が Native ピア B と Legacy ピア XP の両方に接続
 - リモートからの `KeyEvent` を受けたら `INPUT.ki.wVk` に詰めて `SendInput`
 - Secure Desktop (UAC / Ctrl-Alt-Del 画面) やロック中は SendInput が拒否される。`InputInjector.Inject` は例外を投げずに `false` を返し、`InjectionFailureReporter` が失敗の連続ごとにログを1行だけ出す（2010 で開始、次の成功で 2011 が失った件数を記録）。セキュアデスクトップへの追従は未実装
 - 相手から届いた Ctrl+Alt+Del は、キー入力として注入しても Windows は SAS として扱わない。`RemoteInputDelivery` が相手の Ctrl / Alt の状態を記録し、両方が押された状態の Delete を `SoftwareSas`（`sas.dll` の `SendSAS(FALSE)`）に回す。注入済みの Ctrl / Alt は SendSAS の前に離す（セキュアデスクトップでは離す入力が届かず、戻ったときに押されたままになるため）
+- 受信側の状態（修飾キー、押されているキーとボタン）は送ってきたセッションごとに持つ。あるピアの Ctrl と別のピアの Alt+Delete を組み合わせて SAS にはしない。セッションが切れたら (`BridgeService.PeerDetached`)、そのセッションが押したままのキーとボタンを離し、3040 (Reason=PeerLost) に件数を記録する。再接続で置き換えられた古いセッションを離しても、新しいセッションのキーには触れない (#9)
 - `SendSAS` は `SoftwareSASGeneration` ポリシーが 1（サービス）か 3 のときだけ有効。インストーラーはこのポリシーを変更しない。未設定ならキーをそのまま注入し、2012 を Warning で記録する。SYSTEM のセッションエージェント（サービスそのものではない）から呼んだときに Winlogon が受け付けるかは実機で未確認
 
 ### 10.3 カーソル位置管理

@@ -192,6 +192,7 @@ The Exception property, when listed, is the top-level `Exception` string.
 | 3010 | RemoteEdgePush | Debug | A push past the remote screen's edge led to a switch. | Active, Direction, Neighbour, Action (ReturnLocal / MoveOn) |
 | 3020 | SessionLossReturn | Warning | The input owner dropped while owning input and no live session with its id remains; control was returned to the local machine. Not logged when a replacement session with the same id already owns input. | PeerId, Name |
 | 3030 | HotkeyFired | Information | A global hotkey fired. | Action (an enum name, never a key code) |
+| 3040 | HeldInputReleased | Information | Keys or mouse buttons still held were released so none stays down. Switch: the input moved away from Peer (the previous owner); its releases were injected on this PC or sent to Peer. PeerLost: Peer disconnected while keys it pressed on this PC were down; they were released here. | Released (count, never which keys), Peer, Reason (Switch / PeerLost) |
 
 ### 4xxx matrix
 

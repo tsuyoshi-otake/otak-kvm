@@ -221,6 +221,28 @@ public class PacketRouterTests
     }
 
     [Fact]
+    public async Task DispatchLocal_TargetedKey_WithThreePeers_ReachesOnlyTheOwner()
+    {
+        // #25: input for one PC must not be seen by the others.
+        using var router = new PacketRouter();
+        router.SelfId = new MachineId(1);
+        var a = new FakePeer(new MachineId(2));
+        var b = new FakePeer(new MachineId(3));
+        var c = new FakePeer(new MachineId(4));
+        router.AddPeer(a);
+        router.AddPeer(b);
+        router.AddPeer(c);
+
+        await router.DispatchLocalAsync(
+            MakeKey(router.SelfId, 10, KeyState.Down, sequence: 0) with { Target = b.Id },
+            CancellationToken.None);
+
+        a.Sent.ShouldBeEmpty();
+        b.Sent.ShouldHaveSingleItem().Target.ShouldBe(b.Id);
+        c.Sent.ShouldBeEmpty();
+    }
+
+    [Fact]
     public async Task DispatchRemote_ForAnotherPeer_IsNotDeliveredLocally()
     {
         using var router = new PacketRouter();

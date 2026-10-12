@@ -19,16 +19,18 @@ public static class SecureAttentionSequence
 
     /// <summary>
     /// Produce the six <see cref="KeyEvent"/>s that make up a
-    /// Ctrl+Alt+Del press-and-release. Caller passes each through
-    /// <see cref="InputInjector.Inject(InputEvent)"/> in order.
+    /// Ctrl+Alt+Del press-and-release, addressed to
+    /// <paramref name="target"/> (the machine that has the input;
+    /// <see cref="MachineId.None"/> reaches every peer). The caller
+    /// dispatches them in order.
     /// </summary>
-    public static IReadOnlyList<KeyEvent> Build(MachineId origin)
+    public static IReadOnlyList<KeyEvent> Build(MachineId origin, MachineId target)
     {
         var ts = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() * 1_000_000L;
-        static KeyEvent Make(MachineId origin, long ts, ushort vk, KeyState state) => new()
+        KeyEvent Make(ushort vk, KeyState state) => new()
         {
             Origin = origin,
-            Target = MachineId.None,
+            Target = target,
             TimestampUnixNs = ts,
             VirtualKey = vk,
             ScanCode = 0,
@@ -38,12 +40,12 @@ public static class SecureAttentionSequence
 
         return
         [
-            Make(origin, ts, VK_LCONTROL, KeyState.Down),
-            Make(origin, ts, VK_LMENU, KeyState.Down),
-            Make(origin, ts, VK_DELETE, KeyState.Down),
-            Make(origin, ts, VK_DELETE, KeyState.Up),
-            Make(origin, ts, VK_LMENU, KeyState.Up),
-            Make(origin, ts, VK_LCONTROL, KeyState.Up),
+            Make(VK_LCONTROL, KeyState.Down),
+            Make(VK_LMENU, KeyState.Down),
+            Make(VK_DELETE, KeyState.Down),
+            Make(VK_DELETE, KeyState.Up),
+            Make(VK_LMENU, KeyState.Up),
+            Make(VK_LCONTROL, KeyState.Up),
         ];
     }
 }

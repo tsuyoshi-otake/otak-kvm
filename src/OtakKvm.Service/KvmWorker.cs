@@ -528,14 +528,17 @@ internal sealed class KvmWorker(
             logger);
         bridge.PeerDetached += sessionLoss.OnPeerDetached;
         var remoteInput = new RemoteInputDelivery(
-            router.SelfId, engine.Inject, new OtakKvm.Input.Injection.SoftwareSas(logger));
-        router.DeliverLocal = (_, evt) =>
+            router.SelfId, engine.Inject, new OtakKvm.Input.Injection.SoftwareSas(logger), logger: logger);
+        router.DeliverLocal = (source, evt) =>
         {
             if (!clipboardRelay.TryDeliverRemote(evt))
             {
-                remoteInput.Deliver(evt);
+                remoteInput.Deliver(source, evt);
             }
         };
+        // A session that drops while its keys are down here must not leave them stuck (#9).
+        Action<IPeer> releaseHeldInput = remoteInput.ReleaseHeldFrom;
+        bridge.PeerDetached += releaseHeldInput;
 
         OtakKvm.Input.Switching.ScreenSaverGuard? screenSaverGuard = null;
         if (opts.BlockScreenSaverOnOtherMachines)
@@ -575,11 +578,19 @@ internal sealed class KvmWorker(
                     logger.LogInformation("Reconnect-all requested via hotkey");
                     break;
                 case OtakKvm.Input.Hotkeys.HotkeyAction.SendCad:
-                    foreach (var evt in OtakKvm.Input.Injection.SecureAttentionSequence.Build(router.SelfId))
+                    // Only the machine that has the input gets it (#25);
+                    // None (ALL PC mode) still reaches every peer.
+                    var cadTarget = ownership.ActiveMachine;
+                    if (cadTarget == router.SelfId)
+                    {
+                        logger.LogInformation("CAD hotkey ignored: this PC has the input");
+                        break;
+                    }
+                    foreach (var evt in OtakKvm.Input.Injection.SecureAttentionSequence.Build(router.SelfId, cadTarget))
                     {
                         _ = router.DispatchLocalAsync(evt, stoppingToken);
                     }
-                    logger.LogInformation("CAD sequence dispatched to peers");
+                    logger.LogInformation("CAD sequence dispatched to {Target}", cadTarget);
                     break;
                 case OtakKvm.Input.Hotkeys.HotkeyAction.ShowSettings:
                 case OtakKvm.Input.Hotkeys.HotkeyAction.ExitApp:
@@ -649,6 +660,7 @@ internal sealed class KvmWorker(
         // sessions are torn down underneath these callbacks.
         router.DeliverLocal = null;
         bridge.PeerDetached -= sessionLoss.OnPeerDetached;
+        bridge.PeerDetached -= releaseHeldInput;
 
         if (reconnectors.Count > 0)
         {

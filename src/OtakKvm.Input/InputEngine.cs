@@ -37,6 +37,7 @@ public sealed class InputEngine : IDisposable
     private MachineSwitcher? _switcher;
     private OtakKvm.Input.State.CursorOwnership? _ownership;
     private Action<MachineId, MachineId>? _ownershipSwitchedHandler;
+    private CapturedInputGate? _gate;
     private int _calibrateOnNextMove;   // 0/1 flag; 1 = skip the next move
     private int _parkX;                 // parked-cursor anchor (pixels)
     private int _parkY;
@@ -52,7 +53,9 @@ public sealed class InputEngine : IDisposable
         _captured = Channel.CreateUnbounded<InputEvent>(new UnboundedChannelOptions
         {
             SingleReader = false,
-            SingleWriter = true,   // hook pump is the only writer
+            // The hook pump writes captured input; an ownership switch on
+            // another thread writes the releases of keys the old owner held.
+            SingleWriter = false,
         });
 
         _hotkeys.HotkeyFired += action => HotkeyFired?.Invoke(action);
@@ -88,19 +91,26 @@ public sealed class InputEngine : IDisposable
         _remotePointer.Reset(entry.X, entry.Y);
 
     /// <summary>
-    /// Wire the cursor-ownership state. When ownership is remote, mouse
-    /// buttons / wheel and keyboard are absorbed locally while mouse
-    /// moves continue to update the local cursor and are also forwarded
-    /// to peers via <see cref="Captured"/>. When ownership is local,
-    /// events pass through to the OS unmodified and <see cref="Captured"/>
-    /// stays quiet — local input never reaches peers. Call <b>before</b>
-    /// <see cref="Start"/>.
+    /// Wire the cursor-ownership state. When ownership is remote, input is
+    /// absorbed locally and forwarded via <see cref="Captured"/> addressed
+    /// to the owner (<see cref="MachineId.None"/> only in ALL PC mode).
+    /// When ownership is local, events pass through to the OS unmodified
+    /// and <see cref="Captured"/> stays quiet — local input never reaches
+    /// peers. Keys, buttons and wheel go through a
+    /// <see cref="CapturedInputGate"/>, so a release follows its press and
+    /// a switch releases what the previous owner still holds. Call
+    /// <b>before</b> <see cref="Start"/>.
     /// </summary>
     public void AttachOwnership(OtakKvm.Input.State.CursorOwnership ownership)
     {
         _ownership = ownership ?? throw new ArgumentNullException(nameof(ownership));
         _ownershipSwitchedHandler = OnOwnershipSwitched;
         _ownership.Switched += _ownershipSwitchedHandler;
+        _gate = new CapturedInputGate(
+            ownership,
+            _injector.Inject,
+            evt => _ = _captured.Writer.TryWrite(evt),
+            logger: _logger);
     }
 
     private void OnOwnershipSwitched(MachineId from, MachineId to)
@@ -210,37 +220,35 @@ public sealed class InputEngine : IDisposable
         }
 
         // Ownership gate: local owner = pass through to OS, don't forward.
-        // Remote owner = forward to peers and absorb everything except
-        // WM_MOUSEMOVE locally. Unattached = legacy behaviour (forward
-        // everything, don't absorb — matches pre-gating behaviour for
-        // tests and scripted setups).
-        if (_ownership is null)
+        // Remote owner = forward to the owner and absorb locally.
+        // Unattached = legacy behaviour (forward everything unaddressed,
+        // don't absorb — matches pre-gating behaviour for tests and
+        // scripted setups).
+        if (_ownership is null || _gate is null)
         {
             _ = _captured.Writer.TryWrite(evt);
             return false;
         }
 
-        if (_ownership.IsLocal)
+        if (evt is not MouseMoveEvent)
+        {
+            return _gate.Route(evt);
+        }
+
+        // Moves go to the current owner. Translate pt→delta→accumulator in
+        // MWB's "LastPos stays at park center" style (see
+        // MouseWithoutBorders InputHook.cs MouseHookProc).
+        var owner = _ownership.ActiveMachine;
+        if (owner == _ownership.Self)
         {
             return false;
         }
 
-        // Remote owner: forward + absorb. For WM_MOUSEMOVE, translate
-        // pt→delta→accumulator in MWB's "LastPos stays at park center"
-        // style (see MouseWithoutBorders InputHook.cs MouseHookProc).
-        if (evt is MouseMoveEvent)
-        {
-            ForwardRemoteMouseMove(raw, ts);
-        }
-        else
-        {
-            _ = _captured.Writer.TryWrite(evt);
-        }
-
+        ForwardRemoteMouseMove(raw, ts, owner);
         return true;
     }
 
-    private void ForwardRemoteMouseMove(LowLevelMouseEvent raw, long ts)
+    private void ForwardRemoteMouseMove(LowLevelMouseEvent raw, long ts, MachineId owner)
     {
         // The first hook event after an ownership switch still carries
         // the pre-switch cursor position (SetCursorPos from the
@@ -285,7 +293,7 @@ public sealed class InputEngine : IDisposable
         _ = _captured.Writer.TryWrite(new MouseMoveEvent
         {
             Origin = _selfId,
-            Target = MachineId.None,
+            Target = owner,   // None only in ALL PC mode
             TimestampUnixNs = ts,
             DeltaX = 0,
             DeltaY = 0,
@@ -342,19 +350,13 @@ public sealed class InputEngine : IDisposable
             Extended = raw.IsExtended,
         };
 
-        if (_ownership is null)
+        if (_ownership is null || _gate is null)
         {
             _ = _captured.Writer.TryWrite(evt);
             return false;
         }
 
-        if (_ownership.IsLocal)
-        {
-            return false;
-        }
-
-        _ = _captured.Writer.TryWrite(evt);
-        return true;
+        return _gate.Route(evt);
     }
 
     private MouseMoveEvent BuildMouseMove(LowLevelMouseEvent raw, long ts)
@@ -414,6 +416,7 @@ public sealed class InputEngine : IDisposable
             _ownership.Switched -= _ownershipSwitchedHandler;
         }
 
+        _gate?.Dispose();
         if (_switcher is not null)
         {
             _switcher.RemoteEntered -= OnRemoteEntered;
