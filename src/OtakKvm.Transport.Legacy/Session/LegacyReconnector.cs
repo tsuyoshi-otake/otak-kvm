@@ -1,5 +1,6 @@
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
+using OtakKvm.Core;
 using OtakKvm.Core.Diagnostics;
 using OtakKvm.Transport.Legacy.Crypto;
 
@@ -23,9 +24,13 @@ namespace OtakKvm.Transport.Legacy.Session;
 /// accepts the handshake. The winning candidate is stuck first on the
 /// next reconnect so steady-state reconnects don't pay the full probe
 /// cost.</para>
-/// <para>Backoff schedule (per-round delay): 1s, 2s, 4s, 8s, 16s, 30s-cap.
-/// Reset to 0 on a successful connect or
-/// <see cref="NotifyNetworkResume"/>.</para>
+/// <para>Backoff schedule (per-round delay): 1s, 2s, 4s, 8s, 16s, 30s-cap,
+/// each spread by ±20 % so peers that dropped together do not redial
+/// together. Every round that ends (a failed connect or a dropped session)
+/// climbs one rung; only a session that stayed up for
+/// <see cref="LegacyReconnectorOptions.HealthySession"/> or a
+/// <see cref="NotifyNetworkResume"/> starts the ladder over, so a peer that
+/// drops right after the handshake is not redialled every second.</para>
 /// <para><see cref="NotifyNetworkResume"/> is meant to be wired up to
 /// <c>Microsoft.Win32.SystemEvents.PowerModeChanged</c> on the Service
 /// side — the reconnector itself stays cross-platform-neutral so the
@@ -33,15 +38,9 @@ namespace OtakKvm.Transport.Legacy.Session;
 /// </remarks>
 public sealed class LegacyReconnector : IAsyncDisposable
 {
-    private static readonly TimeSpan[] BackoffLadder =
-    [
-        TimeSpan.FromSeconds(1),
-        TimeSpan.FromSeconds(2),
-        TimeSpan.FromSeconds(4),
-        TimeSpan.FromSeconds(8),
-        TimeSpan.FromSeconds(16),
-        TimeSpan.FromSeconds(30),
-    ];
+    private static readonly TimeSpan BackoffInitial = TimeSpan.FromSeconds(1);
+    private static readonly TimeSpan BackoffMax = TimeSpan.FromSeconds(30);
+    private const double BackoffJitter = 0.2;
 
     private static readonly TimeSpan SingleCandidateTimeout = TimeSpan.FromSeconds(60);
     private static readonly TimeSpan ProbeCandidateTimeout = TimeSpan.FromSeconds(6);
@@ -51,10 +50,21 @@ public sealed class LegacyReconnector : IAsyncDisposable
     private readonly Func<MwbCompat, LegacyPeerContext> _contextFactory;
     private readonly Func<LegacyPeer, CancellationToken, Task> _onConnected;
     private readonly ILogger _logger;
+    private readonly TimeProvider _time;
+    private readonly TimeSpan _healthySession;
+    private readonly TimeSpan _wakeCoalescingWindow;
     private readonly CancellationTokenSource _cts = new();
-    private readonly SemaphoreSlim _wake = new(0);
+
+    // At most one pending wake, so notifications never pile up into a run
+    // of back-to-back rounds; a woken loop also drains the ones that land
+    // within the coalescing window (see LegacyReconnectorOptions).
+    private readonly SemaphoreSlim _wake = new(0, 1);
+
+    // Owned by the loop thread; other threads only raise _resumeRequested,
+    // which the loop consumes before it next picks a delay.
+    private readonly ExponentialBackoff _backoff;
+    private int _resumeRequested;
     private Task? _loop;
-    private int _attempt;
     private LegacyConnectionCandidate? _lastWinner;
 
     /// <summary>
@@ -67,13 +77,15 @@ public sealed class LegacyReconnector : IAsyncDisposable
         int port,
         LegacyPeerContext context,
         Func<LegacyPeer, CancellationToken, Task> onConnected,
-        ILogger? logger = null)
+        ILogger? logger = null,
+        LegacyReconnectorOptions? options = null)
         : this(
             host,
             [new LegacyConnectionCandidate(port, context.Compat)],
             _ => context,
             onConnected,
-            logger)
+            logger,
+            options)
     {
     }
 
@@ -90,7 +102,8 @@ public sealed class LegacyReconnector : IAsyncDisposable
         IReadOnlyList<LegacyConnectionCandidate> candidates,
         Func<MwbCompat, LegacyPeerContext> contextFactory,
         Func<LegacyPeer, CancellationToken, Task> onConnected,
-        ILogger? logger = null)
+        ILogger? logger = null,
+        LegacyReconnectorOptions? options = null)
     {
         _host = host ?? throw new ArgumentNullException(nameof(host));
         ArgumentNullException.ThrowIfNull(candidates);
@@ -103,7 +116,16 @@ public sealed class LegacyReconnector : IAsyncDisposable
         _contextFactory = contextFactory ?? throw new ArgumentNullException(nameof(contextFactory));
         _onConnected = onConnected ?? throw new ArgumentNullException(nameof(onConnected));
         _logger = logger ?? NullLogger.Instance;
+        options ??= new LegacyReconnectorOptions();
+        _time = options.TimeProvider;
+        _healthySession = options.HealthySession;
+        _wakeCoalescingWindow = options.WakeCoalescingWindow;
+        _backoff = CreateBackoff(options.Random);
     }
+
+    /// <summary>The backoff ladder with its jitter; internal so tests can check the spread.</summary>
+    internal static ExponentialBackoff CreateBackoff(Func<double>? random) =>
+        new(BackoffInitial, BackoffMax, BackoffJitter, random);
 
     public void Start()
     {
@@ -139,39 +161,28 @@ public sealed class LegacyReconnector : IAsyncDisposable
     }
 
     /// <summary>
-    /// Reset the backoff ladder to its first rung and wake the loop if it
-    /// is currently sleeping. Intended to be called from a
-    /// <c>PowerModeChanged</c> handler when the system resumes — MWB
-    /// stays asleep for the full 60s retry window; we jump on the
-    /// opportunity immediately.
+    /// Start the backoff ladder over and wake the loop if it is sleeping.
+    /// Intended for a <c>PowerModeChanged</c> resume, a network change or
+    /// the reconnect hotkey — MWB stays asleep for the full 60s retry
+    /// window; we jump on the opportunity immediately. Calls that arrive
+    /// together collapse into one early round. Safe from any thread, also
+    /// after dispose.
     /// </summary>
     public void NotifyNetworkResume()
     {
-        Interlocked.Exchange(ref _attempt, 0);
+        Volatile.Write(ref _resumeRequested, 1);
         try
         {
             _wake.Release();
         }
         catch (SemaphoreFullException)
         {
-            // Already signalled — fine.
+            // A wake is already pending — this call adds nothing.
         }
-    }
-
-    /// <summary>
-    /// Exposed for tests: compute the backoff delay for a given attempt
-    /// number (0-based). Attempts beyond the ladder cap at the final
-    /// entry.
-    /// </summary>
-    public static TimeSpan BackoffFor(int attempt)
-    {
-        if (attempt < 0)
+        catch (ObjectDisposedException)
         {
-            attempt = 0;
+            // The loop is gone; nothing to wake.
         }
-
-        var idx = Math.Min(attempt, BackoffLadder.Length - 1);
-        return BackoffLadder[idx];
     }
 
     private IEnumerable<LegacyConnectionCandidate> OrderedCandidates()
@@ -255,6 +266,7 @@ public sealed class LegacyReconnector : IAsyncDisposable
         while (!ct.IsCancellationRequested)
         {
             LegacyPeer? peer = null;
+            long? connectedAt = null;
             try
             {
                 _logger.LogInformation(
@@ -268,7 +280,7 @@ public sealed class LegacyReconnector : IAsyncDisposable
                     throw new InvalidOperationException("No candidate accepted the connection");
                 }
 
-                Interlocked.Exchange(ref _attempt, 0);
+                connectedAt = _time.GetTimestamp();
                 _logger.LogInformation(
                     KvmLogEvents.ReconnectConnected,
                     "Legacy reconnector connected to {Host} on attempt {Attempt}: peer {PeerId} '{Name}'",
@@ -339,8 +351,19 @@ public sealed class LegacyReconnector : IAsyncDisposable
                 return;
             }
 
-            var delay = BackoffFor(_attempt);
-            _attempt = Math.Min(_attempt + 1, BackoffLadder.Length - 1);
+            // Only a session that lasted is a recovery; one that dropped
+            // right after the handshake is another rung on the ladder.
+            if (connectedAt is { } since && _time.GetElapsedTime(since) >= _healthySession)
+            {
+                _backoff.Reset();
+            }
+
+            if (Interlocked.Exchange(ref _resumeRequested, 0) == 1)
+            {
+                _backoff.Reset();
+            }
+
+            var delay = _backoff.NextDelay();
 
             _logger.LogInformation(
                 KvmLogEvents.ReconnectBackoff,
@@ -352,7 +375,7 @@ public sealed class LegacyReconnector : IAsyncDisposable
             {
                 // Wait EITHER for the backoff delay, OR for a resume
                 // notification that cuts the wait short.
-                var delayTask = Task.Delay(delay, delayCts.Token);
+                var delayTask = Task.Delay(delay, _time, delayCts.Token);
                 var wakeTask = _wake.WaitAsync(delayCts.Token);
                 var winner = await Task.WhenAny(delayTask, wakeTask).ConfigureAwait(false);
                 delayCts.Cancel();
@@ -362,6 +385,13 @@ public sealed class LegacyReconnector : IAsyncDisposable
                     _logger.LogInformation(
                         KvmLogEvents.ReconnectWoken,
                         "Legacy reconnector for {Host} woken by NotifyNetworkResume", _host);
+
+                    // The rest of a burst joins this round instead of
+                    // queueing another one behind it.
+                    await Task.Delay(_wakeCoalescingWindow, _time, ct).ConfigureAwait(false);
+                    while (_wake.Wait(0))
+                    {
+                    }
                 }
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)

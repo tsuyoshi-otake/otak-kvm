@@ -153,8 +153,8 @@ The Exception property, when listed, is the top-level `Exception` string.
 | 1013 | ReconnectConnected | Information | Reconnect connect succeeded. | Host, Attempt (1-based round it connected on; 1 = first try), PeerId, Name |
 | 1014 | ReconnectPeerDropped | Information | A connected session dropped and the loop will redial. | PeerId |
 | 1015 | ReconnectAttemptFailed | Warning | A reconnect round failed on every candidate (about every 30 s per offline peer once the backoff is at its ceiling). | Host, Attempt (failed rounds so far, this one included), Error, Exception (first failed round of a streak only) |
-| 1016 | ReconnectBackoff | Information | Sleeping before the next round. | Host, Attempt (failed rounds so far; 0 after a clean session end), DelayMs |
-| 1017 | ReconnectWoken | Information | Backoff cut short by a network-resume notification. | Host |
+| 1016 | ReconnectBackoff | Information | Sleeping before the next round. The delay climbs 1, 2, 4, 8, 16, 30 s (±20 % jitter) with every round that ends, and starts over only after a session that lasted 60 s or a resume notification. | Host, Attempt (failed rounds so far; 0 after a clean session end), DelayMs |
+| 1017 | ReconnectWoken | Information | Backoff cut short by a network-resume notification. Further notifications within 200 ms join the same round. | Host |
 | 1018 | ReconnectLoopStopped | Information (Error when faulted) | The reconnect loop ended. | Host, Reason (Cancelled / Faulted), Exception when Faulted |
 | 1019 | ReconnectDisposeFailed | Debug | Disposing the dropped peer threw. | Host, PeerId, Exception |
 | 1020 | PeerStateChanged | Debug | Peer state transition. | PeerId, Kind, From, To |
