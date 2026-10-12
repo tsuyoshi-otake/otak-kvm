@@ -84,6 +84,7 @@ static async Task RunLauncherAsync(string[] args)
     var builder = Host.CreateApplicationBuilder(args);
     builder.Services.AddWindowsService(options => options.ServiceName = "otak-kvm");
     await UseDiagnosticsLoggingAsync(builder);
+    SecureDataDirectory();
     builder.Services.AddSingleton<ISessionAgentHost, WtsSessionAgentHost>();
     builder.Services.AddHostedService<SessionAgentLauncher>();
     await builder.Build().RunAsync();
@@ -93,6 +94,7 @@ static async Task RunKvmAsync(string[] args, AgentCommandLine? agent)
 {
     var builder = Host.CreateApplicationBuilder(args);
     await UseDiagnosticsLoggingAsync(builder);
+    SecureDataDirectory();
 
     // appsettings < active profile < environment < command line; see
     // ServiceConfiguration for why the overrides come back after the profile.
@@ -139,6 +141,24 @@ static async Task RunKvmAsync(string[] args, AgentCommandLine? agent)
     }
 
     await builder.Build().RunAsync();
+}
+
+// Before anything is read from %ProgramData%\otak-kvm: see ProgramDataAcl.
+static void SecureDataDirectory()
+{
+    var logs = DiagnosticsLogging.DefaultLogDirectory;
+    var root = Path.GetDirectoryName(logs)!;
+    var result = ProgramDataAcl.Secure(root, logs);
+    if (result.AclError is not null)
+    {
+        Log.Warning(result.AclError, "Could not restrict access to {Directory}; it keeps its current permissions", root);
+    }
+
+    foreach (var file in result.Quarantined)
+    {
+        Log.Warning("{File} in {Directory} is a link or is owned by another account; it was renamed with {Suffix} and is not loaded",
+            file, root, ProgramDataAcl.QuarantineSuffix);
+    }
 }
 
 // Diagnostics settings come from appsettings / environment only (read before
