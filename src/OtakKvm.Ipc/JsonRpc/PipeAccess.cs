@@ -21,6 +21,8 @@ namespace OtakKvm.Ipc.JsonRpc;
 /// (a Service started from a console during development) or LocalSystem
 /// (the installed Service). A pipe created first by some other account is
 /// refused, which is the squatting protection CurrentUserOnly gave.</para>
+/// <para>After a client connects, the server also checks its Windows
+/// session; see <see cref="IsAllowedClient"/>.</para>
 /// </remarks>
 public static class PipeAccess
 {
@@ -65,23 +67,50 @@ public static class PipeAccess
 
     /// <summary>
     /// Whether a client in Windows session <paramref name="clientSessionId"/>
-    /// may use a server running in <paramref name="serverSessionId"/>.
+    /// with process id <paramref name="clientProcessId"/> may use a server
+    /// running in <paramref name="serverSessionId"/>: it is in the same
+    /// session, or it is the one process the server trusts
+    /// (<paramref name="trustedProcessId"/>; null or not positive: none).
     /// </summary>
     /// <remarks>
-    /// The DACL lets every INTERACTIVE user open the pipe, which includes
+    /// <para>The DACL lets every INTERACTIVE user open the pipe, which includes
     /// users of other (RDP / fast-user-switching) sessions. The session agent
     /// runs in the console session and a plain console run in the developer's
     /// session, so a client from any other session is not the user at this
-    /// keyboard and is refused.
+    /// keyboard and is refused.</para>
+    /// <para>The one exception is the installed Service: it runs in session 0,
+    /// launches the agent and asks the agent's pipe whether it is alive, so
+    /// the agent trusts its launcher's process id. That id cannot be reused
+    /// by another process while the agent runs, because the agent stops when
+    /// its launcher exits. An unknown client process id (0) never matches.</para>
     /// </remarks>
-    public static bool IsAllowedClientSession(uint clientSessionId, uint serverSessionId) =>
-        clientSessionId == serverSessionId;
+    public static bool IsAllowedClient(
+        uint clientSessionId, uint serverSessionId, uint clientProcessId, int? trustedProcessId) =>
+        clientSessionId == serverSessionId
+        || (trustedProcessId is > 0 && clientProcessId == (uint)trustedProcessId.Value);
 
     /// <summary>
     /// The default server-side check: the connected client runs in the
     /// server process's own session. Unknown (the query failed) is refused.
     /// </summary>
-    public static bool IsClientInServerSession(NamedPipeServerStream pipe, out uint clientSessionId)
+    public static bool IsClientInServerSession(NamedPipeServerStream pipe, out uint clientSessionId) =>
+        Authorize(pipe, ServerSessionId.Value, trustedProcessId: null, out clientSessionId);
+
+    /// <summary>
+    /// <see cref="IsClientInServerSession"/> that also accepts the process
+    /// <paramref name="trustedProcessId"/> from any session; see
+    /// <see cref="IsAllowedClient"/>. Null behaves like the default check.
+    /// </summary>
+    public static PipeClientAuthorizer AllowSessionOrProcess(int? trustedProcessId) =>
+        AllowSessionOrProcess(trustedProcessId, ServerSessionId.Value);
+
+    /// <summary>Test seam: <paramref name="serverSessionId"/> stands in for this process's session.</summary>
+    internal static PipeClientAuthorizer AllowSessionOrProcess(int? trustedProcessId, uint serverSessionId) =>
+        (NamedPipeServerStream pipe, out uint clientSessionId) =>
+            Authorize(pipe, serverSessionId, trustedProcessId, out clientSessionId);
+
+    private static bool Authorize(
+        NamedPipeServerStream pipe, uint serverSessionId, int? trustedProcessId, out uint clientSessionId)
     {
         ArgumentNullException.ThrowIfNull(pipe);
         if (!GetNamedPipeClientSessionId(pipe.SafePipeHandle, out clientSessionId))
@@ -90,7 +119,15 @@ public static class PipeAccess
             return false;
         }
 
-        return IsAllowedClientSession(clientSessionId, ServerSessionId.Value);
+        // The process id only matters for a client from another session.
+        uint clientProcessId = 0;
+        if (clientSessionId != serverSessionId && trustedProcessId is > 0
+            && !GetNamedPipeClientProcessId(pipe.SafePipeHandle, out clientProcessId))
+        {
+            clientProcessId = 0;
+        }
+
+        return IsAllowedClient(clientSessionId, serverSessionId, clientProcessId, trustedProcessId);
     }
 
     private static readonly Lazy<uint> ServerSessionId = new(() =>
@@ -103,4 +140,9 @@ public static class PipeAccess
     [return: System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.Bool)]
     private static extern bool GetNamedPipeClientSessionId(
         Microsoft.Win32.SafeHandles.SafePipeHandle pipe, out uint clientSessionId);
+
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)]
+    [return: System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.Bool)]
+    private static extern bool GetNamedPipeClientProcessId(
+        Microsoft.Win32.SafeHandles.SafePipeHandle pipe, out uint clientProcessId);
 }

@@ -12,6 +12,7 @@ using OtakKvm.Core.Diagnostics;
 using OtakKvm.Input;
 using OtakKvm.Ipc;
 using OtakKvm.Ipc.JsonRpc;
+using OtakKvm.Service.SessionAgent;
 using OtakKvm.Transport.Legacy.Crypto;
 using OtakKvm.Transport.Legacy.Server;
 using OtakKvm.Transport.Legacy.Session;
@@ -41,7 +42,8 @@ internal sealed class KvmWorker(
     ProfileStore profiles,
     MatrixStore matrixStore,
     LegacyEndpointHistory endpointHistory,
-    ConfigurationLocks locks) : BackgroundService
+    ConfigurationLocks locks,
+    AgentCommandLine? agent = null) : BackgroundService
 {
     // How long getAgentHealth waits for the hook thread; under the
     // launcher's own 5 s deadline for the whole answer (#15).
@@ -206,7 +208,12 @@ internal sealed class KvmWorker(
         }
 
         // ---- IPC ----
-        await using var ipcServer = new NdjsonRpcServer(OtakKvmIpcConstants.PipeName, logger);
+        // As the session agent, the launcher in session 0 must reach the pipe
+        // for its liveness check; every other client must be in this session.
+        await using var ipcServer = new NdjsonRpcServer(OtakKvmIpcConstants.PipeName, logger, new NdjsonRpcServerOptions
+        {
+            AuthorizeClient = PipeAccess.AllowSessionOrProcess(agent?.ParentProcessId),
+        });
         var localNativeServer = nativeServer;
         var localLegacyServer = legacyServer;
         var localMdns = mdns;

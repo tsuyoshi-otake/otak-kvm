@@ -94,6 +94,47 @@ public sealed class NdjsonRpcHardeningTests
     }
 
     [Fact]
+    public async Task ClientFromAnotherSession_IsServedOnlyWhenItIsTheTrustedProcess()
+    {
+        // The client is this test process. Naming a server session it is not
+        // in makes it a client from another session, as the launcher in
+        // session 0 is for the session agent.
+        using var self = System.Diagnostics.Process.GetCurrentProcess();
+        var ownSession = (uint)self.SessionId;
+        var otherSession = ownSession + 1;
+
+        (await PingsAsync(PipeAccess.AllowSessionOrProcess(Environment.ProcessId, otherSession))).ShouldBeTrue();
+        (await PingsAsync(PipeAccess.AllowSessionOrProcess(Environment.ProcessId + 1, otherSession))).ShouldBeFalse();
+        (await PingsAsync(PipeAccess.AllowSessionOrProcess(null, otherSession))).ShouldBeFalse();
+        (await PingsAsync(PipeAccess.AllowSessionOrProcess(null, ownSession))).ShouldBeTrue();
+    }
+
+    private static async Task<bool> PingsAsync(PipeClientAuthorizer authorize)
+    {
+        var pipeName = UniquePipeName();
+        await using var server = new NdjsonRpcServer(pipeName, options: new NdjsonRpcServerOptions
+        {
+            AuthorizeClient = authorize,
+        });
+        server.RegisterMethod<string>("ping", (_, _) => Task.FromResult("pong"));
+        server.Start();
+        await using var raw = await RawClient.ConnectAsync(pipeName);
+
+        try
+        {
+            await raw.WriteLineAsync("""{"jsonrpc":"2.0","id":1,"method":"ping"}""");
+        }
+        catch (IOException)
+        {
+            return false;   // the server already closed the pipe
+        }
+
+        var line = await raw.ReadLineAsync();
+        return line is not null
+            && JsonDocument.Parse(line).RootElement.GetProperty("result").GetString() == "pong";
+    }
+
+    [Fact]
     public async Task ClientThatStopsReading_IsDropped_AndOthersStillGetEveryPush()
     {
         var pipeName = UniquePipeName();

@@ -137,7 +137,7 @@ public sealed class NdjsonRpcServer : IAsyncDisposable
                 {
                     _logger.LogWarning(
                         KvmLogEvents.IpcClientRejected,
-                        "IPC client from session {ClientSession} refused: only clients in this process's session may connect",
+                        "IPC client from session {ClientSession} refused: only clients in this process's session (or the agent's launcher) may connect",
                         clientSession);
                     continue;   // finally disposes the pipe, which disconnects it
                 }

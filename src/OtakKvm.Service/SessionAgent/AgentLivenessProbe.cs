@@ -4,8 +4,10 @@ namespace OtakKvm.Service.SessionAgent;
 
 /// <summary>
 /// The launcher's liveness check over the agent's control pipe (#15). The
-/// pipe's DACL lets LocalSystem in, so the Service in session 0 reaches the
-/// agent it started in the console session.
+/// pipe's DACL lets LocalSystem in, and the agent accepts its launcher's
+/// process id from session 0 although other clients must share its session
+/// (PipeAccess.AllowSessionOrProcess), so the Service reaches the agent it
+/// started in the console session.
 /// </summary>
 internal static class AgentLivenessProbe
 {

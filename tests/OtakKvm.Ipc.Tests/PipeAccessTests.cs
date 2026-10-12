@@ -62,4 +62,19 @@ public sealed class PipeAccessTests
             && r.AccessControlType == AccessControlType.Allow
             && r.PipeAccessRights.HasFlag(PipeAccessRights.FullControl));
     }
+
+    [Theory]
+    [InlineData(1u, 1u, 0u, null, true)]          // same session
+    [InlineData(1u, 1u, 77u, 42, true)]           // same session, any process
+    [InlineData(0u, 1u, 42u, 42, true)]           // the trusted launcher from session 0
+    [InlineData(0u, 1u, 43u, 42, false)]          // another process from session 0
+    [InlineData(2u, 1u, 0u, 42, false)]           // another session, process unknown
+    [InlineData(0u, 1u, 42u, null, false)]        // nobody is trusted
+    [InlineData(0u, 1u, 0u, 0, false)]            // id 0 is "none", not "unknown"
+    [InlineData(0u, 1u, 4294967254u, -42, false)] // a negative id never matches
+    public void ClientCheck_AcceptsTheServerSessionAndTheTrustedProcessOnly(
+        uint clientSession, uint serverSession, uint clientProcess, int? trustedProcess, bool expected)
+    {
+        Assert.Equal(expected, PipeAccess.IsAllowedClient(clientSession, serverSession, clientProcess, trustedProcess));
+    }
 }
