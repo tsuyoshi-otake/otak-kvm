@@ -153,11 +153,23 @@ public static class KvmLogEvents
     /// <summary>Debug. An IPC client connected. (no properties)</summary>
     public static readonly EventId IpcClientConnected = new(5001, nameof(IpcClientConnected));
 
-    /// <summary>Debug. An IPC client disconnected. Reason (Closed | Cancelled | Failed), RemainingClients; Exception when Failed.</summary>
+    /// <summary>Debug. An IPC client disconnected. Reason (Closed | Cancelled | Failed | RequestTooLarge | NotifyTimeout), RemainingClients; Exception when Failed.</summary>
     public static readonly EventId IpcClientDisconnected = new(5002, nameof(IpcClientDisconnected));
 
     /// <summary>Information. An IPC client sent switchActiveMachine. Target. The request is accepted but not acted on (no switcher is bound to IPC), so no switch follows.</summary>
     public static readonly EventId IpcSwitchRequested = new(5003, nameof(IpcSwitchRequested));
+
+    /// <summary>Warning. A pipe client from another Windows session was refused. ClientSession (uint.MaxValue when it could not be read).</summary>
+    public static readonly EventId IpcClientRejected = new(5004, nameof(IpcClientRejected));
+
+    /// <summary>Warning. Creating or connecting a pipe instance failed; the accept loop backs off. Failures (in a row), RetryDelayMs, Exception.</summary>
+    public static readonly EventId IpcAcceptFailed = new(5005, nameof(IpcAcceptFailed));
+
+    /// <summary>Warning. A request line passed the size limit; the connection is closed. MaxChars.</summary>
+    public static readonly EventId IpcRequestTooLarge = new(5006, nameof(IpcRequestTooLarge));
+
+    /// <summary>Information. A client did not take a push notification in time and was disconnected. Method, TimeoutMs.</summary>
+    public static readonly EventId IpcNotifyTimedOut = new(5007, nameof(IpcNotifyTimedOut));
 
     // ---- 6xxx: clipboard ---------------------------------------------------
 

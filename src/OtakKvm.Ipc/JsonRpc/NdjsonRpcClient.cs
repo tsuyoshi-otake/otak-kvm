@@ -25,12 +25,14 @@ public sealed class NdjsonRpcClient : IAsyncDisposable
     private readonly string _pipeName;
     private readonly NamedPipeClientStream _pipe;
     private readonly StreamReader _reader;
+    private readonly BoundedLineReader _lines;
     private readonly StreamWriter _writer;
     private readonly ConcurrentDictionary<int, TaskCompletionSource<RpcResponse>> _pending = new();
     private readonly SemaphoreSlim _writeLock = new(1, 1);
     private readonly CancellationTokenSource _readCts = new();
     private readonly Task _readLoop;
     private int _nextId;
+    private int _malformedLines;
 
     public event EventHandler<RpcNotificationEventArgs>? NotificationReceived;
 
@@ -39,6 +41,7 @@ public sealed class NdjsonRpcClient : IAsyncDisposable
         _pipeName = pipeName;
         _pipe = pipe;
         _reader = new StreamReader(pipe, Encoding.UTF8, leaveOpen: true);
+        _lines = new BoundedLineReader(_reader);
         _writer = new StreamWriter(pipe, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false))
         {
             AutoFlush = true,
@@ -58,7 +61,10 @@ public sealed class NdjsonRpcClient : IAsyncDisposable
             serverName: ".",
             pipeName: pipeName,
             PipeDirection.InOut,
-            PipeOptions.Asynchronous);
+            PipeOptions.Asynchronous,
+            // The Service opens files the user names (uploadFile) as the
+            // user, not as LocalSystem; that needs an impersonation token.
+            System.Security.Principal.TokenImpersonationLevel.Impersonation);
 
         using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         if (connectTimeout is { } to)
@@ -146,7 +152,7 @@ public sealed class NdjsonRpcClient : IAsyncDisposable
                 string? line;
                 try
                 {
-                    line = await _reader.ReadLineAsync(ct).ConfigureAwait(false);
+                    line = await _lines.ReadLineAsync(ct).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException) when (ct.IsCancellationRequested)
                 {
@@ -154,6 +160,8 @@ public sealed class NdjsonRpcClient : IAsyncDisposable
                 }
                 catch (IOException)
                 {
+                    // Includes LineTooLongException: the stream cannot be
+                    // resynchronised, so the connection is finished.
                     break;
                 }
 
@@ -162,31 +170,7 @@ public sealed class NdjsonRpcClient : IAsyncDisposable
                     break;
                 }
 
-                // Notifications have no "id"; peek to decide.
-                using var doc = JsonDocument.Parse(line);
-                var root = doc.RootElement;
-                var hasId = root.TryGetProperty("id", out var idProp) && idProp.ValueKind != JsonValueKind.Null;
-
-                if (hasId)
-                {
-                    var resp = JsonSerializer.Deserialize<RpcResponse>(line, Options);
-                    if (resp?.Id is { } id && _pending.TryRemove(id, out var tcs))
-                    {
-                        tcs.TrySetResult(resp);
-                    }
-                }
-                else
-                {
-                    var req = JsonSerializer.Deserialize<RpcRequest>(line, Options);
-                    if (req is not null)
-                    {
-                        try
-                        {
-                            NotificationReceived?.Invoke(this, new RpcNotificationEventArgs(req.Method, req.Params));
-                        }
-                        catch { /* subscriber errors must not break the read loop */ }
-                    }
-                }
+                Dispatch(line);
             }
         }
         finally
@@ -198,6 +182,52 @@ public sealed class NdjsonRpcClient : IAsyncDisposable
             _pending.Clear();
         }
     }
+
+    /// <summary>
+    /// Route one inbound line. A line that is not valid JSON-RPC is counted
+    /// and skipped; it must not end the read loop, or every later response
+    /// and notification on this connection would be lost.
+    /// </summary>
+    private void Dispatch(string line)
+    {
+        try
+        {
+            // Notifications have no "id"; peek to decide.
+            using var doc = JsonDocument.Parse(line);
+            var root = doc.RootElement;
+            var hasId = root.ValueKind == JsonValueKind.Object
+                && root.TryGetProperty("id", out var idProp)
+                && idProp.ValueKind != JsonValueKind.Null;
+
+            if (hasId)
+            {
+                var resp = root.Deserialize<RpcResponse>(Options);
+                if (resp?.Id is { } id && _pending.TryRemove(id, out var tcs))
+                {
+                    tcs.TrySetResult(resp);
+                }
+            }
+            else
+            {
+                var req = root.Deserialize<RpcRequest>(Options);
+                if (req?.Method is not null)
+                {
+                    try
+                    {
+                        NotificationReceived?.Invoke(this, new RpcNotificationEventArgs(req.Method, req.Params));
+                    }
+                    catch { /* subscriber errors must not break the read loop */ }
+                }
+            }
+        }
+        catch (Exception ex) when (ex is JsonException or InvalidOperationException or FormatException)
+        {
+            Interlocked.Increment(ref _malformedLines);
+        }
+    }
+
+    /// <summary>Inbound lines skipped because they were not valid JSON-RPC.</summary>
+    public int MalformedLines => Volatile.Read(ref _malformedLines);
 
     public async ValueTask DisposeAsync()
     {

@@ -62,4 +62,45 @@ public static class PipeAccess
                 "The otak-kvm pipe is not owned by the Service account; refusing to use it.");
         }
     }
+
+    /// <summary>
+    /// Whether a client in Windows session <paramref name="clientSessionId"/>
+    /// may use a server running in <paramref name="serverSessionId"/>.
+    /// </summary>
+    /// <remarks>
+    /// The DACL lets every INTERACTIVE user open the pipe, which includes
+    /// users of other (RDP / fast-user-switching) sessions. The session agent
+    /// runs in the console session and a plain console run in the developer's
+    /// session, so a client from any other session is not the user at this
+    /// keyboard and is refused.
+    /// </remarks>
+    public static bool IsAllowedClientSession(uint clientSessionId, uint serverSessionId) =>
+        clientSessionId == serverSessionId;
+
+    /// <summary>
+    /// The default server-side check: the connected client runs in the
+    /// server process's own session. Unknown (the query failed) is refused.
+    /// </summary>
+    public static bool IsClientInServerSession(NamedPipeServerStream pipe, out uint clientSessionId)
+    {
+        ArgumentNullException.ThrowIfNull(pipe);
+        if (!GetNamedPipeClientSessionId(pipe.SafePipeHandle, out clientSessionId))
+        {
+            clientSessionId = uint.MaxValue;
+            return false;
+        }
+
+        return IsAllowedClientSession(clientSessionId, ServerSessionId.Value);
+    }
+
+    private static readonly Lazy<uint> ServerSessionId = new(() =>
+    {
+        using var self = System.Diagnostics.Process.GetCurrentProcess();
+        return (uint)self.SessionId;
+    });
+
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)]
+    [return: System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.Bool)]
+    private static extern bool GetNamedPipeClientSessionId(
+        Microsoft.Win32.SafeHandles.SafePipeHandle pipe, out uint clientSessionId);
 }

@@ -197,8 +197,12 @@ The Exception property, when listed, is the top-level `Exception` string.
 | Id | Name | Level | Meaning | Properties |
 |---|---|---|---|---|
 | 5001 | IpcClientConnected | Debug | An IPC client connected. | (none) |
-| 5002 | IpcClientDisconnected | Debug | An IPC client disconnected. | Reason (Closed / Cancelled / Failed), RemainingClients, Exception when Failed |
+| 5002 | IpcClientDisconnected | Debug | An IPC client disconnected. | Reason (Closed / Cancelled / Failed / RequestTooLarge / NotifyTimeout), RemainingClients, Exception when Failed |
 | 5003 | IpcSwitchRequested | Information | An IPC client sent switchActiveMachine. The request is accepted but not acted on (no switcher is bound to IPC), so no switch follows. | Target |
+| 5004 | IpcClientRejected | Warning | A pipe client from another Windows session (RDP, fast user switching) was refused before it could send anything. | ClientSession (4294967295 when it could not be read) |
+| 5005 | IpcAcceptFailed | Warning | Creating or connecting a pipe instance failed; the accept loop waits with exponential backoff and jitter before the next try. | Failures (in a row), RetryDelayMs, Exception |
+| 5006 | IpcRequestTooLarge | Warning | A request line passed the 1 MiB limit; the client gets an error response and the connection is closed. | MaxChars |
+| 5007 | IpcNotifyTimedOut | Information | A client did not take a push notification within the timeout and was disconnected so it cannot delay the other clients. | Method, TimeoutMs |
 
 ### 6xxx clipboard
 

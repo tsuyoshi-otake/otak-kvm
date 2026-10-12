@@ -77,6 +77,11 @@ internal sealed class TrayHost : IDisposable
 
     private async Task MaintainPushClientAsync(CancellationToken ct)
     {
+        // A Service that is down or restarting is retried with growing,
+        // jittered delays instead of every 3 s forever; a connection that
+        // answered a ping resets the delay.
+        var backoff = new OtakKvm.Core.ExponentialBackoff(
+            TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(30));
         while (!ct.IsCancellationRequested)
         {
             try
@@ -86,6 +91,7 @@ internal sealed class TrayHost : IDisposable
                 client.ClipboardTextReceived += OnClipboardTextReceived;
                 _pushClient = client;
                 await client.PingAsync(ct);
+                backoff.Reset();
 
                 while (!ct.IsCancellationRequested)
                 {
@@ -110,7 +116,7 @@ internal sealed class TrayHost : IDisposable
                 }
             }
 
-            try { await Task.Delay(TimeSpan.FromSeconds(3), ct); }
+            try { await Task.Delay(backoff.NextDelay(), ct); }
             catch (OperationCanceledException) { return; }
         }
     }

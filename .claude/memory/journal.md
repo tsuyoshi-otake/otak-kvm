@@ -228,3 +228,32 @@
 ## 2026-10-09 release v0.1.3
 - Commit 814a01a (session agent, MSI installer, IPC PipeAccess, clipboard text, tray) tagged v0.1.3 locally. No remote, so no push / GitHub release; the deliverable is build/installer/output/otak-kvm-0.1.3.msi (built from the same code; only docs changed after the build) and it is installed on this PC.
 - Learning: git has no user identity on this box; commit with `-c user.name=tsuyoshi-otake -c user.email=otak@odangoo.com` to match history instead of changing config.
+
+## 2026-10-12 stability-investigation: reconnect / self-diagnosis audit -> Issues #1-#24
+- Symptom: 2026-10-11 22:39 the Legacy link to <peer-PC> stayed down 10 h (recovered only after the peer rebooted); 10-12 12:40 and 12:53 the peer reset the connection right after an edge switch.
+- Investigation (automated: code reading by three review agents, every key claim re-checked against source, plus log aggregation over service/diag logs 10-08..10-12; nothing reproduced on hardware):
+  - DNS per candidate (`LegacyPeer.cs:220` connects by hostname) and no last-known-good endpoint: 11001 on every candidate, ~46 s cycle, 3,335 all-11001 attempts; the name resolves only to a link-local IPv6 with a changing zone id.
+  - No liveness detection: 27/31 drops are Read 10060 detected ~20 s late; unbounded send channels.
+  - Echo guard keys on (Origin, ms timestamp): Health showed echoDropped=643 vs routedLocal=38513, i.e. real local events dropped.
+  - No held-key release on ownership change or session loss (`InputEngine.cs:105-121`, `ModifierState.Reset` uncalled).
+  - IPC pipe grants INTERACTIVE ReadWrite while `uploadFile` reads any path as SYSTEM and `getProfile` returns security codes.
+  - Matrix ghosts (13 nameless of 15 slots) cause NoLiveSession refusals; `switchActiveMachine` is a stub; `appsettings.Development.json` tracked despite `.gitignore`.
+- Outcome: no code changed. Private repo tsuyoshi-otake/otak-kvm created and pushed (master, runtime-fixes-diagnostics-tla, tag v0.1.3); Issues #1-#23 filed (hostnames/IDs masked; scanned for leaks: 0 hits) with tracking Issue #24. Recommended order: #17, #9+#10, #1+#3, #2, #14.
+- Learning: in the "N further refusal(s) not logged" flush the refusals belong to the window before the flush, not to the moment it is printed; read the timestamps of the suppressed window before concluding anything about post-reconnect behaviour.
+- Note: released code (v0.1.3) lives on runtime-fixes-diagnostics-tla; master is 7 commits behind.
+
+## 2026-10-12 stability-investigation (round 2): overlooked areas -> Issues #25-#40
+- Trigger: user asked "anything else overlooked?" after #1-#24. Round 1 had looked only at reconnect, liveness, input and IPC.
+- Investigation (automated: code reading by review agents over Native QUIC/pairing, the 15100 clipboard channel, MWB crypto, input hooks/DPI, installer/release and dependencies; key claims re-checked against source; `icacls` on %ProgramData%\otak-kvm; `dotnet list package --vulnerable --include-transitive` found 0 vulnerable packages in 19 projects; no hardware reproduction).
+- Root causes found (confirmed by reading unless marked suspected):
+  - Captured input is dispatched with Target=None, which the router broadcasts and Legacy maps to ID_ALL (#25). With 3+ PCs every peer gets keystrokes.
+  - %ProgramData%\otak-kvm inherits Users RX + create-files, and profiles hold security codes in plaintext (#26).
+  - Native: PeerHello is accepted without pinning while an invite is open (#27); the PIN is sent in plaintext to an unauthenticated server with no attempt limit (#28); there is no dialer, and the cert is regenerated on every start (#29). Handshake, teardown and save are incomplete (#30). SubnetValidator handles IPv6, v4-mapped and link-local addresses wrongly (v4-mapped and IPv6 suspected), and some tests always pass (#31).
+  - 15100 has no subnet validator, size cap or timeout, and the receiver writes files unsafely (#32). PBKDF2 runs before authentication with no rate limit, and the firewall rule allows any profile (#33). The 16-char minimum is enforced only in the UI, and saving a profile overrides env settings (#34). The agent keeps the full SYSTEM token (#35).
+  - Hook callbacks do heavy work with no watchdog (#36). The agent is not DPI-aware (#37, impact suspected). ModifierState.Reset is never called on lock/UAC (#38).
+  - No tray autostart, uninstall cleanup or signing, and release.yml (Velopack, app only) contradicts the MSI (#39). No lockfile, RC1 packages, no CI audit (#40).
+- Outcome: no code changed. Issues #25-#40 filed with the expected numbers. Comment added on #23 (unused clipboard accessors, Updater). Tracking #24 updated with the revised order (#17+#26, #9+#10, #1+#3, #2, #14+#36, #25, Native #27-#30) and the areas not yet reviewed. Leak scan of every new body: 0 hits (hostname, username, IP, email, UUID, local paths).
+- Learnings:
+  - Check cross-references against `gh issue list` before filing. Drafts had pointed at #13/#20 for logs/diagnostics; the right ones are #16/#14.
+  - `OtakKvmOptions` lives in OtakKvm.Service, not Core.
+  - Long Japanese bodies: several heredocs in one bash call failed with "unexpected EOF". Use the Write tool, one file per call.
