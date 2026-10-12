@@ -291,6 +291,26 @@ public sealed class MachineSwitcher
     }
 
     /// <summary>
+    /// Move the input to <paramref name="target"/> (this machine or a peer
+    /// with a live session), whether or not it has a matrix slot. Used by
+    /// the service API. A peer without a live session is refused, as on
+    /// every other path.
+    /// </summary>
+    /// <returns>True when ownership changed; false when it was refused or
+    /// <paramref name="target"/> already owned the input.</returns>
+    /// <exception cref="ArgumentException"><paramref name="target"/> is
+    /// <see cref="MachineId.None"/>; ALL PC mode has <see cref="ToggleAllPcMode"/>.</exception>
+    public bool SwitchToMachine(MachineId target, SwitchTrigger trigger = SwitchTrigger.Api)
+    {
+        if (target == MachineId.None)
+        {
+            throw new ArgumentException("Use ToggleAllPcMode for ALL PC mode.", nameof(target));
+        }
+
+        return SwitchTo(target, null, trigger);
+    }
+
+    /// <summary>
     /// Reclaim focus to the local machine. Used when a remote peer
     /// completes its edge-crossing back home, or when the user hits the
     /// self-slot hotkey.

@@ -401,17 +401,10 @@ internal sealed class KvmWorker(
                 "Matrix saved ({Width}x{Height}, {Count} slots)", matrix.Width, matrix.Height, matrix.Slots.Count);
             return Task.FromResult(true);
         });
-        ipcServer.RegisterMethod<bool>("switchActiveMachine", (p, _) =>
-        {
-            // Phase A: no live switcher yet (wired when CaptureInput=true in
-            // a follow-up). Accept the request but treat as informational.
-            var id = p?.GetProperty("machineId").GetUInt32() ?? 0;
-            logger.LogInformation(
-                KvmLogEvents.IpcSwitchRequested,
-                "switchActiveMachine requested for {Target}; accepted but not acted on (no switcher is bound to IPC)",
-                new MachineId(id));
-            return Task.FromResult(true);
-        });
+        // The switcher is built after the server starts; requests fail with
+        // an error until it is bound below (#13).
+        var switchRequests = new IpcSwitchHandler(logger);
+        ipcServer.RegisterMethod<bool>("switchActiveMachine", switchRequests.HandleAsync);
         var uploads = new FileUploadHandler(opts, () => router.Peers, router.SelfId, selfName, logger);
         ipcServer.RegisterMethod<bool>("uploadFile", uploads.HandleAsync);
 
@@ -646,6 +639,8 @@ internal sealed class KvmWorker(
             logger.LogInformation(
                 "Input capture disabled (set OtakKvm:CaptureInput=true to enable).");
         }
+
+        switchRequests.Bind(switcher, ownership, captureEnabled: opts.CaptureInput);
 
         try
         {

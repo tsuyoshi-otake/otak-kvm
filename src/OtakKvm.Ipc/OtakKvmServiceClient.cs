@@ -241,7 +241,11 @@ public sealed class OtakKvmServiceClient : IAsyncDisposable
         CallAsync<bool>("saveMatrix", new { layout }, ct);
 
     /// <summary>
-    /// Force a focus switch to <paramref name="machineId"/>. 0 = self.
+    /// Move the input to <paramref name="machineId"/> (0 = the Service's own
+    /// PC). Returns <see langword="true"/> when that machine has the input
+    /// afterwards and <see langword="false"/> when the switch was refused
+    /// (no live session to it). Fails with an error while the Service is
+    /// starting or when its input capture is off.
     /// </summary>
     public Task<bool> SwitchActiveMachineAsync(uint machineId, CancellationToken ct = default) =>
         CallAsync<bool>("switchActiveMachine", new { machineId }, ct);

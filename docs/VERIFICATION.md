@@ -242,11 +242,11 @@ M3 は第 2 ラウンドの結果（KILLED）で 1 回だけ数える。第 1 �
 
 | 項目 | 内容 | 状態 |
 |---|---|---|
-| ブロードキャスト入力 | ローカルで捕捉した入力は `Target = None`。ピアが 2 台以上だと全員に届く | 未対応 |
+| ブロードキャスト入力 | ローカルで捕捉した入力は入力の持ち主宛てになり、`Target = None` は ALL PC モードだけ（#25、`CapturedInputGate`）。自動テストのみで、3 台以上の実機では未確認 | 対応済み（実機未検証） |
 | F4 受信・送信セッションの ID 衝突 | 同じ相手と受信・送信の両方で生きたセッションができると、後の方が拒否され、送信側は接続したままルーティングされない | 仕様判断待ち |
 | MWB 1 台に 2 セッション | 受信と送信で異なる MachineId になることがある。9004 で警告するが統合はしない | 未対応（ログで検出可能） |
 | Legacy への `MachineFocusEvent` | MWB の線上形式に対応が無く、Legacy 相手には入口座標が伝わらない | 未対応 |
-| IPC `switchActiveMachine` | スタブのまま | 未対応 |
+| IPC `switchActiveMachine` | `MachineSwitcher` 経由で入力を移す（#13、`IpcSwitchHandler`）。生きたセッションの無い相手は false、起動中・捕捉オフ・不正な要求はエラー。パイプに接続できる INTERACTIVE ユーザー（RDP を含む）は誰でも呼べる。自動テストのみで実機未確認 | 対応済み（実機未検証） |
 | セッション 0 の `SendInput` | サービスとして動かすと注入が効かない（ユーザーセッション実行が必要） | 設計上の制約 |
 | `PairingFlowTests.PairAsync_ValidPin_BothSidesPersistFingerprint` | 並列負荷下で `QuicException` により 1 回失敗。単独実行では成功。HEAD 基準でも再現したため今回の変更とは無関係だが、原因は未調査 | 未調査 |
 | `PairingFlowTests.PairAsync_WrongPin_IsRejectedWithReason` | 2026-10-08 の最終検証の全体実行で `QuicException: Connection aborted by peer` により 1 回失敗。単独で 3 回再実行し 3 回とも成功。CLAUDE.md では既知の不安定テストとして扱われているが、原因の裏付けは無い | 未調査 |

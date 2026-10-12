@@ -171,7 +171,7 @@ public static class KvmLogEvents
     /// <summary>Debug. An IPC client disconnected. Reason (Closed | Cancelled | Failed | RequestTooLarge | NotifyTimeout), RemainingClients; Exception when Failed.</summary>
     public static readonly EventId IpcClientDisconnected = new(5002, nameof(IpcClientDisconnected));
 
-    /// <summary>Information. An IPC client sent switchActiveMachine. Target. The request is accepted but not acted on (no switcher is bound to IPC), so no switch follows.</summary>
+    /// <summary>Information. An IPC client asked to move the input (switchActiveMachine). Target, Result (Switched | AlreadyActive | Refused | NotReady | CaptureOff | InvalidRequest).</summary>
     public static readonly EventId IpcSwitchRequested = new(5003, nameof(IpcSwitchRequested));
 
     /// <summary>Warning. A pipe client from another Windows session was refused. ClientSession (uint.MaxValue when it could not be read).</summary>
