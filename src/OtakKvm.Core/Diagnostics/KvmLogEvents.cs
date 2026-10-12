@@ -251,8 +251,17 @@ public static class KvmLogEvents
     /// <summary>Information. Local clipboard text from the user session was sent to the peers. Chars. Never the text.</summary>
     public static readonly EventId ClipboardPublished = new(6002, nameof(ClipboardPublished));
 
-    /// <summary>Warning. Clipboard text was not shared. Direction (Inbound | Outbound), Reason (Disabled | TooLarge | Undecodable | NoUserSession), Size (chars, or payload bytes for TooLarge / Undecodable on the wire). Never the text.</summary>
+    /// <summary>Warning. Clipboard text was not shared. Direction (Inbound | Outbound), Reason (Disabled | TooLarge | Undecodable | NoUserSession | Unsupported), Size (chars, or payload bytes for TooLarge / Undecodable on the wire and for Unsupported 15100 transfers). Never the text.</summary>
     public static readonly EventId ClipboardDropped = new(6003, nameof(ClipboardDropped));
+
+    /// <summary>Warning for SubnetPolicy, TooLarge and Error, Information otherwise. A connection to the MWB clipboard/file port (15100) ended without a transfer. Endpoint, Reason (SubnetPolicy | SetupTimeout | UnknownScheme | Malformed | TooLarge | IdleTimeout | TransferTimeout | PeerClosed | Error), ElapsedMs, Exception (Error only). Never the label.</summary>
+    public static readonly EventId ClipboardTransferRejected = new(6004, nameof(ClipboardTransferRejected));
+
+    /// <summary>Information. A complete transfer arrived on the MWB clipboard/file port (15100). Kind (Text | Image | File | Other), Bytes, PeerId, Name, Compat, ElapsedMs. Never the label, file name or content.</summary>
+    public static readonly EventId ClipboardTransferReceived = new(6005, nameof(ClipboardTransferReceived));
+
+    /// <summary>Information when saved, Warning otherwise. What happened to a file received on 15100. Outcome (Saved | UnsafeName | WriteFailed), PeerId, Bytes, ExceptionType (WriteFailed only; never the message, which names the path). Never the file name or path.</summary>
+    public static readonly EventId ReceivedFile = new(6006, nameof(ReceivedFile));
 
     // ---- 9xxx: health ------------------------------------------------------
 

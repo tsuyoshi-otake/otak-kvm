@@ -176,11 +176,14 @@ something already exists:
 - Hotkeys: `OtakKvm.Input/Hotkeys/HotkeyProcessor.cs` (11 hardcoded
   combos; `HotkeysView` is currently read-only reference)
 - MWB clipboard / file transfer: `OtakKvm.Transport.Legacy/Clipboard/`
-  (header + handshake + channel client/server). Receiver writes
-  `file:*` labels under `%USERPROFILE%\Downloads\otak-kvm\`.
+  (header + handshake + channel client/server). The 15100 server's
+  limits (100 MB, setup / idle / whole-transfer deadlines, 4 at once)
+  are `LegacyClipboardLimits`; `OtakKvm.Service/ReceivedTransferHandler.cs`
+  saves `file:*` labels through `ReceivedFileStore` (safe name, never
+  overwrites) under `%USERPROFILE%\Downloads\otak-kvm\`.
 - Profiles / matrix persistence: `OtakKvm.Service/{ProfileStore,MatrixStore}.cs`
 - Subnet gate: `OtakKvm.Transport.Native/Validation/SubnetValidator.cs`
-  (wired into both QUIC and Legacy inbound accept paths)
+  (wired into the QUIC, Legacy control and 15100 clipboard accept paths)
 
 Style knobs: `Directory.Build.props` sets `TreatWarningsAsErrors=true` but
 relaxes style analyzers (`EnforceCodeStyleInBuild=false`). If you tighten

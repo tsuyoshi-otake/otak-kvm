@@ -176,6 +176,7 @@ internal sealed class KvmWorker(
         }
 
         OtakKvm.Transport.Legacy.Clipboard.LegacyClipboardChannelServer? clipboardServer = null;
+        Task? clipboardRun = null;
         if (sharedCodeUsable)
         {
             var clipboardEndpoint = new IPEndPoint(IPAddress.IPv6Any, opts.LegacyClipboardPort);
@@ -184,9 +185,9 @@ internal sealed class KvmWorker(
                 var clipCtx = new OtakKvm.Transport.Legacy.Clipboard.LegacyPeerLite(
                     router.SelfId, selfName, opts.LegacySecurityCode!, opts.LegacyCompat);
                 clipboardServer = new OtakKvm.Transport.Legacy.Clipboard.LegacyClipboardChannelServer(
-                    clipCtx, clipboardEndpoint, logger);
+                    clipCtx, clipboardEndpoint, logger, inboundValidator);
                 clipboardServer.Start();
-                _ = RunClipboardAcceptLoopAsync(clipboardServer, stoppingToken);
+                clipboardRun = RunClipboardServerAsync(clipboardServer, stoppingToken);
                 logger.LogInformation(
                     "Legacy clipboard/file listener up on {Endpoint}",
                     clipboardServer.LocalEndPoint);
@@ -725,6 +726,12 @@ internal sealed class KvmWorker(
             await clipboardServer.DisposeAsync().ConfigureAwait(false);
         }
 
+        if (clipboardRun is not null)
+        {
+            // Returns once the transfers in progress have seen the stop.
+            await clipboardRun.ConfigureAwait(false);
+        }
+
         if (nativeServer is not null)
         {
             await nativeServer.DisposeAsync().ConfigureAwait(false);
@@ -744,54 +751,20 @@ internal sealed class KvmWorker(
         nativeCert?.Dispose();
     }
 
-    private async Task RunClipboardAcceptLoopAsync(
+    private async Task RunClipboardServerAsync(
         OtakKvm.Transport.Legacy.Clipboard.LegacyClipboardChannelServer server,
         CancellationToken ct)
     {
-        var downloadsDir = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
-            "Downloads", "otak-kvm");
-
-        while (!ct.IsCancellationRequested)
+        var handler = new ReceivedTransferHandler(
+            logger,
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads", "otak-kvm"));
+        try
         {
-            try
-            {
-                var transfer = await server.AcceptOneAsync(ct).ConfigureAwait(false);
-                var label = transfer.Header.Label ?? string.Empty;
-
-                if (label.StartsWith("file:", StringComparison.Ordinal))
-                {
-                    var fileName = Path.GetFileName(label.Substring(5));
-                    if (string.IsNullOrWhiteSpace(fileName))
-                    {
-                        logger.LogWarning(
-                            "Clipboard file transfer from {Peer} had empty name; dropped",
-                            transfer.PeerName);
-                        continue;
-                    }
-
-                    Directory.CreateDirectory(downloadsDir);
-                    var path = Path.Combine(downloadsDir, fileName);
-                    await File.WriteAllBytesAsync(path, transfer.Payload, ct).ConfigureAwait(false);
-                    logger.LogInformation(
-                        "Received file from {Peer}: {Path} ({Bytes} bytes)",
-                        transfer.PeerName, path, transfer.Payload.Length);
-                }
-                else
-                {
-                    logger.LogInformation(
-                        "Received clipboard from {Peer}: label='{Label}' {Bytes} bytes (system-clipboard wiring pending)",
-                        transfer.PeerName, label, transfer.Payload.Length);
-                }
-            }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested)
-            {
-                return;
-            }
-            catch (Exception ex)
-            {
-                logger.LogWarning(ex, "Clipboard accept loop: one transfer failed");
-            }
+            await server.RunAsync(handler.HandleAsync, ct).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            logger.LogError(ex, "The legacy clipboard listener stopped");
         }
     }
 

@@ -275,13 +275,19 @@ The Exception property, when listed, is the top-level `Exception` string.
 
 ### 6xxx clipboard
 
-Clipboard content is never logged: only its size.
+Clipboard content is never logged: only its size. For transfers on the
+MWB clipboard/file port (15100) neither the label nor the file name is
+logged either, since a label carries the file name: only the kind and
+the size.
 
 | Id | Name | Level | Meaning | Properties |
 |---|---|---|---|---|
 | 6001 | ClipboardReceived | Information | Remote clipboard text was handed to the user session (tray app), which sets the clipboard. | Origin, Chars |
 | 6002 | ClipboardPublished | Information | Local clipboard text from the user session was sent to the peers. | Chars |
-| 6003 | ClipboardDropped | Warning | Clipboard text was not shared. | Direction (Inbound / Outbound), Reason (Disabled / TooLarge / Undecodable / NoUserSession), Size (chars; payload bytes for TooLarge / Undecodable on the wire) |
+| 6003 | ClipboardDropped | Warning | Clipboard text was not shared. Unsupported: a text or image transfer arrived on 15100, which only receives files so far. | Direction (Inbound / Outbound), Reason (Disabled / TooLarge / Undecodable / NoUserSession / Unsupported), Size (chars; payload bytes for TooLarge / Undecodable on the wire and for Unsupported) |
+| 6004 | ClipboardTransferRejected | Warning (SubnetPolicy, TooLarge, Error), Information otherwise | A connection to 15100 ended without a transfer. SubnetPolicy: the address failed the same-subnet gate. SetupTimeout: scheme detection, handshake and header took longer than 10 s. UnknownScheme: no MWB scheme decrypted the first packet (different key, or not MWB). Malformed: the handshake or header did not parse. TooLarge: the header announced more than 100 MB, or a negative size, so nothing was allocated. IdleTimeout: 30 s passed without payload data. TransferTimeout: the transfer passed 10 minutes in all. PeerClosed: the peer hung up early. The listener keeps accepting after every one of them. | Endpoint, Reason, ElapsedMs, Exception (Error only) |
+| 6005 | ClipboardTransferReceived | Information | A complete transfer arrived on 15100 and is handed on (files to 6006, the rest to 6003 Unsupported). | Kind (Text / Image / File / Other), Bytes, PeerId, Name, Compat, ElapsedMs |
+| 6006 | ReceivedFile | Information (Saved), Warning otherwise | What happened to a received file. Saved: written under Downloads\otak-kvm; an existing file of the same name is kept and the new one is saved as `name (1).ext` and so on. Folders in the sent name are dropped and only its last part is used. UnsafeName: that part was empty, a reserved device name (CON, NUL, COM1, ...), contained a character Windows does not allow (such as `:`), ended in a dot or a space, or was longer than 240 characters. WriteFailed: the folder or the file could not be written. | Outcome, PeerId, Bytes, ExceptionType (WriteFailed only; never the message, which names the path) |
 
 ### 9xxx health
 

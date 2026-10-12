@@ -31,7 +31,7 @@ namespace OtakKvm.Service;
 internal sealed class FileUploadHandler
 {
     /// <summary>MWB refuses to send a dropped file over 100 MB.</summary>
-    public const long MaxFileBytes = 100L * 1024 * 1024;
+    public const long MaxFileBytes = LegacyClipboardHeader.MaxDataSize;
 
     private readonly OtakKvmOptions _options;
     private readonly Func<IEnumerable<IPeer>> _livePeers;
@@ -95,7 +95,7 @@ internal sealed class FileUploadHandler
         var address = await ResolveKnownTargetAsync(host.Trim(), ct).ConfigureAwait(false);
         var bytes = await ReadAsCallerAsync(caller, path, ct).ConfigureAwait(false);
         var name = Path.GetFileName(path);
-        var header = new LegacyClipboardHeader(bytes.Length, $"file:{name}");
+        var header = LegacyClipboardHeader.ForFile(bytes.Length, name);
         var compat = LegacyCompatPlanner.ForUpload(
             _livePeers().OfType<LegacyPeer>().Select(peer => (peer.RemoteEndpoint, peer.Compat)),
             address,
