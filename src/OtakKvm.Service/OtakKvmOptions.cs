@@ -50,6 +50,17 @@ public sealed class OtakKvmOptions
     public int LegacyClipboardPort { get; set; } = 15100;
 
     /// <summary>
+    /// Seconds without any packet after which a legacy session is closed
+    /// and redialled, even when the peer never heartbeats steadily; 0 (the
+    /// default) is off. Only set it when every legacy peer sends something
+    /// at least that often: MWB heartbeats only every 1 to 5 minutes, and
+    /// not at all to a machine missing from its own matrix. Peers that
+    /// heartbeat every few seconds (otak-kvm) are closed after 15 s of
+    /// silence regardless, and a vanished host is found by TCP probes.
+    /// </summary>
+    public int LegacyMaxSilenceSeconds { get; set; }
+
+    /// <summary>
     /// MWB "Share clipboard": exchange clipboard text with the peers through
     /// the tray app. False refuses both directions.
     /// </summary>

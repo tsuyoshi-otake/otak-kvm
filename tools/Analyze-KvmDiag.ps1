@@ -178,7 +178,7 @@ if ($Since) {
 
 # Everything below this set is skipped by a cheap substring test, without parsing JSON.
 $relevantIds = [System.Collections.Generic.HashSet[int]]::new([int[]](
-        1001, 1003, 1005, 1010, 1013, 1014, 1015, 1016, 1017, 1018, 1021, 1022, 1028, 1029, 1030, 1031,
+        1001, 1003, 1005, 1010, 1013, 1014, 1015, 1016, 1017, 1018, 1021, 1022, 1028, 1029, 1030, 1031, 1032,
         2002, 2003, 2004, 2005, 3001, 3002, 3003, 3004, 3010, 3020, 4001, 4002, 5003, 9001, 9002, 9003, 9004))
 $levelCounts = [ordered]@{ Verbose = 0; Debug = 0; Information = 0; Warning = 0; Error = 0; Fatal = 0 }
 $events = [System.Collections.Generic.List[DiagEvent]]::new()
@@ -595,7 +595,7 @@ else {
 # ---- sessions per peer
 Write-Section 'Sessions by peer (attach / detach / reconnect, with reasons)'
 $byPeer = [ordered]@{}
-foreach ($e in (Select-ById @(1001, 1003, 1005, 1013, 1014, 1021, 1022, 3020))) {
+foreach ($e in (Select-ById @(1001, 1003, 1005, 1013, 1014, 1021, 1022, 1032, 3020))) {
     $k = $e.P['PeerId']
     if (-not $k) { continue }
     if (-not $byPeer.Contains($k)) { $byPeer[$k] = [System.Collections.Generic.List[object]]::new() }
@@ -623,9 +623,15 @@ foreach ($k in $byPeer.Keys) {
             }
             1005 { $text = 'detach handler failed'; $key = '1005' }
             1013 { $text = 'reconnect OK     host={0} after {1} failed round(s)' -f $e.P['Host'], ([int]$e.P['Attempt'] - 1) }
-            1014 { $text = 'reconnector saw the session drop' }
+            1014 { $text = 'reconnector saw the session drop ({0})' -f ($e.P['DetectedBy'] ?? 'unknown') }
             1021 { $text = 'pump ended       {0}: {1}' -f $e.P['Pump'], $e.P['Reason'] }
-            1022 { $text = 'PUMP FAILED      {0}: {1} {2}' -f $e.P['Pump'], $e.P['Reason'], (Limit-Text (Get-FirstLine $e.Ex) 90) }
+            1022 {
+                $detail = if ($e.P['SilenceMs']) { 'silent {0} ms, limit {1} ms' -f $e.P['SilenceMs'], $e.P['LimitMs'] }
+                elseif ($e.P['TimeoutMs']) { 'write blocked {0} ms' -f $e.P['TimeoutMs'] }
+                else { Limit-Text (Get-FirstLine $e.Ex) 90 }
+                $text = 'PUMP FAILED      {0}: {1} {2}' -f $e.P['Pump'], $e.P['Reason'], $detail
+            }
+            1032 { $text = 'send queue full  {0} events waiting, merging mouse moves' -f $e.P['Capacity']; $key = '1032' }
             3020 { $text = 'OWNER LOST       cursor control returned to the local machine' }
         }
 
@@ -660,7 +666,7 @@ foreach ($h in $hostEvents.Keys) {
                 $at = if ($e.P['Address']) { ' at {0} port {1}' -f $e.P['Address'], $e.P['Port'] } else { '' }
                 $text = 'connected       peer {0}{1} after {2} failed round(s)' -f (Format-Machine $e.P['PeerId']), $at, ([int]$e.P['Attempt'] - 1)
             }
-            1014 { $text = 'session dropped   peer {0}' -f (Format-Machine $e.P['PeerId']) }
+            1014 { $text = 'session dropped   peer {0} (seen by {1})' -f (Format-Machine $e.P['PeerId']), ($e.P['DetectedBy'] ?? 'unknown') }
             1015 {
                 $why = if ($e.P['Reason']) { '[{0}] ' -f $e.P['Reason'] } else { '' }
                 $text = 'round FAILED     {0}{1}' -f $why, (Limit-Text ([string]$e.P['Error'])); $key = '1015|' + $e.P['Error']

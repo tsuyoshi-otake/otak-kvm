@@ -121,7 +121,8 @@ internal sealed class KvmWorker(
                 var legacyCtx = new LegacyPeerContext(
                     router.SelfId, selfName, opts.LegacySecurityCode!, clock,
                     opts.LegacyCompat, SendKeepAlive: true,
-                    InboundIpValidator: inboundValidator);
+                    InboundIpValidator: inboundValidator,
+                    Liveness: LegacyLivenessFrom(opts));
                 legacyServer = new LegacyTcpServer(
                     legacyCtx, new IPEndPoint(IPAddress.Any, opts.LegacyListenPort), logger);
                 legacyServer.Start();
@@ -447,7 +448,7 @@ internal sealed class KvmWorker(
                 var peerCodeLocal = peerCode!;   // capture non-null for the closure
                 LegacyPeerContext BuildContext(MwbCompat compat) =>
                     new(router.SelfId, selfName, peerCodeLocal, clock,
-                        compat, SendKeepAlive: true);
+                        compat, SendKeepAlive: true, Liveness: LegacyLivenessFrom(opts));
 
                 var reconnector = new LegacyReconnector(
                     entry.Host, candidates, BuildContext,
@@ -852,6 +853,12 @@ internal sealed class KvmWorker(
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
     }
+
+    /// <summary>Liveness for every legacy session: the defaults plus <see cref="OtakKvmOptions.LegacyMaxSilenceSeconds"/> when it is above 0.</summary>
+    internal static LegacyLiveness LegacyLivenessFrom(OtakKvmOptions opts) => LegacyLiveness.Default with
+    {
+        MaxSilence = opts.LegacyMaxSilenceSeconds > 0 ? TimeSpan.FromSeconds(opts.LegacyMaxSilenceSeconds) : null,
+    };
 
     private static MachineId ResolveSelfId()
     {

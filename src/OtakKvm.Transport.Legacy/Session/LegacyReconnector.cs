@@ -473,10 +473,11 @@ public sealed class LegacyReconnector : IAsyncDisposable
                 // FIN; but if the OS hangs the kernel read (heavy CPU
                 // contention) we might never observe the FIN. Poll the
                 // socket as a belt-and-braces drop detector.
-                await WaitForPeerDropAsync(peer, ct).ConfigureAwait(false);
+                var detectedBy = await WaitForPeerDropAsync(
+                    peer.Incoming.Completion, () => peer.IsTcpConnected, DropPollInterval, ct).ConfigureAwait(false);
                 _logger.LogInformation(
                     KvmLogEvents.ReconnectPeerDropped,
-                    "Legacy reconnector: peer {PeerId} dropped", peer.Id);
+                    "Legacy reconnector: peer {PeerId} dropped (seen by {DetectedBy})", peer.Id, detectedBy);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
@@ -587,29 +588,38 @@ public sealed class LegacyReconnector : IAsyncDisposable
         }
     }
 
-    private static async Task WaitForPeerDropAsync(LegacyPeer peer, CancellationToken ct)
+    private static readonly TimeSpan DropPollInterval = TimeSpan.FromSeconds(1);
+
+    /// <summary>
+    /// Waits until the session is over and says how that was seen:
+    /// <c>Session</c> when the peer ended it (its 1021 / 1022 line has the
+    /// reason), <c>SocketPoll</c> when the socket was found closed first.
+    /// </summary>
+    internal static async Task<string> WaitForPeerDropAsync(
+        Task sessionEnded, Func<bool> isTcpConnected, TimeSpan pollInterval, CancellationToken ct)
     {
-        var pollInterval = TimeSpan.FromSeconds(1);
         while (!ct.IsCancellationRequested)
         {
             var winner = await Task.WhenAny(
-                peer.Incoming.Completion,
+                sessionEnded,
                 Task.Delay(pollInterval, ct)).ConfigureAwait(false);
 
-            if (winner == peer.Incoming.Completion)
+            if (winner == sessionEnded)
             {
-                return;
+                return "Session";
             }
 
-            if (!peer.IsTcpConnected)
+            if (!isTcpConnected())
             {
                 // Kernel hasn't delivered FIN to the blocked read yet. Return
                 // so the caller's finally disposes the peer; LegacyPeer's
                 // teardown is bounded (it closes the socket to unblock a
                 // wedged pump) and idempotent.
-                return;
+                return "SocketPoll";
             }
         }
+
+        throw new OperationCanceledException(ct);
     }
 
     public async ValueTask DisposeAsync()

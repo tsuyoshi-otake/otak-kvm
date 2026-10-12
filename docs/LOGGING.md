@@ -151,15 +151,15 @@ The Exception property, when listed, is the top-level `Exception` string.
 | 1011 | ReconnectCandidateProbing | Debug | Probing one candidate on one resolved address. The host is looked up once per round; an endpoint that refused or timed out is not dialled again for another compat in the same round. | Host, Address, Port, Compat |
 | 1012 | ReconnectCandidateRejected | Debug | One candidate did not accept on one address. | Host, Address, Port, Compat, Reason (Unreachable / Timeout / Refused / Handshake / Other), Exception |
 | 1013 | ReconnectConnected | Information | Reconnect connect succeeded. | Host, Address, Port (the endpoint actually dialled; an IPv6 address carries its zone id), Attempt (1-based round it connected on; 1 = first try), PeerId, Name |
-| 1014 | ReconnectPeerDropped | Information | A connected session dropped and the loop will redial. | PeerId |
+| 1014 | ReconnectPeerDropped | Information | A connected session dropped and the loop will redial. | PeerId, DetectedBy (Session: the session ended itself, its 1021 / 1022 line says why; SocketPoll: the 1 s socket poll found the connection closed before the read pump did, and the reason is unknown) |
 | 1015 | ReconnectAttemptFailed | Warning | A reconnect round failed on every candidate (about every 30 s per offline peer once the backoff is at its ceiling). | Host, Attempt (failed rounds so far, this one included), Reason (the furthest stage any attempt reached: NameResolution / Unreachable / Timeout / Refused / Handshake / Other), Error, Exception (first failed round of a streak only) |
 | 1016 | ReconnectBackoff | Information | Sleeping before the next round. The delay climbs 1, 2, 4, 8, 16, 30 s (±20 % jitter) with every round that ends, and starts over only after a session that lasted 60 s or a resume notification. | Host, Attempt (failed rounds so far; 0 after a clean session end), DelayMs |
 | 1017 | ReconnectWoken | Information | Backoff cut short by a network-resume notification. Further notifications within 200 ms join the same round. | Host |
 | 1018 | ReconnectLoopStopped | Information (Error when faulted) | The reconnect loop ended. | Host, Reason (Cancelled / Faulted), Exception when Faulted |
 | 1019 | ReconnectDisposeFailed | Debug | Disposing the dropped peer threw. | Host, PeerId, Exception |
 | 1020 | PeerStateChanged | Debug | Peer state transition. | PeerId, Kind, From, To |
-| 1021 | PumpEnded | Information | A transport read pump ended because the remote closed the stream. | PeerId, Kind, Pump (Read), Reason (StreamEnded) |
-| 1022 | PumpFailed | Warning | A transport pump failed or gave up. | PeerId, Kind, Pump (Read / Write / KeepAlive), Reason (Exception / InvalidPacketThreshold), Exception when Reason is Exception |
+| 1021 | PumpEnded | Information (Debug, see Meaning) | A transport read pump ended because the remote closed the stream. For a legacy session this is the reason it ended; a pump that stops after the session already ended for another reason logs Debug with Reason AfterSessionEnded, and a session its owner disposed before any pump ended logs Debug with Pump Session, Reason Disposed. | PeerId, Kind, Pump (Read, Session), Reason (StreamEnded, AfterSessionEnded, Disposed), Exception |
+| 1022 | PumpFailed | Warning | A transport pump failed or gave up. For a legacy session only the first failure is logged here: it is the reason the session ended. Reset = the peer reset the connection; Aborted = the local stack aborted it; TcpTimeout = TCP keep-alive probes or retransmissions went unanswered (about 8 s; the host is gone); WriteTimeout = one write took longer than 5 s (the peer stopped reading); IdleTimeout = nothing arrived for 15 s from a peer that had been sending heartbeats every few seconds (otak-kvm), or for `LegacyMaxSilenceSeconds` from any peer; any other SocketError name as is. | PeerId, Kind, Pump (Read / Write / KeepAlive / Liveness), Reason (Reset / Aborted / TcpTimeout / WriteTimeout / IdleTimeout / InvalidPacketThreshold / Exception / a SocketError name), SilenceMs, LimitMs, Steady (IdleTimeout), TimeoutMs (WriteTimeout), Exception when one was thrown |
 | 1023 | PeerTeardownStepFailed | Debug | A best-effort teardown step failed or timed out. | PeerId, Kind, Step, Exception when it threw |
 | 1024 | ControlPacketSendFailed | Debug | A keep-alive or hello control packet could not be sent. | PeerId, Kind, PacketType, Exception |
 | 1025 | PacketSkipped | Debug | A received legacy packet failed its magic or checksum check and was skipped. Clipboard drops (6003) count these per transfer. | PeerId, Kind, Outcome (InvalidMagic, InvalidChecksum) |
@@ -169,6 +169,7 @@ The Exception property, when listed, is the top-level `Exception` string.
 | 1029 | PowerModeChanged | Information (Debug for StatusChange) | The system suspended or resumed. A resume wakes every legacy reconnector; a suspend only marks the time, so the disconnects that follow can be matched to it. StatusChange is a battery / AC change. | Mode (Suspend, Resume, StatusChange), Notified |
 | 1030 | SendFailed | Warning (rate-limited per peer) | Sending one event to a peer failed; that event is lost for that peer (reconnecting is the transport's job). | PeerId, Type (event type name), Suppressed, Exception |
 | 1031 | SendFailuresSuppressed | Warning | Send failures after the last 1030 that were never reported individually. | PeerId, Suppressed, WindowSeconds |
+| 1032 | SendQueueBackedUp | Warning (once per episode) | A legacy session's send queue holds 256 events: the connection is not keeping up. Mouse moves now merge into the last queued move (the cursor still ends in the right place) until half the queue is written; keys, buttons and everything else are always queued. If the writes stay stuck, 1022 WriteTimeout ends the session. | PeerId, Kind, Capacity |
 
 ### 2xxx routing
 
@@ -321,5 +322,6 @@ script for a full day.)
 | Input arrives twice on a remote machine | 9004 and the two 1001 lines (Direction, Endpoint) |
 | A peer keeps reconnecting | 1015 Error text, 1016 DelayMs, 1021 / 1022 for the previous session |
 | Sessions dropped all at once | 1029 Mode Suspend / Resume and 1028 NetworkChanged just before the 1003 lines |
-| Input is slow or lost to one peer | 1030 / 1031 counts per peer, 1022 Pump |
+| Input is slow or lost to one peer | 1030 / 1031 counts per peer, 1032 (the connection fell behind), 1022 Pump |
+| Why did a session end | 1022 Reason (Reset / TcpTimeout / WriteTimeout / IdleTimeout) or 1021 StreamEnded of that peer; 1014 DetectedBy SocketPoll means the reason was not seen |
 | Is the service alive and routing | 9001: `RoutedIn` / `RoutedOut` rising between snapshots |

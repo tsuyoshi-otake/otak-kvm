@@ -52,7 +52,7 @@ public static class KvmLogEvents
     /// <summary>Information. Connect succeeded. Host, Address, Port (the endpoint actually dialled), Attempt (1-based round it connected on; 1 = first try), PeerId, Name.</summary>
     public static readonly EventId ReconnectConnected = new(1013, nameof(ReconnectConnected));
 
-    /// <summary>Information. A connected session dropped and the loop will redial. PeerId.</summary>
+    /// <summary>Information. A connected session dropped and the loop will redial. PeerId, DetectedBy (Session: the peer ended it, see its 1021 / 1022 Reason | SocketPoll: the socket was found closed before the read pump noticed).</summary>
     public static readonly EventId ReconnectPeerDropped = new(1014, nameof(ReconnectPeerDropped));
 
     /// <summary>Warning. A reconnect round failed on every candidate. Host, Attempt (failed rounds so far, this one included), Reason (furthest stage reached: NameResolution | Unreachable | Timeout | Refused | Handshake | Other), Error, Exception.</summary>
@@ -73,10 +73,10 @@ public static class KvmLogEvents
     /// <summary>Debug. Peer state transition. PeerId, Kind, From, To.</summary>
     public static readonly EventId PeerStateChanged = new(1020, nameof(PeerStateChanged));
 
-    /// <summary>Information. A transport read pump ended because the remote closed the stream. PeerId, Kind, Pump (Read), Reason (StreamEnded).</summary>
+    /// <summary>Information. A transport read pump ended because the remote closed the stream. PeerId, Kind, Pump (Read), Reason (StreamEnded). Debug for the legacy pumps that end after the session already ended for an earlier reason (Reason AfterSessionEnded) or when the owner disposed it first (Pump Session, Reason Disposed).</summary>
     public static readonly EventId PumpEnded = new(1021, nameof(PumpEnded));
 
-    /// <summary>Warning. A transport pump failed or gave up. PeerId, Kind, Pump (Read | Write | KeepAlive), Reason (Exception | InvalidPacketThreshold), Exception when Reason is Exception.</summary>
+    /// <summary>Warning. A transport pump failed or gave up; for a legacy session this is the reason it ended. PeerId, Kind, Pump (Read | Write | KeepAlive | Liveness), Reason (Reset | Aborted | TcpTimeout | another SocketError name | WriteTimeout | IdleTimeout | InvalidPacketThreshold | Exception), SilenceMs / LimitMs / Steady for IdleTimeout, TimeoutMs for WriteTimeout, Exception when one was thrown.</summary>
     public static readonly EventId PumpFailed = new(1022, nameof(PumpFailed));
 
     /// <summary>Debug. A best-effort teardown step failed or timed out. PeerId, Kind, Step, Exception when it threw.</summary>
@@ -105,6 +105,9 @@ public static class KvmLogEvents
 
     /// <summary>Warning. Send failures after the last <see cref="SendFailed"/> that were never reported individually. PeerId, Suppressed, WindowSeconds.</summary>
     public static readonly EventId SendFailuresSuppressed = new(1031, nameof(SendFailuresSuppressed));
+
+    /// <summary>Warning. A legacy peer's send queue is full (the connection is not keeping up): mouse moves merge into the last queued one until half the queue is written; keys and buttons are never dropped. Once per episode. PeerId, Kind, Capacity.</summary>
+    public static readonly EventId SendQueueBackedUp = new(1032, nameof(SendQueueBackedUp));
 
     // ---- 2xxx: routing -----------------------------------------------------
 
