@@ -35,6 +35,12 @@ public interface IPeer : IAsyncDisposable
     /// </summary>
     ChannelReader<InputEvent> Incoming { get; }
 
+    /// <summary>
+    /// Queue <paramref name="evt"/> for this peer and return without waiting
+    /// for the network: the returned task should already be complete, or
+    /// faulted when the session has ended. <see cref="PacketRouter"/> skips a
+    /// peer whose send has not completed until it does (#20).
+    /// </summary>
     ValueTask SendAsync(InputEvent evt, CancellationToken ct);
 
     /// <summary>

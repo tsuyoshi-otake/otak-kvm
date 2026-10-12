@@ -102,7 +102,7 @@ public sealed class HealthReporter : IAsyncDisposable
             "Health: uptime={UptimeSeconds}s self={SelfId} active={ActiveMachine} peers={PeerCount} slots={OccupiedSlots} "
             + "routedIn={RoutedIn} routedLocal={RoutedLocal} routedOut={RoutedOut} echoDropped={EchoDropped} "
             + "unknownTargetDropped={UnknownTargetDropped} deliveredLocal={DeliveredLocal} deliveryFailures={DeliveryFailures} "
-            + "sendFailures={SendFailures} switches={CommittedSwitches} refusedAttempts={RefusedSwitchAttempts} "
+            + "sendFailures={SendFailures} stalledSkipped={StalledSkipped} switches={CommittedSwitches} refusedAttempts={RefusedSwitchAttempts} "
             + "peerList={@Peers} matrix={@Matrix}",
             (long)s.Uptime.TotalSeconds,
             s.Self,
@@ -117,6 +117,7 @@ public sealed class HealthReporter : IAsyncDisposable
             c.DeliveredLocal,
             c.DeliveryFailures,
             c.SendFailures,
+            c.StalledSkipped,
             s.CommittedSwitches,
             s.RefusedSwitchAttempts,
             s.Peers,

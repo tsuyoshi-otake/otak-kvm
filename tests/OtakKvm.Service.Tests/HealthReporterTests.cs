@@ -24,7 +24,7 @@ public sealed class HealthReporterTests
         TimeSpan.FromSeconds(125.9),
         peers,
         [new MatrixSlotHealth(0, 0, "0xA0000001", null)],
-        new RouterCounters(1, 2, 3, 4, 5, 6, 7, 8),
+        new RouterCounters(1, 2, 3, 4, 5, 6, 7, 8, StalledSkipped: 11),
         CommittedSwitches: 9,
         RefusedSwitchAttempts: 10);
 
@@ -67,6 +67,7 @@ public sealed class HealthReporterTests
         line.Prop<long>("DeliveredLocal").ShouldBe(6);
         line.Prop<long>("DeliveryFailures").ShouldBe(7);
         line.Prop<long>("SendFailures").ShouldBe(8);
+        line.Prop<long>("StalledSkipped").ShouldBe(11);
         line.Prop<long>("CommittedSwitches").ShouldBe(9);
         line.Prop<long>("RefusedSwitchAttempts").ShouldBe(10);
         // MEL keeps the destructuring marker in the key; Serilog strips it.

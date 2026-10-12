@@ -13,6 +13,7 @@ namespace OtakKvm.Core.Diagnostics;
 /// <param name="DeliveredLocal">Remote events applied to this host through the local sink.</param>
 /// <param name="DeliveryFailures">Local sink invocations that threw.</param>
 /// <param name="SendFailures">Sends to a peer that threw.</param>
+/// <param name="StalledSkipped">Events not sent to a peer because an earlier send to it had not completed (#20).</param>
 public readonly record struct RouterCounters(
     long RoutedIn,
     long RoutedLocal,
@@ -21,4 +22,5 @@ public readonly record struct RouterCounters(
     long UnknownTargetDropped,
     long DeliveredLocal,
     long DeliveryFailures,
-    long SendFailures);
+    long SendFailures,
+    long StalledSkipped = 0);

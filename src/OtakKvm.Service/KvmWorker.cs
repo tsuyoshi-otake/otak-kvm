@@ -521,6 +521,7 @@ internal sealed class KvmWorker(
         var switcher = new OtakKvm.Input.Switching.MachineSwitcher(
             ownership,
             () => matrixStore.Current,
+            // The router never waits for a peer (#20); the discarded task is already complete.
             sendRemote: evt => _ = router.DispatchLocalAsync(evt, stoppingToken),
             parkLocalCursor: pos => OtakKvm.Input.Switching.CursorParker.SetCursorPosPx(pos.x, pos.y),
             logger: logger,

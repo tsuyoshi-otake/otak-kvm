@@ -109,7 +109,7 @@ public static class KvmLogEvents
     /// <summary>Warning. Send failures after the last <see cref="SendFailed"/> that were never reported individually. PeerId, Suppressed, WindowSeconds.</summary>
     public static readonly EventId SendFailuresSuppressed = new(1031, nameof(SendFailuresSuppressed));
 
-    /// <summary>Warning. A legacy peer's send queue is full (the connection is not keeping up): mouse moves merge into the last queued one until half the queue is written; keys and buttons are never dropped. Once per episode. PeerId, Kind, Capacity.</summary>
+    /// <summary>Warning. A peer's send queue is full (the connection is not keeping up): mouse moves merge into the last queued one until half the queue is written; keys and buttons are never dropped. Once per episode. PeerId, Kind, Capacity.</summary>
     public static readonly EventId SendQueueBackedUp = new(1032, nameof(SendQueueBackedUp));
 
     /// <summary>Warning for SubnetPolicy and Error, Information otherwise. The legacy listener closed an inbound connection before it became a session. Endpoint, Reason (SubnetPolicy | DetectTimeout | UnknownScheme | ClosedDuringSetup | HandshakeTimeout | PeerClosed | NonceMismatch | TooManyInvalidPackets | Error), ElapsedMs, Exception (Error only).</summary>
@@ -146,6 +146,12 @@ public static class KvmLogEvents
 
     /// <summary>Information when sent, Warning otherwise. A peer sent Ctrl+Alt+Del and the agent asked Windows for the secure attention sequence. Result (Sent | PolicyNotSet | Failed), PolicyValue (SoftwareSASGeneration, -1 when absent); Exception when Failed.</summary>
     public static readonly EventId SecureAttentionRequested = new(2012, nameof(SecureAttentionRequested));
+
+    /// <summary>Warning (once per stall). A send to a peer did not complete at once; the router skips that peer until it does, so the other peers are not delayed. Type, PeerId, Kind.</summary>
+    public static readonly EventId PeerSendStalled = new(2013, nameof(PeerSendStalled));
+
+    /// <summary>Information. The send behind a <see cref="PeerSendStalled"/> completed (or failed, see 1030); the peer gets events again. PeerId, Kind, StalledMs, Skipped (events not sent to it meanwhile).</summary>
+    public static readonly EventId PeerSendResumed = new(2014, nameof(PeerSendResumed));
 
     // ---- 3xxx: switching / ownership / edge --------------------------------
 
@@ -226,7 +232,7 @@ public static class KvmLogEvents
 
     // ---- 9xxx: health ------------------------------------------------------
 
-    /// <summary>Information. Periodic health snapshot; counters are cumulative since start. UptimeSeconds, SelfId, ActiveMachine, PeerCount, OccupiedSlots, RoutedIn, RoutedLocal, RoutedOut, EchoDropped, UnknownTargetDropped, DeliveredLocal, DeliveryFailures, SendFailures, CommittedSwitches, RefusedSwitchAttempts, Peers[] (Id, Name, Kind, State, Direction, Endpoint), Matrix[] (X, Y, Id, Name).</summary>
+    /// <summary>Information. Periodic health snapshot; counters are cumulative since start. UptimeSeconds, SelfId, ActiveMachine, PeerCount, OccupiedSlots, RoutedIn, RoutedLocal, RoutedOut, EchoDropped, UnknownTargetDropped, DeliveredLocal, DeliveryFailures, SendFailures, StalledSkipped, CommittedSwitches, RefusedSwitchAttempts, Peers[] (Id, Name, Kind, State, Direction, Endpoint), Matrix[] (X, Y, Id, Name).</summary>
     public static readonly EventId HealthSnapshot = new(9001, nameof(HealthSnapshot));
 
     /// <summary>Warning. Producing a health snapshot failed. Exception.</summary>

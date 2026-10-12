@@ -13,6 +13,13 @@ namespace OtakKvm.Core;
 /// lives in Core rather than in a transport.
 /// </summary>
 /// <remarks>
+/// The router never waits for a peer: <see cref="IPeer.SendAsync"/> is
+/// expected to queue and return at once. A send that has not completed
+/// marks that peer stalled; it gets no further events until the send
+/// completes (2013 / 2014), so one stuck peer never delays input to the
+/// others (#20). The dispatch methods therefore always return a completed
+/// <see cref="ValueTask"/> (canceled when the token was).
+///
 /// Diagnostics: the router never logs per event at Information or Debug.
 /// Drops and failures are counted (<see cref="GetCounters"/>) and logged
 /// through per-key <see cref="LogRateLimiter{TKey}"/>s; call
@@ -25,6 +32,10 @@ public sealed class PacketRouter : IDisposable
     public static readonly TimeSpan DefaultLogWindow = TimeSpan.FromSeconds(30);
 
     private readonly ConcurrentDictionary<MachineId, IPeer> _peers = new();
+
+    // Peers with a send that has not completed, keyed by instance; the
+    // task observing that send removes the entry.
+    private readonly ConcurrentDictionary<IPeer, SendStall> _stalls = new(ReferenceEqualityComparer.Instance);
     private readonly OriginCache _seen;
     private readonly ILogger<PacketRouter> _logger;
     private readonly LogRateLimiter<MachineId> _sendFailureGate;
@@ -40,7 +51,9 @@ public sealed class PacketRouter : IDisposable
     private long _deliveredLocal;
     private long _deliveryFailures;
     private long _sendFailures;
+    private long _stalledSkipped;
     private long _localSequence;
+    private readonly TimeProvider _time;
 
     public PacketRouter(
         ILogger<PacketRouter>? logger = null,
@@ -49,6 +62,7 @@ public sealed class PacketRouter : IDisposable
         TimeProvider? timeProvider = null)
     {
         _logger = logger ?? NullLogger<PacketRouter>.Instance;
+        _time = timeProvider ?? TimeProvider.System;
         _seen = new OriginCache(loopWindow ?? TimeSpan.FromSeconds(2));
         var window = logWindow ?? DefaultLogWindow;
         _sendFailureGate = new LogRateLimiter<MachineId>(window, timeProvider);
@@ -78,7 +92,8 @@ public sealed class PacketRouter : IDisposable
         Interlocked.Read(ref _unknownTargetDropped),
         Interlocked.Read(ref _deliveredLocal),
         Interlocked.Read(ref _deliveryFailures),
-        Interlocked.Read(ref _sendFailures));
+        Interlocked.Read(ref _sendFailures),
+        Interlocked.Read(ref _stalledSkipped));
 
     public void AddPeer(IPeer peer)
     {
@@ -130,9 +145,14 @@ public sealed class PacketRouter : IDisposable
     /// when the caller left it at 0, so peers can tell apart two events from
     /// the same millisecond.
     /// </summary>
-    public async ValueTask DispatchLocalAsync(InputEvent evt, CancellationToken ct)
+    public ValueTask DispatchLocalAsync(InputEvent evt, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(evt);
+        if (ct.IsCancellationRequested)
+        {
+            return ValueTask.FromCanceled(ct);
+        }
+
         if (evt.Sequence == 0)
         {
             evt = evt with { Sequence = Interlocked.Increment(ref _localSequence) };
@@ -143,17 +163,19 @@ public sealed class PacketRouter : IDisposable
         {
             foreach (var peer in _peers.Values)
             {
-                await SendSafeAsync(peer, evt, ct).ConfigureAwait(false);
+                Send(peer, evt, ct);
             }
         }
         else if (_peers.TryGetValue(evt.Target, out var peer))
         {
-            await SendSafeAsync(peer, evt, ct).ConfigureAwait(false);
+            Send(peer, evt, ct);
         }
         else
         {
             RecordDrop(RoutingDropReason.UnknownTarget, evt);
         }
+
+        return ValueTask.CompletedTask;
     }
 
     /// <summary>
@@ -163,14 +185,19 @@ public sealed class PacketRouter : IDisposable
     /// on (origin, timestamp, sequence), drops an event that reaches us a
     /// second time through another bridge (A→B→A ping-pong).
     /// </summary>
-    public async ValueTask DispatchRemoteAsync(IPeer source, InputEvent evt, CancellationToken ct)
+    public ValueTask DispatchRemoteAsync(IPeer source, InputEvent evt, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(source);
         ArgumentNullException.ThrowIfNull(evt);
+        if (ct.IsCancellationRequested)
+        {
+            return ValueTask.FromCanceled(ct);
+        }
+
         if ((SelfId != MachineId.None && evt.Origin == SelfId) || _seen.ShouldDrop(evt))
         {
             RecordDrop(RoutingDropReason.EchoGuard, evt);
-            return;
+            return ValueTask.CompletedTask;
         }
 
         Interlocked.Increment(ref _routedIn);
@@ -186,10 +213,10 @@ public sealed class PacketRouter : IDisposable
             }
             else
             {
-                await SendSafeAsync(direct, evt, ct).ConfigureAwait(false);
+                Send(direct, evt, ct);
             }
 
-            return;
+            return ValueTask.CompletedTask;
         }
 
         if (evt.Target == MachineId.None)
@@ -201,7 +228,7 @@ public sealed class PacketRouter : IDisposable
                     continue;
                 }
 
-                await SendSafeAsync(peer, evt, ct).ConfigureAwait(false);
+                Send(peer, evt, ct);
             }
         }
 
@@ -228,6 +255,8 @@ public sealed class PacketRouter : IDisposable
                 }
             }
         }
+
+        return ValueTask.CompletedTask;
     }
 
     /// <summary>
@@ -248,25 +277,104 @@ public sealed class PacketRouter : IDisposable
             force);
     }
 
-    private async ValueTask SendSafeAsync(IPeer peer, InputEvent evt, CancellationToken ct)
+    /// <summary>
+    /// Hands <paramref name="evt"/> to <paramref name="peer"/> without waiting
+    /// for it. A send that does not complete at once marks the peer stalled
+    /// until it does; meanwhile the peer is skipped rather than given more
+    /// sends to wait on.
+    /// </summary>
+    private void Send(IPeer peer, InputEvent evt, CancellationToken ct)
+    {
+        if (_stalls.TryGetValue(peer, out var stalled))
+        {
+            Interlocked.Increment(ref stalled.Skipped);
+            Interlocked.Increment(ref _stalledSkipped);
+            return;
+        }
+
+        ValueTask send;
+        try
+        {
+            send = peer.SendAsync(evt, ct);
+        }
+        catch (Exception ex)
+        {
+            RecordSendFailure(peer, evt, ex);
+            return;
+        }
+
+        if (!send.IsCompleted)
+        {
+            var stall = new SendStall(_time.GetTimestamp());
+            var owns = _stalls.TryAdd(peer, stall);
+            if (owns)
+            {
+                _logger.LogWarning(
+                    KvmLogEvents.PeerSendStalled,
+                    "Send of {Type} to {PeerId} ({Kind}) did not complete; skipping this peer until it does so the others are not delayed",
+                    evt.GetType().Name, peer.Id, peer.Kind);
+            }
+
+            _ = ObserveStalledSendAsync(peer, evt, send, owns ? stall : null);
+            return;
+        }
+
+        try
+        {
+            send.GetAwaiter().GetResult();
+            Interlocked.Increment(ref _routedOut);
+        }
+        catch (Exception ex)
+        {
+            RecordSendFailure(peer, evt, ex);
+        }
+    }
+
+    // Owns the stall it was given: ends it once the send completes and
+    // reports how long it lasted and how many events the peer missed.
+    private async Task ObserveStalledSendAsync(IPeer peer, InputEvent evt, ValueTask send, SendStall? stall)
     {
         try
         {
-            await peer.SendAsync(evt, ct).ConfigureAwait(false);
+            await send.ConfigureAwait(false);
             Interlocked.Increment(ref _routedOut);
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (Exception ex)
         {
-            Interlocked.Increment(ref _sendFailures);
-            var gate = _sendFailureGate.Check(peer.Id);
-            if (gate.Emit)
+            RecordSendFailure(peer, evt, ex);
+        }
+        finally
+        {
+            if (stall is not null && _stalls.TryRemove(KeyValuePair.Create(peer, stall)))
             {
-                _logger.LogWarning(
-                    KvmLogEvents.SendFailed,
-                    ex,
-                    "Send to {PeerId} failed; peer will reconnect (type {Type}, {Suppressed} similar failure(s) suppressed since last report)",
-                    peer.Id, evt.GetType().Name, gate.Suppressed);
+                _logger.LogInformation(
+                    KvmLogEvents.PeerSendResumed,
+                    "Send to {PeerId} ({Kind}) completed after {StalledMs} ms; {Skipped} event(s) were not sent to it meanwhile",
+                    peer.Id,
+                    peer.Kind,
+                    (long)_time.GetElapsedTime(stall.StartedAt).TotalMilliseconds,
+                    Interlocked.Read(ref stall.Skipped));
             }
+        }
+    }
+
+    // A canceled send means the service is stopping; it is not a failure.
+    private void RecordSendFailure(IPeer peer, InputEvent evt, Exception ex)
+    {
+        if (ex is OperationCanceledException)
+        {
+            return;
+        }
+
+        Interlocked.Increment(ref _sendFailures);
+        var gate = _sendFailureGate.Check(peer.Id);
+        if (gate.Emit)
+        {
+            _logger.LogWarning(
+                KvmLogEvents.SendFailed,
+                ex,
+                "Send to {PeerId} failed; peer will reconnect (type {Type}, {Suppressed} similar failure(s) suppressed since last report)",
+                peer.Id, evt.GetType().Name, gate.Suppressed);
         }
     }
 
@@ -332,6 +440,14 @@ public sealed class PacketRouter : IDisposable
     {
         EchoGuard,
         UnknownTarget,
+    }
+
+    private sealed class SendStall(long startedAt)
+    {
+        public long StartedAt { get; } = startedAt;
+
+        // Events the peer was skipped for; updated with Interlocked.
+        public long Skipped;
     }
 
     /// <summary>

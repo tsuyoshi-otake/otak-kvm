@@ -114,7 +114,8 @@ Every `HealthIntervalSeconds` (and once at start) event 9001 records, at
 Information: uptime, self id, active (cursor-owning) machine, peer count,
 occupied matrix slots, cumulative counters (`RoutedIn`, `RoutedLocal`,
 `RoutedOut`, `EchoDropped`, `UnknownTargetDropped`, `DeliveredLocal`,
-`DeliveryFailures`, `SendFailures`, `CommittedSwitches`, `RefusedSwitchAttempts`),
+`DeliveryFailures`, `SendFailures`, `StalledSkipped`, `CommittedSwitches`,
+`RefusedSwitchAttempts`),
 the peer list (`Peers[]`: Id, Name, Kind, State, Direction, Endpoint) and the
 matrix (`Matrix[]`: X, Y, Id, Name). Counters are cumulative since service
 start, so look at differences between snapshots.
@@ -170,7 +171,7 @@ The Exception property, when listed, is the top-level `Exception` string.
 | 1029 | PowerModeChanged | Information (Debug for StatusChange) | The system suspended or resumed. A resume wakes every legacy reconnector; a suspend only marks the time, so the disconnects that follow can be matched to it. StatusChange is a battery / AC change. | Mode (Suspend, Resume, StatusChange), Notified |
 | 1030 | SendFailed | Warning (rate-limited per peer) | Sending one event to a peer failed; that event is lost for that peer (reconnecting is the transport's job). | PeerId, Type (event type name), Suppressed, Exception |
 | 1031 | SendFailuresSuppressed | Warning | Send failures after the last 1030 that were never reported individually. | PeerId, Suppressed, WindowSeconds |
-| 1032 | SendQueueBackedUp | Warning (once per episode) | A legacy session's send queue holds 256 events: the connection is not keeping up. Mouse moves now merge into the last queued move (the cursor still ends in the right place) until half the queue is written; keys, buttons and everything else are always queued. If the writes stay stuck, 1022 WriteTimeout ends the session. | PeerId, Kind, Capacity |
+| 1032 | SendQueueBackedUp | Warning (once per episode) | A session's send queue (legacy or native) holds 256 events: the connection is not keeping up. Mouse moves now merge into the last queued move (the cursor still ends in the right place) until half the queue is written; keys, buttons and everything else are always queued. If a legacy session's writes stay stuck, 1022 WriteTimeout ends it. | PeerId, Kind, Capacity |
 | 1033 | InboundRejected | Warning (SubnetPolicy, Error) / Information (the rest) | The legacy listener closed an inbound connection before it became a session. | Endpoint, Reason (SubnetPolicy: refused by the same-subnet policy / DetectTimeout: too few bytes to identify the encryption scheme within 10 s / UnknownScheme: no scheme decoded the first packet, so a different shared key or not MWB / ClosedDuringSetup: the client closed or reset during setup / HandshakeTimeout: detected but did not finish the handshake within 10 s / PeerClosed, NonceMismatch, TooManyInvalidPackets: the handshake failed / Error: unexpected, with Exception), ElapsedMs (since the TCP accept), Exception |
 | 1034 | InboundAccepted | Information | The legacy listener finished the handshake with an inbound client; the session goes to the bridge next (1001, or 1007 when rejected). | Endpoint, PeerId, Name, Compat (detected scheme), ElapsedMs |
 
@@ -187,6 +188,8 @@ The Exception property, when listed, is the top-level `Exception` string.
 | 2010 | InjectionFailing | Warning (once per failure streak) | `SendInput` started rejecting injected input; expected while the workstation is locked or a secure desktop (UAC, Ctrl+Alt+Del) is shown. | Type (event type name), Win32Error |
 | 2011 | InjectionRecovered | Information | Injection works again after a 2010 streak. | Failures (events lost in the streak), FailedForMs |
 | 2012 | SecureAttentionRequested | Information when sent, Warning otherwise | A peer sent Ctrl+Alt+Del and the agent asked Windows for the secure attention sequence (`SendSAS`). PolicyNotSet means the `SoftwareSASGeneration` policy does not allow services (needs 1 or 3); the keys are then injected as ordinary input, which Windows ignores for SAS. | Result (Sent / PolicyNotSet / Failed), PolicyValue (-1 when absent); Exception when Failed |
+| 2013 | PeerSendStalled | Warning | A send to a peer did not complete at once. The router skips that peer (counted in `StalledSkipped`) until the send completes, so input to the other peers is not delayed. Both transports queue sends, so this points at a transport that blocks; once per stall. | Type, PeerId, Kind |
+| 2014 | PeerSendResumed | Information | The send behind 2013 completed (a failure is also reported as 1030); the peer gets events again. | PeerId, Kind, StalledMs, Skipped |
 
 ### 3xxx switching, ownership and edge
 
@@ -237,7 +240,7 @@ Clipboard content is never logged: only its size.
 
 | Id | Name | Level | Meaning | Properties |
 |---|---|---|---|---|
-| 9001 | HealthSnapshot | Information | Periodic health snapshot; counters are cumulative since start. | UptimeSeconds, SelfId, ActiveMachine, PeerCount, OccupiedSlots, RoutedIn, RoutedLocal, RoutedOut, EchoDropped, UnknownTargetDropped, DeliveredLocal, DeliveryFailures, SendFailures, CommittedSwitches, RefusedSwitchAttempts, Peers[] (Id, Name, Kind, State, Direction, Endpoint), Matrix[] (X, Y, Id, Name) |
+| 9001 | HealthSnapshot | Information | Periodic health snapshot; counters are cumulative since start. | UptimeSeconds, SelfId, ActiveMachine, PeerCount, OccupiedSlots, RoutedIn, RoutedLocal, RoutedOut, EchoDropped, UnknownTargetDropped, DeliveredLocal, DeliveryFailures, SendFailures, StalledSkipped, CommittedSwitches, RefusedSwitchAttempts, Peers[] (Id, Name, Kind, State, Direction, Endpoint), Matrix[] (X, Y, Id, Name) |
 | 9002 | HealthSnapshotFailed | Warning | Producing a health snapshot failed (the loop keeps running). | Exception |
 | 9003 | DiagnosticsConfigured | Information (Warning when MinimumLevel is not a known level name) | Diagnostics settings in effect, logged once at startup. | Enabled, Directory, MinimumLevel, MinimumLevelValid, HealthIntervalSeconds, RetainedFileCount, MaxFileSizeMegabytes |
 | 9004 | DuplicatePeerSessions | Warning (once per health snapshot while it holds) | Two or more live (not Lost) sessions share one display name, compared case-insensitively. Typically one machine connected both inbound and outbound under different MWB ids, so broadcast input can arrive twice. | Name, SessionCount, Sessions[] (Id, Name, Kind, State, Direction, Endpoint) |

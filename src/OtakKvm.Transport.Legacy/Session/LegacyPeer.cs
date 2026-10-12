@@ -45,7 +45,7 @@ public sealed class LegacyPeer : IPeer
     private readonly LegacyFrameReader _reader;
     private readonly LegacyFrameWriter _writer;
     private readonly Channel<InputEvent> _incoming;
-    private readonly LegacySendQueue _outgoing = new(SendQueueCapacity);
+    private readonly PeerSendQueue _outgoing = new(SendQueueCapacity);
     private readonly CancellationTokenSource _cts;
     private readonly LegacyPeerContext _context;
     private readonly LegacyLiveness _liveness;
@@ -70,7 +70,7 @@ public sealed class LegacyPeer : IPeer
 
     /// <summary>
     /// Events waiting to be written before mouse moves start to merge
-    /// (<see cref="LegacySendQueue"/>): about a quarter second of 1 kHz
+    /// (<see cref="PeerSendQueue"/>): about a quarter second of 1 kHz
     /// pointer motion.
     /// </summary>
     internal const int SendQueueCapacity = 256;

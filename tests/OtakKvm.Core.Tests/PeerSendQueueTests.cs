@@ -1,13 +1,10 @@
-using OtakKvm.Core;
-using OtakKvm.Transport.Legacy.Session;
-
-namespace OtakKvm.Transport.Legacy.Tests;
+namespace OtakKvm.Core.Tests;
 
 /// <summary>
-/// The bounded outgoing queue of a legacy session (#2): only mouse moves
-/// merge once it is full; keys and buttons are never dropped.
+/// The bounded outgoing queue of a peer session (#2, #20): only mouse
+/// moves merge once it is full; keys and buttons are never dropped.
 /// </summary>
-public class LegacySendQueueTests
+public class PeerSendQueueTests
 {
     private static readonly MachineId Self = new(0xAAAA1111u);
     private static readonly MachineId PeerB = new(0xBBBB2222u);
@@ -42,7 +39,7 @@ public class LegacySendQueueTests
         State = state,
     };
 
-    private static async Task<List<InputEvent>> DrainAsync(LegacySendQueue queue)
+    private static async Task<List<InputEvent>> DrainAsync(PeerSendQueue queue)
     {
         queue.Complete();
         var items = new List<InputEvent>();
@@ -57,7 +54,7 @@ public class LegacySendQueueTests
     [Fact]
     public async Task BelowCapacity_EverythingIsQueuedInOrder()
     {
-        var queue = new LegacySendQueue(4);
+        var queue = new PeerSendQueue(4);
         InputEvent[] sent = [Move(1, 1), Move(2, 2), Key(65), Move(3, 3)];
 
         foreach (var evt in sent)
@@ -71,7 +68,7 @@ public class LegacySendQueueTests
     [Fact]
     public async Task Full_RelativeMovesAddUpIntoTheLastOne()
     {
-        var queue = new LegacySendQueue(2);
+        var queue = new PeerSendQueue(2);
         queue.Enqueue(Key(65));
         queue.Enqueue(Move(1, 2));
 
@@ -90,7 +87,7 @@ public class LegacySendQueueTests
     [Fact]
     public async Task Full_AnAbsoluteMoveReplacesTheLastOne()
     {
-        var queue = new LegacySendQueue(1);
+        var queue = new PeerSendQueue(1);
         queue.Enqueue(Move(100, 100, absolute: true));
 
         var latest = Move(5000, 6000, absolute: true);
@@ -102,7 +99,7 @@ public class LegacySendQueueTests
     [Fact]
     public async Task Full_KeysAndButtonsAreAlwaysQueued()
     {
-        var queue = new LegacySendQueue(2);
+        var queue = new PeerSendQueue(2);
         queue.Enqueue(Move(1, 1));
         queue.Enqueue(Move(1, 1));
 
@@ -120,7 +117,7 @@ public class LegacySendQueueTests
     [Fact]
     public async Task Full_AMoveAfterAKey_IsQueuedSoItStaysAfterTheKey()
     {
-        var queue = new LegacySendQueue(2);
+        var queue = new PeerSendQueue(2);
         queue.Enqueue(Move(1, 1));
         queue.Enqueue(Key(65));
 
@@ -136,12 +133,12 @@ public class LegacySendQueueTests
     [Fact]
     public void MovesOfADifferentKindOrToAnotherMachine_DoNotMerge()
     {
-        LegacySendQueue.TryMerge(Move(1, 1), Move(1, 1, absolute: true)).ShouldBeNull();
-        LegacySendQueue.TryMerge(Move(1, 1, absolute: true), Move(1, 1)).ShouldBeNull();
-        LegacySendQueue.TryMerge(Move(1, 1), Move(1, 1, target: PeerC)).ShouldBeNull();
-        LegacySendQueue.TryMerge(Move(1, 1), Move(1, 1) with { Origin = PeerC }).ShouldBeNull();
-        LegacySendQueue.TryMerge(Key(65), Move(1, 1)).ShouldBeNull();
-        LegacySendQueue.TryMerge(Move(1, 1), Key(65)).ShouldBeNull();
+        PeerSendQueue.TryMerge(Move(1, 1), Move(1, 1, absolute: true)).ShouldBeNull();
+        PeerSendQueue.TryMerge(Move(1, 1, absolute: true), Move(1, 1)).ShouldBeNull();
+        PeerSendQueue.TryMerge(Move(1, 1), Move(1, 1, target: PeerC)).ShouldBeNull();
+        PeerSendQueue.TryMerge(Move(1, 1), Move(1, 1) with { Origin = PeerC }).ShouldBeNull();
+        PeerSendQueue.TryMerge(Key(65), Move(1, 1)).ShouldBeNull();
+        PeerSendQueue.TryMerge(Move(1, 1), Key(65)).ShouldBeNull();
     }
 
     [Fact]
@@ -149,7 +146,7 @@ public class LegacySendQueueTests
     {
         var newer = Move(2, 3) with { Sequence = 42, TimestampUnixNs = 99 };
 
-        var merged = LegacySendQueue.TryMerge(Move(1, 1), newer).ShouldBeOfType<MouseMoveEvent>();
+        var merged = PeerSendQueue.TryMerge(Move(1, 1), newer).ShouldBeOfType<MouseMoveEvent>();
 
         merged.Sequence.ShouldBe(42);
         merged.TimestampUnixNs.ShouldBe(99);
@@ -160,7 +157,7 @@ public class LegacySendQueueTests
     [Fact]
     public async Task OverflowStarted_IsReportedOncePerEpisode_AndAgainAfterDrainingToHalf()
     {
-        var queue = new LegacySendQueue(4);
+        var queue = new PeerSendQueue(4);
         for (var i = 0; i < 4; i++)
         {
             queue.Enqueue(Move(1, 1));
@@ -185,7 +182,7 @@ public class LegacySendQueueTests
     [Fact]
     public async Task Complete_RejectsNewEvents_AndTheReaderDrainsThenGetsNullEveryTime()
     {
-        var queue = new LegacySendQueue(4);
+        var queue = new PeerSendQueue(4);
         var key = Key(65);
         queue.Enqueue(key);
 
@@ -201,7 +198,7 @@ public class LegacySendQueueTests
     [Fact]
     public async Task Dequeue_WaitsForAnEvent()
     {
-        var queue = new LegacySendQueue(4);
+        var queue = new PeerSendQueue(4);
 
         var pending = queue.DequeueAsync(CancellationToken.None).AsTask();
         await Task.Delay(50);
@@ -215,7 +212,7 @@ public class LegacySendQueueTests
     [Fact]
     public async Task Dequeue_IsCancellable()
     {
-        var queue = new LegacySendQueue(4);
+        var queue = new PeerSendQueue(4);
         using var cts = new CancellationTokenSource();
 
         var pending = queue.DequeueAsync(cts.Token).AsTask();
@@ -227,6 +224,6 @@ public class LegacySendQueueTests
     [Fact]
     public void Capacity_MustBePositive()
     {
-        Should.Throw<ArgumentOutOfRangeException>(() => new LegacySendQueue(0));
+        Should.Throw<ArgumentOutOfRangeException>(() => new PeerSendQueue(0));
     }
 }

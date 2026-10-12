@@ -1,9 +1,7 @@
-using OtakKvm.Core;
+namespace OtakKvm.Core;
 
-namespace OtakKvm.Transport.Legacy.Session;
-
-/// <summary>What <see cref="LegacySendQueue.Enqueue"/> did with an event.</summary>
-internal enum SendQueueResult
+/// <summary>What <see cref="PeerSendQueue.Enqueue"/> did with an event.</summary>
+public enum SendQueueResult
 {
     /// <summary>Added at the end.</summary>
     Queued,
@@ -19,17 +17,18 @@ internal enum SendQueueResult
 }
 
 /// <summary>
-/// The outgoing events of one legacy session, in order, for a single
-/// reader. Only mouse moves are bounded: once <c>capacity</c> events are
-/// waiting, a move merges into a move queued right before it (an absolute
-/// move replaces it, relative deltas add up) instead of adding an entry,
-/// so pointer motion never grows a backed-up queue and the cursor still
-/// ends where it should. Keys, buttons, wheel, clipboard and every other
-/// event are always queued, since losing one leaves a key or button stuck;
-/// a connection that stays blocked is ended by
-/// <see cref="LegacyLiveness.WriteTimeout"/> instead.
+/// The outgoing events of one peer session, in order, for a single reader
+/// (the transport's write pump); any thread may enqueue. Both transports
+/// queue here, so <see cref="IPeer.SendAsync"/> never waits for the network.
+/// Only mouse moves are bounded: once <c>capacity</c> events are waiting, a
+/// move merges into a move queued right before it (an absolute move
+/// replaces it, relative deltas add up) instead of adding an entry, so
+/// pointer motion never grows a backed-up queue and the cursor still ends
+/// where it should. Keys, buttons, wheel, clipboard and every other event
+/// are always queued, since losing one leaves a key or button stuck; a
+/// connection that stays blocked has to be ended by its transport instead.
 /// </summary>
-internal sealed class LegacySendQueue
+public sealed class PeerSendQueue
 {
     private readonly Lock _gate = new();
     private readonly LinkedList<InputEvent> _items = new();
@@ -38,7 +37,7 @@ internal sealed class LegacySendQueue
     private bool _completed;
     private bool _overflowing;
 
-    public LegacySendQueue(int capacity)
+    public PeerSendQueue(int capacity)
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(capacity, 1);
         _capacity = capacity;
