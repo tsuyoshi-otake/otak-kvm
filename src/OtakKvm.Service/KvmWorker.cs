@@ -20,6 +20,7 @@ using OtakKvm.Transport.Native.Crypto;
 using OtakKvm.Transport.Native.Discovery;
 using OtakKvm.Transport.Native.Pairing;
 using OtakKvm.Transport.Native.Quic;
+using OtakKvm.Transport.Native.Session;
 
 namespace OtakKvm.Service;
 
@@ -112,7 +113,8 @@ internal sealed class KvmWorker(
         var nativeEndpoint = new IPEndPoint(IPAddress.IPv6Any, opts.NativeListenPort);
         try
         {
-            nativeCert = SelfSignedCertificate.Generate();
+            // The persisted key keeps the pin peers hold across restarts (#29).
+            nativeCert = NativeIdentity.LoadOrCreate();
             nativeServer = new NativeQuicServer(
                 nativeCert, router.SelfId, selfName,
                 nativeEndpoint,
@@ -140,6 +142,50 @@ internal sealed class KvmWorker(
             nativeCert = null;
             nativeServer = null;
         }
+
+        // Keeps every inviter this host joined connected (#29); the peers
+        // that joined this host dial in instead.
+        NativeReconnectorSet? nativeReconnectors = null;
+        if (nativeCert is not null)
+        {
+            var dialCert = nativeCert;
+            nativeReconnectors = new NativeReconnectorSet(
+                async (pin, endpoint, ct) => await NativeQuicClient.ConnectAsync(
+                    endpoint, dialCert, router.SelfId, selfName, logger, ct,
+                    pinnedPeers: pinnedPeers,
+                    expectedFingerprint: pin.FingerprintHex).ConfigureAwait(false),
+                (peer, _) =>
+                {
+                    // Owned by the reconnector, which disposes it after the
+                    // drop; a session the bridge rejects throws back to it.
+                    attachment.AttachOutbound(peer);
+                    return Task.CompletedTask;
+                },
+                logger,
+                registry: connectionStatus);
+        }
+
+        // After a pairing or an unpairing, and at start.
+        async Task SyncNativeReconnectorsAsync(CancellationToken ct)
+        {
+            if (nativeReconnectors is null)
+            {
+                return;
+            }
+
+            try
+            {
+                await nativeReconnectors.SyncAsync(pinnedPeers.Snapshot(), ct).ConfigureAwait(false);
+                logger.LogInformation(
+                    "Native reconnectors running for {Count} paired peer(s)", nativeReconnectors.Fingerprints.Count);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                logger.LogWarning(ex, "Could not update the native reconnectors from the paired peers");
+            }
+        }
+
+        await SyncNativeReconnectorsAsync(stoppingToken).ConfigureAwait(false);
 
         LegacyTcpServer? legacyServer = null;
 
@@ -308,6 +354,11 @@ internal sealed class KvmWorker(
                     request.Pin,
                     localPinnedPeers,
                     innerCt).ConfigureAwait(false);
+                if (outcome.Paired)
+                {
+                    await SyncNativeReconnectorsAsync(stoppingToken).ConfigureAwait(false);
+                }
+
                 return new JoinResult(
                     outcome.Paired, outcome.RemoteName,
                     outcome.RemoteFingerprintHex, outcome.Reason);
@@ -324,6 +375,7 @@ internal sealed class KvmWorker(
             if (removed)
             {
                 await localPinnedPeers.SaveAsync(innerCt).ConfigureAwait(false);
+                await SyncNativeReconnectorsAsync(stoppingToken).ConfigureAwait(false);
             }
 
             return removed;
@@ -535,7 +587,8 @@ internal sealed class KvmWorker(
                 r.NotifyNetworkResume();
             }
 
-            return reconnectors.Count;
+            nativeReconnectors?.WakeAll();
+            return reconnectors.Count + (nativeReconnectors?.Fingerprints.Count ?? 0);
         }
 
         void OnPowerModeChanged(object? _, Microsoft.Win32.PowerModeChangedEventArgs args) =>
@@ -629,6 +682,7 @@ internal sealed class KvmWorker(
                     break;
                 case OtakKvm.Input.Hotkeys.HotkeyAction.ReconnectAll:
                     foreach (var r in reconnectors) r.NotifyNetworkResume();
+                    nativeReconnectors?.WakeAll();
                     logger.LogInformation("Reconnect-all requested via hotkey");
                     break;
                 case OtakKvm.Input.Hotkeys.HotkeyAction.SendCad:
@@ -732,6 +786,11 @@ internal sealed class KvmWorker(
         foreach (var r in reconnectors)
         {
             await r.DisposeAsync().ConfigureAwait(false);
+        }
+
+        if (nativeReconnectors is not null)
+        {
+            await nativeReconnectors.DisposeAsync().ConfigureAwait(false);
         }
 
         mdns?.Dispose();

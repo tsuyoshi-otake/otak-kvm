@@ -242,6 +242,7 @@ pubkey=<X25519 public key, base64>
 
 **ハンドシェイク**:
 1. クライアントが QUIC ハンドシェイク開始 (TLS 1.3)。証明書は自己署名 + pinned by `pubkey` in mDNS TXT
+   - **実装 (#29)**: 証明書の鍵は CNG に保存した持ち出し不可の RSA-2048 (`NativeIdentity`)。再起動しても指紋は変わらず、ペアリング時にその指紋をピン留めする。接続する側は、ピン留めした指紋 (`expectedFingerprint`) 以外のサーバーには接続しない
 2. 初期ストリーム (bidirectional, id=0) で `Hello { version, machine_id, display_name, capabilities }` を交換
 3. `capabilities` に `clipboard`, `image`, `files`, `legacy-bridge` などを宣言
 4. 以降は目的別ストリームを開く:
@@ -273,9 +274,9 @@ message Envelope {
 
 **再接続戦略**:
 - QUIC の connection migration で NIC 変更 / ローミングは透過
-- 相手側ピアが応答しなくなったら指数バックオフ (100ms → 200 → 400 → ... 上限 30s) で再接続
-- mDNS で再発見された場合は即時再試行
-- `SystemEvents.PowerModeChanged` で `Resume` 受信時に全ピアの即時 heartbeat 強制、応答なければ 5 秒で再接続
+- **実装 (#29)**: 参加側 (招待に応じた側) が、ペアリング時に接続した相手の endpoint (`PairedPeer.DialEndpoint`) へ発信する。招待側は待ち受けるだけ。ピンごとに `NativeReconnector` を 1 つ動かし (`NativeReconnectorSet` がピンの追加・削除・変更に追従)、セッションが終わるか接続に失敗すると 1 s から倍々で上限 30 s (±20 % ジッター) のバックオフ後に再接続する。60 s 続いたセッションの後と、`NotifyNetworkResume` (復帰・ネットワーク変化・再接続ホットキー) でバックオフは最初に戻り、200 ms 以内の通知は 1 回にまとめる
+- 死活監視は QUIC の keepalive (5 s ごとの PING) と idle timeout (15 s、`NativeQuicLiveness`)。相手が黙ると 15 s でセッションが終わり、再接続ループに戻る
+- 未実装: mDNS で再発見したときの即時再試行、同じ指紋の古いセッションの即時置き換え (idle timeout とバックオフに任せる)
 
 ### 6.2 Legacy プロトコル (otak-kvm ↔ MWB)
 
@@ -405,7 +406,7 @@ otak-kvm ホスト A が Native ピア B と Legacy ピア XP の両方に接続
 
 ### 7.3 接続状態 (#14)
 
-- 設定済みの接続先 (いまは Legacy の再接続先だけ。Native の発信ダイヤラはまだない) と待ち受け (Native / Legacy / LegacyClipboard) の状態は `OtakKvm.Core.Diagnostics.ConnectionStatusRegistry` が一か所で持つ。書き込むのは `LegacyReconnector` (`ILinkStatusSink` 経由) と `KvmWorker` の待ち受け起動処理だけ。
+- 設定済みの接続先 (Legacy の再接続先と、Native の再接続先 `(endpoint, "Native")`) と待ち受け (Native / Legacy / LegacyClipboard) の状態は `OtakKvm.Core.Diagnostics.ConnectionStatusRegistry` が一か所で持つ。書き込むのは `LegacyReconnector` / `NativeReconnector` (`ILinkStatusSink` 経由) と `KvmWorker` の待ち受け起動処理だけ。ペアリングを削除して止めた Native の再接続先は `Unregister` で消える (#29)。
 - 接続先ごとに `Phase` (Resolving / Connecting / Handshaking / Up / Backoff)、最後の失敗 (`LinkErrorKind`: NameResolution / Unreachable / Timeout / Refused / Handshake / Dropped / Other と原文)、`Since` (今の状態が始まった時刻。失敗が続く間は最初の失敗のまま)、`LastSuccess`、`NextRetryAt`、`Attempts` を持つ。
 - 外向き接続では、認証失敗やサブネット拒否と相手の切断を区別できない。どれも `Handshake` になる。
 - `getState` は `links` / `listeners` / `agentStartedAt` / `agentProcessId` を返す。enum は文字列なので、古い App は知らない値を「接続できません」と表示する。状態が変わると Service は `linkChanged` (データなし) を push し、トレイはすぐ `getState` を読み直す。
@@ -423,7 +424,7 @@ otak-kvm ホスト A が Native ピア B と Legacy ピア XP の両方に接続
 ## 8. セキュリティ
 
 ### 8.1 Native モード
-- トランスポート: QUIC + TLS 1.3、自己署名証明書 + mDNS TXT の公開鍵ピンニング
+- トランスポート: QUIC + TLS 1.3、自己署名証明書 (鍵は CNG に保存して再起動後も同じ、#29) + ペアリング時の証明書指紋ピンニング
 - 鍵交換: QUIC (TLS 1.3) の ECDHE、セッション毎に新規
 - 認証 (#28): 初回ペアリングでは、招待側が表示した **ペアリング PIN (6 桁数字)** を参加側が入力し、PIN をパスワードにした SPAKE2 (RFC 9382、RFC 3526 の 2048 ビット MODP 群) を 1 往復半で行う (要求: 参加側の share → チャレンジ: 招待側の share と確認値 → 確認: 参加側の確認値 → 応答)。PIN は送らない。確認値は両方の MachineId・表示名と、それぞれが見た TLS 証明書の指紋を含むトランスクリプトから作るので、TLS を終端する中継が間に入ると、メッセージをそのまま転送しても一致せず、どちらもピン留めしない。1 回の試行で攻撃者が試せる PIN は 1 つだけで、オフラインの総当たりもできない。招待は 1 つだけ開き (新しい PIN の発行で前の招待は無効)、ペアリング要求が届くたびに 5 回の試行枠を 1 つ使い、5 回目が失敗すると閉じる (有効期限 2 分)。試行枠の残りがない間は、未ペアリングの証明書を TLS で断る。結果は 1038 NativePairing に出す (PIN・鍵・指紋は出さない)。以降は pinned key を信頼
 - セッションの認可 (#27): ペアリング済みピアのストアがあるとき、Hello はピン留めした証明書からだけ受け付け、その証明書をペアリングしたときの MachineId を名乗っていなければ拒否する (1036 IdentityMismatch)。招待中は未ペアリングの証明書も TLS を通るが、送れるのはペアリング要求だけで、Hello は拒否する (1036 NotPaired)。ペアリングを削除する・別の ID で再ペアリングする・読み込み直した peers.json から消えると、その証明書で始まったセッションは終わる (1021 PairingRemoved)。接続する側も、サーバーの Hello がピン留め時の ID と違えば `AuthenticationException` で接続しない。MachineId が変わった (別の NIC やホスト名) ピアは、再ペアリングが必要

@@ -292,4 +292,42 @@ public sealed class ConnectionStatusRegistryTests
         Should.Throw<ArgumentException>(() => _registry.Register("peer-pc", ""));
         _registry.Links.ShouldBeEmpty();
     }
+
+    [Fact]
+    public void Unregister_RemovesOnlyThatLink_AndLaterWritesThroughItChangeNothing()
+    {
+        var kept = _registry.Register("peer-a", "Native");
+        var removed = _registry.Register("peer-b", "Native");
+        var changes = 0;
+        _registry.Changed += () => changes++;
+
+        _registry.Unregister(removed).ShouldBeTrue();
+
+        changes.ShouldBe(1, "the link list changed");
+        Only.Target.ShouldBe("peer-a");
+
+        removed.Connected();
+        removed.Failed(LinkErrorKind.Refused, "late write from a stopped dialler");
+        changes.ShouldBe(1, "a stopped dialler's writes are not heard");
+        Only.Target.ShouldBe("peer-a");
+        Only.IsUp.ShouldBeFalse();
+
+        _registry.Unregister(removed).ShouldBeFalse("already gone");
+        changes.ShouldBe(1);
+
+        kept.Connected();
+        Only.IsUp.ShouldBeTrue();
+        changes.ShouldBe(2);
+    }
+
+    [Fact]
+    public void Unregister_OfASinkFromElsewhere_IsFalse()
+    {
+        _registry.Register("peer-a", "Native");
+        var foreign = new ConnectionStatusRegistry(_clock).Register("peer-a", "Native");
+
+        _registry.Unregister(foreign).ShouldBeFalse();
+        Should.Throw<ArgumentNullException>(() => _registry.Unregister(null!));
+        Only.Target.ShouldBe("peer-a");
+    }
 }

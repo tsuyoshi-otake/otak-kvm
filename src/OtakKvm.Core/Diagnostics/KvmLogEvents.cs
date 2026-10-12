@@ -43,7 +43,12 @@ public static class KvmLogEvents
     /// <summary>Warning. The bridge rejected a new session (a live session with the same id is still attached), so it was closed instead of staying connected but unrouted. Kind, Direction, PeerId, Name, Outcome (Disposed: an inbound session was disposed | Redial: an outbound session went back to its reconnector, which closes it and dials again after its backoff), Error, Exception.</summary>
     public static readonly EventId PeerAttachFailed = new(1007, nameof(PeerAttachFailed));
 
-    /// <summary>Information (Trace for the quiet rounds of an outage: neither its first round nor the one after a wake). Reconnect round starting. Host, Attempt (1-based round number), Candidates.</summary>
+    // 1010, 1013-1019 and 1035 are logged by both reconnectors: LegacyReconnector
+    // (Host = the configured name) and NativeReconnector (#29; Host = the
+    // dialled endpoint, no Candidates / Address / Port / Compat, 1014 always
+    // Session). 1011 and 1012 are legacy only.
+
+    /// <summary>Information (Trace for the quiet rounds of an outage: neither its first round nor the one after a wake). Reconnect round starting. Host, Attempt (1-based round number), Candidates (legacy only).</summary>
     public static readonly EventId ReconnectAttemptStarted = new(1010, nameof(ReconnectAttemptStarted));
 
     /// <summary>Debug (Trace in the quiet rounds of an outage). Probing one candidate on one resolved address. Host, Address, Port, Compat.</summary>
@@ -52,7 +57,7 @@ public static class KvmLogEvents
     /// <summary>Debug (Trace in the quiet rounds of an outage). One candidate did not accept on one address. Host, Address, Port, Compat, Reason (Unreachable | Timeout | Refused | Handshake | Other); Exception only in the first round of an outage.</summary>
     public static readonly EventId ReconnectCandidateRejected = new(1012, nameof(ReconnectCandidateRejected));
 
-    /// <summary>Information. Connect succeeded. Host, Address, Port (the endpoint actually dialled), Attempt (1-based round it connected on; 1 = first try), PeerId, Name.</summary>
+    /// <summary>Information. Connect succeeded. Host, Address, Port (legacy only: the endpoint actually dialled), Attempt (1-based round it connected on; 1 = first try), PeerId, Name.</summary>
     public static readonly EventId ReconnectConnected = new(1013, nameof(ReconnectConnected));
 
     /// <summary>Information. A connected session dropped and the loop will redial. PeerId, DetectedBy (Session: the peer ended it, see its 1021 / 1022 Reason | SocketPoll: the socket was found closed before the read pump noticed).</summary>
@@ -97,10 +102,10 @@ public static class KvmLogEvents
     /// <summary>Warning. The remembered legacy endpoints (legacy-endpoints.json) could not be read or written, or had unusable entries; reconnects then probe every candidate. Path, Operation (read|written) or Count, Exception.</summary>
     public static readonly EventId ReconnectHistoryFailed = new(1027, nameof(ReconnectHistoryFailed));
 
-    /// <summary>Information (Warning when waking the reconnectors threw). A burst of network changes settled (1.5 s quiet, at most 5 s after its first change); the legacy reconnectors were woken unless no network is available. Changes, SpanMs (first to last change), Kinds (AddressChanged, Available, Unavailable), Available, Notified, Exception.</summary>
+    /// <summary>Information (Warning when waking the reconnectors threw). A burst of network changes settled (1.5 s quiet, at most 5 s after its first change); the legacy and native reconnectors were woken unless no network is available. Changes, SpanMs (first to last change), Kinds (AddressChanged, Available, Unavailable), Available, Notified, Exception.</summary>
     public static readonly EventId NetworkChanged = new(1028, nameof(NetworkChanged));
 
-    /// <summary>Information (Debug for StatusChange). The system suspended or resumed; a resume wakes the legacy reconnectors. Mode (Suspend|Resume|StatusChange), Notified.</summary>
+    /// <summary>Information (Debug for StatusChange). The system suspended or resumed; a resume wakes the legacy and native reconnectors. Mode (Suspend|Resume|StatusChange), Notified.</summary>
     public static readonly EventId PowerModeChanged = new(1029, nameof(PowerModeChanged));
 
     /// <summary>Warning (rate-limited per peer). Sending to a peer failed. PeerId, Type, Suppressed (failures since the last report), Exception.</summary>
@@ -118,7 +123,7 @@ public static class KvmLogEvents
     /// <summary>Information. The legacy listener finished the handshake with an inbound client; the session goes to the bridge next. Endpoint, PeerId, Name, Compat, ElapsedMs.</summary>
     public static readonly EventId InboundAccepted = new(1034, nameof(InboundAccepted));
 
-    /// <summary>Warning. A legacy reconnect outage is still going on; logged every 10 minutes of it while the quiet rounds log at Trace. Host, Attempt (failed rounds so far), DownForSeconds (since the outage's first failed round started), Reason (of the latest round), Error.</summary>
+    /// <summary>Warning. A reconnect outage (legacy or native) is still going on; logged every 10 minutes of it while the quiet rounds log at Trace. Host, Attempt (failed rounds so far), DownForSeconds (since the outage's first failed round started), Reason (of the latest round), Error.</summary>
     public static readonly EventId ReconnectStillFailing = new(1035, nameof(ReconnectStillFailing));
 
     /// <summary>Warning for SubnetPolicy, NotPaired, IdentityMismatch and Error, Information otherwise. The native QUIC listener closed an inbound connection before it became a session. One line per Reason and 60 s. Endpoint (none when the handshake itself failed: HandshakeFailed, or an Error from the accept), Reason (SubnetPolicy | HandshakeFailed | NotPaired | IdentityMismatch | ServerBusy | HandshakeTimeout | ClosedDuringSetup | InvalidHello | Error), Error (HandshakeFailed: what failed), ElapsedMs (after the accept: the last four, and NotPaired / IdentityMismatch at the hello), NotLogged (rejections of that Reason left out since its previous line), Exception (Error only).</summary>

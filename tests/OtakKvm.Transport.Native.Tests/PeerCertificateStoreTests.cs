@@ -124,6 +124,31 @@ public sealed class PeerCertificateStoreTests : IDisposable
     }
 
     [Fact]
+    public async Task DialEndpoint_IsReadFromFilesWithoutIt_NotWrittenWhenNull_AndRoundTrips()
+    {
+        // A file from before #29 has no dialEndpoint.
+        await File.WriteAllTextAsync(PeersPath, """
+            [ {"id":1,"name":"old","fingerprint":"AA01","pairedAtUnixSeconds":1} ]
+            """);
+        var store = new PeerCertificateStore(PeersPath);
+        (await store.LoadAsync()).ShouldBeNull();
+        store.TryGet("AA01", out var old).ShouldBeTrue();
+        old!.DialEndpoint.ShouldBeNull();
+
+        store.Upsert(new PairedPeer(2, "joined", "BB02", 2, "192.0.2.30:15201"));
+        await store.SaveAsync();
+
+        var json = await File.ReadAllTextAsync(PeersPath);
+        json.Split("dialEndpoint").Length.ShouldBe(2, "written once, for the pin that has one");
+        var reloaded = new PeerCertificateStore(PeersPath);
+        (await reloaded.LoadAsync()).ShouldBeNull();
+        reloaded.TryGet("BB02", out var joined).ShouldBeTrue();
+        joined!.DialEndpoint.ShouldBe("192.0.2.30:15201");
+        reloaded.TryGet("AA01", out var stillOld).ShouldBeTrue();
+        stillOld!.DialEndpoint.ShouldBeNull();
+    }
+
+    [Fact]
     public async Task Load_MissingFile_LeavesTheStoreEmpty()
     {
         var store = new PeerCertificateStore(PeersPath);

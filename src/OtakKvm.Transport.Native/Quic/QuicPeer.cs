@@ -132,7 +132,7 @@ public sealed class QuicPeer : IPeer
 
     public Task ReconnectAsync(CancellationToken ct) =>
         throw new NotSupportedException(
-            "QuicPeer does not self-reconnect; the transport layer disposes and redials.");
+            "QuicPeer does not self-reconnect; NativeReconnector disposes it and redials.");
 
     /// <summary>
     /// Wire up an already-connected <see cref="QuicConnection"/> + bidirectional

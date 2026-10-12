@@ -135,8 +135,10 @@ it stays at the first failure, so "down since 22:39" survives every retry.
 `Error` is the kind of the last failure (NameResolution, Unreachable, Timeout,
 Refused, Handshake, Dropped, Other); the failure text is in that attempt's
 1015 line. An outbound connection cannot tell a wrong security code or a
-subnet refusal from the peer hanging up, so both read as `Handshake`. Only the
-Legacy reconnectors report links today; there is no native outbound dialler.
+subnet refusal from the peer hanging up, so both read as `Handshake`. Links come
+from the Legacy reconnectors and, since #29, from the native reconnectors
+(Transport `Native`, Target = the dialled endpoint; the link goes away when its
+pairing is removed).
 A new `ProcessId` or `ProcessStartedAt` means the session agent was restarted.
 
 MWB peers present a new MachineId on every handshake, so one physical machine
@@ -147,6 +149,14 @@ When two or more sessions that are not `Lost` share a display name
 Warning, once per snapshot while it holds, listing both sessions with their
 Direction and Endpoint. The attach event (1001) carries the same Direction and
 Endpoint, so the two sessions can be traced back to their origin.
+
+## Native reconnects (#29)
+
+The native reconnector (`NativeReconnector`, one per pin this host joined)
+logs the same 1010, 1013-1019 and 1035 events with "Native reconnector"
+templates. Host is the dialled endpoint (`address:port`); 1010 has no
+Candidates, 1013 no Address / Port / Compat, and 1014 DetectedBy is always
+Session. The quiet-round rules below apply unchanged.
 
 ## Reconnect outages: quiet rounds and 1035
 
@@ -206,8 +216,8 @@ The Exception property, when listed, is the top-level `Exception` string.
 | 1025 | PacketSkipped | Debug | A received legacy packet failed its magic or checksum check and was skipped. Clipboard drops (6003) count these per transfer. | PeerId, Kind, Outcome (InvalidMagic, InvalidChecksum) |
 | 1026 | ReconnectResolveFailed | Information (Trace in a quiet round) | A reconnect round's name lookup failed or timed out (5 s). The round dials the last address that worked instead; with none, it fails with Reason NameResolution. | Host, Error, Fallback (address, or none) |
 | 1027 | ReconnectHistoryFailed | Warning | `%ProgramData%\otak-kvm\legacy-endpoints.json` (the control port, scheme and address each outbound legacy peer last connected on) could not be read or written, or some entries were unusable. Reconnects still work; the first round after a start probes every candidate. | Path, Operation (read, written) or Count, Exception |
-| 1028 | NetworkChanged | Information (Warning when waking the reconnectors threw) | A burst of network change notifications (address changes, network available / unavailable) settled: logged once per burst, after 1.5 s without a change or at the latest 5 s after the first one. Wakes every legacy reconnector (cutting its backoff short) unless no network is available. Logged even without reconnectors, to line up with inbound disconnects. | Changes, SpanMs (first to last change), Kinds (AddressChanged, Available, Unavailable, in first-seen order), Available, Notified (reconnectors woken), Exception |
-| 1029 | PowerModeChanged | Information (Debug for StatusChange) | The system suspended or resumed. A resume wakes every legacy reconnector; a suspend only marks the time, so the disconnects that follow can be matched to it. StatusChange is a battery / AC change. | Mode (Suspend, Resume, StatusChange), Notified |
+| 1028 | NetworkChanged | Information (Warning when waking the reconnectors threw) | A burst of network change notifications (address changes, network available / unavailable) settled: logged once per burst, after 1.5 s without a change or at the latest 5 s after the first one. Wakes every legacy and native reconnector (cutting its backoff short) unless no network is available. Logged even without reconnectors, to line up with inbound disconnects. | Changes, SpanMs (first to last change), Kinds (AddressChanged, Available, Unavailable, in first-seen order), Available, Notified (reconnectors woken), Exception |
+| 1029 | PowerModeChanged | Information (Debug for StatusChange) | The system suspended or resumed. A resume wakes every legacy and native reconnector; a suspend only marks the time, so the disconnects that follow can be matched to it. StatusChange is a battery / AC change. | Mode (Suspend, Resume, StatusChange), Notified |
 | 1030 | SendFailed | Warning (rate-limited per peer) | Sending one event to a peer failed; that event is lost for that peer (reconnecting is the transport's job). | PeerId, Type (event type name), Suppressed, Exception |
 | 1031 | SendFailuresSuppressed | Warning | Send failures after the last 1030 that were never reported individually. | PeerId, Suppressed, WindowSeconds |
 | 1032 | SendQueueBackedUp | Warning (once per episode) | A session's send queue (legacy or native) holds 256 events: the connection is not keeping up. Mouse moves now merge into the last queued move (the cursor still ends in the right place) until half the queue is written; keys, buttons and everything else are always queued. If a legacy session's writes stay stuck, 1022 WriteTimeout ends it. | PeerId, Kind, Capacity |

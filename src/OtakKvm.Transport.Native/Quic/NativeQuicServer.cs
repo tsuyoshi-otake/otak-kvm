@@ -69,6 +69,7 @@ public sealed class NativeQuicServer : IAsyncDisposable
     private readonly PairingService? _pairing;
     private readonly Func<IPAddress, bool>? _inboundValidator;
     private readonly NativeQuicServerLimits _limits;
+    private readonly NativeQuicLiveness _liveness;
     private readonly LogRateLimiter<string> _rejectLog = new(RejectLogInterval);
 
     // Only for accept failures that are not a client's failed handshake, so
@@ -87,7 +88,8 @@ public sealed class NativeQuicServer : IAsyncDisposable
         PeerCertificateStore? pinnedPeers = null,
         PairingService? pairing = null,
         Func<IPAddress, bool>? inboundValidator = null,
-        NativeQuicServerLimits? limits = null)
+        NativeQuicServerLimits? limits = null,
+        NativeQuicLiveness? liveness = null)
     {
         _serverCertificate = serverCertificate ?? throw new ArgumentNullException(nameof(serverCertificate));
         _selfId = selfId;
@@ -98,6 +100,7 @@ public sealed class NativeQuicServer : IAsyncDisposable
         _pairing = pairing;
         _inboundValidator = inboundValidator;
         _limits = limits ?? NativeQuicServerLimits.Default;
+        _liveness = NativeQuicLiveness.Resolve(liveness);
         ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(_limits.HandshakeTimeout, TimeSpan.Zero, nameof(limits));
         ArgumentOutOfRangeException.ThrowIfLessThan(_limits.MaxPendingHandshakes, 1, nameof(limits));
 
@@ -141,7 +144,7 @@ public sealed class NativeQuicServer : IAsyncDisposable
                     throw new InboundRefusedException(connection.RemoteEndPoint);
                 }
 
-                return ValueTask.FromResult(new QuicServerConnectionOptions
+                var options = new QuicServerConnectionOptions
                 {
                     DefaultStreamErrorCode = 0x0A,
                     DefaultCloseErrorCode = 0x0B,
@@ -152,7 +155,9 @@ public sealed class NativeQuicServer : IAsyncDisposable
                         ClientCertificateRequired = _pinnedPeers is not null,
                         RemoteCertificateValidationCallback = ValidateClientCertificate,
                     },
-                });
+                };
+                _liveness.ApplyTo(options);
+                return ValueTask.FromResult(options);
             },
         };
 

@@ -8,15 +8,23 @@ namespace OtakKvm.Transport.Native.Pairing;
 
 /// <summary>
 /// One paired peer, identified by its SPKI SHA-256 fingerprint. The
-/// fingerprint is stable across cert regenerations because we never
-/// regenerate the ECDH / signing key once pairing has succeeded (the
-/// cert's X.509 bytes can rotate but the public key doesn't).
+/// fingerprint is stable across restarts because each side keeps its key
+/// (<see cref="Crypto.NativeIdentity"/>); the certificate around it is
+/// rebuilt, the public key is not.
 /// </summary>
+/// <param name="DialEndpoint">
+/// Where this host connects to the peer (<c>address:port</c>, as
+/// <see cref="System.Net.IPEndPoint.TryParse(string, out System.Net.IPEndPoint?)"/>
+/// reads it): set on the side that joined, which dialled the inviter; null on
+/// the inviter, which waits for the joiner to connect (#29). Files written
+/// before #29 have none.
+/// </param>
 public sealed record PairedPeer(
     [property: JsonPropertyName("id")] uint Id,
     [property: JsonPropertyName("name")] string Name,
     [property: JsonPropertyName("fingerprint")] string FingerprintHex,
-    [property: JsonPropertyName("pairedAtUnixSeconds")] long PairedAtUnixSeconds);
+    [property: JsonPropertyName("pairedAtUnixSeconds")] long PairedAtUnixSeconds,
+    [property: JsonPropertyName("dialEndpoint"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? DialEndpoint = null);
 
 /// <summary>
 /// Persisted set of paired peers. Serialized as JSON to

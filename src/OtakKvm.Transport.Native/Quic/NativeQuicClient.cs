@@ -29,6 +29,12 @@ public static class NativeQuicClient
     /// that has not answered by then fails the call with
     /// <see cref="TimeoutException"/>.
     /// </param>
+    /// <param name="expectedFingerprint">
+    /// With <paramref name="pinnedPeers"/>: the one pinned certificate the
+    /// server must present (a reconnect to a known peer), so another paired
+    /// machine that now has its address is refused. Null accepts any pinned one.
+    /// </param>
+    /// <param name="liveness">Keep-alive and idle timeout; null uses <see cref="NativeQuicLiveness.Default"/>.</param>
     public static async Task<QuicPeer> ConnectAsync(
         EndPoint remote,
         X509Certificate2 clientCertificate,
@@ -37,11 +43,14 @@ public static class NativeQuicClient
         ILogger? logger = null,
         CancellationToken ct = default,
         PeerCertificateStore? pinnedPeers = null,
-        TimeSpan? handshakeTimeout = null)
+        TimeSpan? handshakeTimeout = null,
+        string? expectedFingerprint = null,
+        NativeQuicLiveness? liveness = null)
     {
         ArgumentNullException.ThrowIfNull(remote);
         ArgumentNullException.ThrowIfNull(clientCertificate);
         var timeout = ResolveHandshakeTimeout(handshakeTimeout);
+        var keepAlive = NativeQuicLiveness.Resolve(liveness);
 
         if (!QuicConnection.IsSupported)
         {
@@ -66,7 +75,9 @@ public static class NativeQuicClient
             }
 
             var fingerprint = PeerCertificateStore.ComputeFingerprint(x);
-            return pinnedPeers.Contains(fingerprint);
+            return (expectedFingerprint is null
+                    || string.Equals(fingerprint, expectedFingerprint, StringComparison.OrdinalIgnoreCase))
+                && pinnedPeers.Contains(fingerprint);
         }
 
         var options = new QuicClientConnectionOptions
@@ -81,6 +92,7 @@ public static class NativeQuicClient
                 RemoteCertificateValidationCallback = ValidateServerCertificate,
             },
         };
+        keepAlive.ApplyTo(options);
 
         var connection = await QuicConnection.ConnectAsync(options, ct).ConfigureAwait(false);
         QuicStream? stream = null;
@@ -275,7 +287,8 @@ public static class NativeQuicClient
                         Id: challenge.Origin.Value,
                         Name: inviterName,
                         FingerprintHex: serverFingerprint,
-                        PairedAtUnixSeconds: DateTimeOffset.UtcNow.ToUnixTimeSeconds()));
+                        PairedAtUnixSeconds: DateTimeOffset.UtcNow.ToUnixTimeSeconds(),
+                        DialEndpoint: (remote as IPEndPoint)?.ToString()));
             }).ConfigureAwait(false);
 
             if (paired is not null)
