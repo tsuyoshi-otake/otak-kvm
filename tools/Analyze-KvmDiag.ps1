@@ -178,8 +178,8 @@ if ($Since) {
 
 # Everything below this set is skipped by a cheap substring test, without parsing JSON.
 $relevantIds = [System.Collections.Generic.HashSet[int]]::new([int[]](
-        1001, 1003, 1005, 1010, 1013, 1014, 1015, 1016, 1017, 1018, 1021, 1022, 1028, 1029, 1030, 1031, 1032,
-        2002, 2003, 2004, 2005, 3001, 3002, 3003, 3004, 3010, 3020, 4001, 4002, 5003, 9001, 9002, 9003, 9004))
+        1001, 1003, 1005, 1007, 1010, 1013, 1014, 1015, 1016, 1017, 1018, 1021, 1022, 1028, 1029, 1030, 1031, 1032,
+        2002, 2003, 2004, 2005, 3001, 3002, 3003, 3004, 3010, 3020, 4001, 4002, 4003, 5003, 9001, 9002, 9003, 9004))
 $levelCounts = [ordered]@{ Verbose = 0; Debug = 0; Information = 0; Warning = 0; Error = 0; Fatal = 0 }
 $events = [System.Collections.Generic.List[DiagEvent]]::new()
 $totalLines = 0
@@ -595,7 +595,7 @@ else {
 # ---- sessions per peer
 Write-Section 'Sessions by peer (attach / detach / reconnect, with reasons)'
 $byPeer = [ordered]@{}
-foreach ($e in (Select-ById @(1001, 1003, 1005, 1013, 1014, 1021, 1022, 1032, 3020))) {
+foreach ($e in (Select-ById @(1001, 1003, 1005, 1007, 1013, 1014, 1021, 1022, 1032, 3020, 4003))) {
     $k = $e.P['PeerId']
     if (-not $k) { continue }
     if (-not $byPeer.Contains($k)) { $byPeer[$k] = [System.Collections.Generic.List[object]]::new() }
@@ -622,6 +622,7 @@ foreach ($k in $byPeer.Keys) {
                 $text = 'DETACHED        reason={0}{1}' -f $e.P['Reason'], $lived
             }
             1005 { $text = 'detach handler failed'; $key = '1005' }
+            1007 { $text = 'BRIDGE REJECTED  {0} {1}, session closed ({2})' -f $e.P['Kind'], $e.P['Direction'], $e.P['Outcome'] }
             1013 { $text = 'reconnect OK     host={0} after {1} failed round(s)' -f $e.P['Host'], ([int]$e.P['Attempt'] - 1) }
             1014 { $text = 'reconnector saw the session drop ({0})' -f ($e.P['DetectedBy'] ?? 'unknown') }
             1021 { $text = 'pump ended       {0}: {1}' -f $e.P['Pump'], $e.P['Reason'] }
@@ -633,6 +634,7 @@ foreach ($k in $byPeer.Keys) {
             }
             1032 { $text = 'send queue full  {0} events waiting, merging mouse moves' -f $e.P['Capacity']; $key = '1032' }
             3020 { $text = 'OWNER LOST       cursor control returned to the local machine' }
+            4003 { $text = 'matrix placement failed, session kept: {0}' -f (Limit-Text (Get-FirstLine $e.Ex) 70); $key = '4003' }
         }
 
         $items.Add((New-Entry $e.T $key ('{0}  [{1}]' -f $text, $e.Id)))

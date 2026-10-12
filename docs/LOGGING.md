@@ -147,6 +147,7 @@ The Exception property, when listed, is the top-level `Exception` string.
 | 1004 | PeerDisposeFailed | Debug | Disposing a detached peer threw. | PeerId, Exception |
 | 1005 | PeerDetachedHandlerFailed | Warning | A PeerDetached subscriber threw. | PeerId, Exception |
 | 1006 | PumpEndedWithError | Debug | A peer's incoming channel completed with an error. | PeerId, Exception |
+| 1007 | PeerAttachFailed | Warning | The bridge rejected a new session (a live session with the same id is still attached), so it was closed instead of staying connected but unrouted. | Kind, Direction, PeerId, Name, Outcome (Disposed: an inbound session was disposed / Redial: an outbound session went back to its reconnector, which closes it and dials again after its backoff), Error, Exception |
 | 1010 | ReconnectAttemptStarted | Information | Reconnect round starting. | Host, Attempt (1-based round number), Candidates |
 | 1011 | ReconnectCandidateProbing | Debug | Probing one candidate on one resolved address. The host is looked up once per round; an endpoint that refused or timed out is not dialled again for another compat in the same round. | Host, Address, Port, Compat |
 | 1012 | ReconnectCandidateRejected | Debug | One candidate did not accept on one address. | Host, Address, Port, Compat, Reason (Unreachable / Timeout / Refused / Handshake / Other), Exception |
@@ -206,6 +207,7 @@ The Exception property, when listed, is the top-level `Exception` string.
 |---|---|---|---|---|
 | 4001 | MatrixPlacement | Debug for Ignored and AlreadyPresent, Information for placements, Warning for NoRoom | A peer was placed in (or found in) the matrix. | PeerId, Name, Placement (placement kind name), SlotX, SlotY (-1 when not placed), Replaced (previous occupant, 0x00000000 when none) |
 | 4002 | MatrixFailed | Warning | The stored matrix file could not be read, so the service starts with an empty layout. | Path, Exception |
+| 4003 | MatrixPlacementFailed | Warning | Placing a session in the matrix threw (for example matrix.json could not be written). The session stays connected and routes input; placement runs again when it next connects. | PeerId, Name, Exception |
 
 ### 5xxx IPC
 
@@ -320,6 +322,7 @@ script for a full day.)
 | Cursor stuck on a remote machine | 3004 timeline, then 1003 / 1021 / 1022 of that machine, then 3020 (did control return?) |
 | Switching does nothing | 3002 Reason: NoLiveSession (session is down), EasyMouseBlocked, NoNeighbour (no machine on that edge), NoMatrixSlot |
 | Input arrives twice on a remote machine | 9004 and the two 1001 lines (Direction, Endpoint) |
+| A peer connects but never gets input | 1007 (the bridge rejected the session; Outcome Redial means the reconnector dials again), 4003 (no matrix slot was saved) |
 | A peer keeps reconnecting | 1015 Error text, 1016 DelayMs, 1021 / 1022 for the previous session |
 | Sessions dropped all at once | 1029 Mode Suspend / Resume and 1028 NetworkChanged just before the 1003 lines |
 | Input is slow or lost to one peer | 1030 / 1031 counts per peer, 1032 (the connection fell behind), 1022 Pump |

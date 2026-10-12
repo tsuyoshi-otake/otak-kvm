@@ -40,6 +40,9 @@ public static class KvmLogEvents
     /// <summary>Debug. A peer's incoming channel completed with an error. PeerId, Exception.</summary>
     public static readonly EventId PumpEndedWithError = new(1006, nameof(PumpEndedWithError));
 
+    /// <summary>Warning. The bridge rejected a new session (a live session with the same id is still attached), so it was closed instead of staying connected but unrouted. Kind, Direction, PeerId, Name, Outcome (Disposed: an inbound session was disposed | Redial: an outbound session went back to its reconnector, which closes it and dials again after its backoff), Error, Exception.</summary>
+    public static readonly EventId PeerAttachFailed = new(1007, nameof(PeerAttachFailed));
+
     /// <summary>Information. Reconnect round starting. Host, Attempt (1-based round number), Candidates.</summary>
     public static readonly EventId ReconnectAttemptStarted = new(1010, nameof(ReconnectAttemptStarted));
 
@@ -177,6 +180,9 @@ public static class KvmLogEvents
 
     /// <summary>Warning. The stored matrix file could not be read, so the service starts with an empty layout. Path, Exception.</summary>
     public static readonly EventId MatrixFailed = new(4002, nameof(MatrixFailed));
+
+    /// <summary>Warning. Placing a session in the matrix threw (for example matrix.json could not be written). The session stays connected and routes input; placement runs again when it next connects. PeerId, Name, Exception.</summary>
+    public static readonly EventId MatrixPlacementFailed = new(4003, nameof(MatrixPlacementFailed));
 
     // ---- 5xxx: IPC ---------------------------------------------------------
 

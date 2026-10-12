@@ -58,6 +58,15 @@ internal sealed class KvmWorker(
 
         await using var bridge = new BridgeService(router, logger);
 
+        // Placement rules live in MatrixStore.EnsurePeer; MWB peers get a
+        // fresh MachineId every handshake, so the store matches them by
+        // display name and recycles slots of dead, nameless ids instead of
+        // piling up ghosts.
+        var attachment = new PeerAttachment(
+            (peer, disposeOnDetach) => bridge.AttachPeer(peer, disposeOnDetach),
+            peer => matrixStore.EnsurePeer(router.SelfId, peer.Id, peer.DisplayName, router.HasPeer),
+            logger);
+
         var pinnedPeers = new PeerCertificateStore();
         try
         {
@@ -90,7 +99,7 @@ internal sealed class KvmWorker(
                 pairing: pairing,
                 inboundValidator: inboundValidator);
             await nativeServer.StartAsync(stoppingToken).ConfigureAwait(false);
-            _ = PumpAcceptedAsync(nativeServer.AcceptedPeers, bridge, "native", stoppingToken);
+            _ = PumpAcceptedAsync(nativeServer.AcceptedPeers, attachment, stoppingToken);
             logger.LogInformation(
                 "Native QUIC listener up on {Endpoint}", nativeServer.LocalEndPoint);
         }
@@ -126,7 +135,7 @@ internal sealed class KvmWorker(
                 legacyServer = new LegacyTcpServer(
                     legacyCtx, new IPEndPoint(IPAddress.Any, opts.LegacyListenPort), logger);
                 legacyServer.Start();
-                _ = PumpAcceptedAsync(legacyServer.AcceptedPeers, bridge, "legacy", stoppingToken);
+                _ = PumpAcceptedAsync(legacyServer.AcceptedPeers, attachment, stoppingToken);
                 logger.LogInformation(
                     "Legacy MWB listener up on {Endpoint}", legacyServer.LocalEndPoint);
             }
@@ -452,20 +461,13 @@ internal sealed class KvmWorker(
 
                 var reconnector = new LegacyReconnector(
                     entry.Host, candidates, BuildContext,
-                    async (peer, _) =>
+                    (peer, _) =>
                     {
-                        try
-                        {
-                            // Owned by the reconnector, which disposes it
-                            // after the drop.
-                            bridge.AttachPeer(peer);
-                            EnsurePeerInMatrix(peer);
-                        }
-                        catch (Exception ex)
-                        {
-                            logger.LogWarning(ex, "Failed to attach outbound legacy peer {Id}", peer.Id);
-                        }
-                        await Task.CompletedTask;
+                        // Owned by the reconnector, which disposes it after
+                        // the drop; a session the bridge rejects throws back
+                        // to it, so it is closed and redialled.
+                        attachment.AttachOutbound(peer);
+                        return Task.CompletedTask;
                     },
                     logger,
                     endpointHistory.OptionsFor(entry.Host));
@@ -529,7 +531,7 @@ internal sealed class KvmWorker(
         var sessionLoss = new SessionLossHandler(
             id => switcher.ReturnLocalIfUnreachable(id, OtakKvm.Input.Switching.SwitchTrigger.SessionLoss),
             () => router.Peers,
-            EnsurePeerInMatrix,
+            attachment.PlaceInMatrix,
             logger);
         bridge.PeerDetached += sessionLoss.OnPeerDetached;
         var remoteInput = new RemoteInputDelivery(
@@ -766,10 +768,9 @@ internal sealed class KvmWorker(
         }
     }
 
-    private async Task PumpAcceptedAsync<TPeer>(
+    private static async Task PumpAcceptedAsync<TPeer>(
         System.Threading.Channels.ChannelReader<TPeer> reader,
-        BridgeService bridge,
-        string kind,
+        PeerAttachment attachment,
         CancellationToken ct)
         where TPeer : IPeer
     {
@@ -777,49 +778,13 @@ internal sealed class KvmWorker(
         {
             await foreach (var peer in reader.ReadAllAsync(ct).ConfigureAwait(false))
             {
-                try
-                {
-                    // Inbound sessions have no other owner: the bridge
-                    // disposes them once they leave the router.
-                    bridge.AttachPeer(peer, disposeOnDetach: true);
-                    EnsurePeerInMatrix(peer);
-                }
-                catch (Exception ex)
-                {
-                    logger.LogWarning(ex, "Failed to attach {Kind} peer {Id}", kind, peer.Id);
-                    await peer.DisposeAsync().ConfigureAwait(false);
-                }
+                // Inbound sessions have no other owner: the bridge disposes
+                // them once they leave the router, and a rejected one is
+                // disposed here. Never throws.
+                await attachment.AttachInboundAsync(peer).ConfigureAwait(false);
             }
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
-    }
-
-    /// <summary>
-    /// Auto-populate the machine matrix so edge-cross works out of the box.
-    /// Placement rules live in <see cref="MatrixStore.EnsurePeer"/>; MWB
-    /// peers get a fresh MachineId every handshake, so the store matches
-    /// them by display name and recycles slots of dead, nameless ids
-    /// instead of piling up ghosts.
-    /// </summary>
-    private void EnsurePeerInMatrix(IPeer peer)
-    {
-        var placement = matrixStore.EnsurePeer(router.SelfId, peer.Id, peer.DisplayName, router.HasPeer);
-        var level = placement.Kind switch
-        {
-            PeerPlacementKind.Ignored or PeerPlacementKind.AlreadyPresent => LogLevel.Debug,
-            PeerPlacementKind.NoRoom => LogLevel.Warning,
-            _ => LogLevel.Information,
-        };
-        logger.Log(
-            level,
-            KvmLogEvents.MatrixPlacement,
-            "Matrix placement for {PeerId} '{Name}': {Placement} slot=({SlotX},{SlotY}) replaced={Replaced}",
-            peer.Id,
-            peer.DisplayName,
-            placement.Kind,
-            placement.X,
-            placement.Y,
-            placement.Replaced);
     }
 
     /// <summary>
