@@ -616,7 +616,9 @@ internal sealed class KvmWorker(
             parkLocalCursor: pos => OtakKvm.Input.Switching.CursorParker.SetCursorPosPx(pos.x, pos.y),
             logger: logger,
             easyMouse: easyMouse,
-            isReachable: router.HasPeer);
+            isReachable: router.HasPeer,
+            // No switch during a drag (#37).
+            isButtonHeld: engine.IsMouseButtonHeldOn);
         switcher.HideCursorWhenRemote = opts.HideCursorWhenRemote;
         engine.AttachSwitcher(switcher);
         engine.AttachOwnership(ownership);

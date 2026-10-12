@@ -255,6 +255,7 @@ internal static partial class NativeMethods
     public const int SM_YVIRTUALSCREEN = 77;
     public const int SM_CXVIRTUALSCREEN = 78;
     public const int SM_CYVIRTUALSCREEN = 79;
+    public const int SM_CMONITORS = 80;
 
     [LibraryImport("user32.dll")]
     public static partial int GetSystemMetrics(int nIndex);
@@ -265,6 +266,63 @@ internal static partial class NativeMethods
 
     [LibraryImport("user32.dll")]
     public static partial int ShowCursor([MarshalAs(UnmanagedType.Bool)] bool bShow);
+
+    // ---------- Monitors and DPI awareness (user32) ----------
+
+    public const uint MONITOR_DEFAULTTONULL = 0;
+    public const uint MONITOR_DEFAULTTOPRIMARY = 1;
+    public const uint MONITOR_DEFAULTTONEAREST = 2;
+    public const uint MONITORINFOF_PRIMARY = 1;
+
+    /// <summary><c>DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2</c>.</summary>
+    public static readonly IntPtr DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4;
+
+    /// <summary><c>DPI_AWARENESS_CONTEXT_UNAWARE_GDISCALED</c>.</summary>
+    public static readonly IntPtr DPI_AWARENESS_CONTEXT_UNAWARE_GDISCALED = -5;
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct POINT
+    {
+        public int X;
+        public int Y;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct RECT
+    {
+        public int Left;
+        public int Top;
+        public int Right;
+        public int Bottom;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct MONITORINFO
+    {
+        public uint CbSize;
+        public RECT RcMonitor;
+        public RECT RcWork;
+        public uint DwFlags;
+    }
+
+    [LibraryImport("user32.dll")]
+    public static partial IntPtr MonitorFromPoint(POINT pt, uint dwFlags);
+
+    [LibraryImport("user32.dll", EntryPoint = "GetMonitorInfoW")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static partial bool GetMonitorInfoW(IntPtr hMonitor, ref MONITORINFO lpmi);
+
+    /// <summary>The process's DPI awareness (Windows 10 1803+). The handle is not owned; never free it.</summary>
+    [LibraryImport("user32.dll")]
+    public static partial IntPtr GetDpiAwarenessContextForProcess(IntPtr hProcess);
+
+    [LibraryImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static partial bool AreDpiAwarenessContextsEqual(IntPtr dpiContextA, IntPtr dpiContextB);
+
+    /// <summary>0 unaware, 1 system aware, 2 per-monitor aware, -1 invalid.</summary>
+    [LibraryImport("user32.dll")]
+    public static partial int GetAwarenessFromDpiAwarenessContext(IntPtr value);
 
     // ---------- Secure attention sequence (sas.dll) ----------
 

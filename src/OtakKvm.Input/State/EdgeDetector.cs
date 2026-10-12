@@ -11,10 +11,19 @@ namespace OtakKvm.Input.State;
 /// decides whether to honour the hit.
 /// </summary>
 /// <remarks>
+/// <para>
+/// The edges are the virtual desktop's, but only where a monitor reaches
+/// them (#37): with monitors of different sizes, or placed in an L or a
+/// step, part of the bounding box's edge has no monitor behind it, and a
+/// point there (the hook can report one just past a monitor's corner) is
+/// not a hit.
+/// </para>
+/// <para>
 /// Rate-limited to at most one hit per 100ms so a held-edge cursor does
 /// not fire a hundred switches. Corner avoidance (MWB's "Block mouse at
-/// screen corners" option) hides the top-left/bottom-right corner areas
+/// screen corners" option) hides the corners of the monitor on the edge
 /// from edge detection so maximize/close buttons remain reachable.
+/// </para>
 /// </remarks>
 public sealed class EdgeDetector
 {
@@ -32,14 +41,20 @@ public sealed class EdgeDetector
 
     private readonly Func<ScreenConfiguration> _screenProvider;
     private readonly Func<DateTimeOffset> _clock;
+    private readonly IMonitorLayout _monitors;
     private DateTimeOffset _lastHit = DateTimeOffset.MinValue;
 
+    /// <param name="screenProvider">Virtual-desktop snapshot source; defaults to the live screen.</param>
+    /// <param name="clock">Clock for the rate limit; defaults to the system clock.</param>
+    /// <param name="monitors">Where the monitors are; defaults to <see cref="Win32MonitorLayout"/>.</param>
     public EdgeDetector(
         Func<ScreenConfiguration>? screenProvider = null,
-        Func<DateTimeOffset>? clock = null)
+        Func<DateTimeOffset>? clock = null,
+        IMonitorLayout? monitors = null)
     {
         _screenProvider = screenProvider ?? ScreenConfiguration.Snapshot;
         _clock = clock ?? (() => DateTimeOffset.UtcNow);
+        _monitors = monitors ?? Win32MonitorLayout.Instance;
     }
 
     /// <summary>When true, corner pixels are excluded from edge detection.</summary>
@@ -49,8 +64,8 @@ public sealed class EdgeDetector
 
     /// <summary>
     /// Feed a pixel-space mouse position. If the position is on the
-    /// virtual-desktop boundary (modulo corner blocking + rate limit),
-    /// <see cref="EdgeHit"/> fires.
+    /// virtual-desktop boundary where a monitor reaches it (modulo corner
+    /// blocking + rate limit), <see cref="EdgeHit"/> fires.
     /// </summary>
     public void Observe(int pixelX, int pixelY)
     {
@@ -61,7 +76,12 @@ public sealed class EdgeDetector
             return;
         }
 
-        if (BlockAtCorners && IsInCornerZone(pixelX, pixelY, screen))
+        if (MonitorOnEdge(dir.Value, pixelX, pixelY, screen) is not { } monitor)
+        {
+            return;
+        }
+
+        if (BlockAtCorners && IsInCornerZone(dir.Value, pixelX, pixelY, monitor))
         {
             return;
         }
@@ -101,14 +121,29 @@ public sealed class EdgeDetector
         return null;
     }
 
-    private static bool IsInCornerZone(int px, int py, ScreenConfiguration screen)
+    // The monitor at the point moved onto the virtual-desktop edge it hit
+    // (the hook's point can lie past the edge); none = no monitor there.
+    // ClassifyEdge tries left and right first, so for up and down px is
+    // already inside the virtual desktop.
+    private MonitorRect? MonitorOnEdge(MachineMatrix.Direction dir, int px, int py, ScreenConfiguration screen)
     {
-        var nearLeft = px <= screen.VirtualLeft + CornerPixels;
-        var nearRight = px >= screen.VirtualRight - 1 - CornerPixels;
-        var nearTop = py <= screen.VirtualTop + CornerPixels;
-        var nearBottom = py >= screen.VirtualBottom - 1 - CornerPixels;
-        return (nearLeft && (nearTop || nearBottom))
-            || (nearRight && (nearTop || nearBottom));
+        var y = Math.Clamp(py, screen.VirtualTop, Math.Max(screen.VirtualTop, screen.VirtualBottom - 1));
+        return dir switch
+        {
+            MachineMatrix.Direction.Left => _monitors.MonitorAt(screen.VirtualLeft, y),
+            MachineMatrix.Direction.Right => _monitors.MonitorAt(screen.VirtualRight - 1, y),
+            MachineMatrix.Direction.Up => _monitors.MonitorAt(px, screen.VirtualTop),
+            _ => _monitors.MonitorAt(px, screen.VirtualBottom - 1),
+        };
+    }
+
+    // Within CornerPixels of either end of the monitor's side on that edge.
+    private static bool IsInCornerZone(MachineMatrix.Direction dir, int px, int py, MonitorRect monitor)
+    {
+        var (along, start, end) = dir is MachineMatrix.Direction.Left or MachineMatrix.Direction.Right
+            ? (py, monitor.Top, monitor.Bottom)
+            : (px, monitor.Left, monitor.Right);
+        return along <= start + CornerPixels || along >= end - 1 - CornerPixels;
     }
 }
 

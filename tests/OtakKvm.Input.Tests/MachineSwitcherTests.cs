@@ -1,5 +1,7 @@
 using System.Collections.Immutable;
+using Microsoft.Extensions.Logging;
 using OtakKvm.Core;
+using OtakKvm.Core.Diagnostics;
 using OtakKvm.Input.State;
 using OtakKvm.Input.Switching;
 
@@ -222,7 +224,8 @@ public sealed class MachineSwitcherTests
         var matrix = BuildMatrix();
         var parked = new List<(int x, int y)>();
         var switcher = new MachineSwitcher(
-            ownership, () => matrix, _ => { }, parked.Add, screenProvider: () => Screen1080);
+            ownership, () => matrix, _ => { }, parked.Add, screenProvider: () => Screen1080,
+            monitors: FixedMonitorLayout.Single(Screen1080));
         switcher.OnEdgeHit(RightEdgeHit());
         parked.Clear();
 
@@ -245,7 +248,8 @@ public sealed class MachineSwitcherTests
         var matrix = BuildMatrix();
         var switcher = new MachineSwitcher(
             ownership, () => matrix, _ => { }, _ => { },
-            isReachable: id => id != SelfId, screenProvider: () => Screen1080);
+            isReachable: id => id != SelfId, screenProvider: () => Screen1080,
+            monitors: FixedMonitorLayout.Single(Screen1080));
         switcher.OnEdgeHit(RightEdgeHit()).ShouldBeTrue();
 
         switcher.OnRemoteEdgeHit(MachineMatrix.Direction.Left, perpendicular: 65535 / 4).ShouldBeTrue();
@@ -321,7 +325,8 @@ public sealed class MachineSwitcherTests
         var parked = new List<(int x, int y)>();
         var switcher = new MachineSwitcher(
             ownership, () => matrix, _ => { }, parked.Add,
-            isReachable: id => id != PeerRight, screenProvider: () => Screen1080);
+            isReachable: id => id != PeerRight, screenProvider: () => Screen1080,
+            monitors: FixedMonitorLayout.Single(Screen1080));
         switcher.OnEdgeHit(RightEdgeHit()).ShouldBeTrue();
         parked.Clear();
 
@@ -369,5 +374,129 @@ public sealed class MachineSwitcherTests
         switcher.OnRemoteEdgeHit(MachineMatrix.Direction.Left, 100).ShouldBeFalse();
 
         ownership.ActiveMachine.ShouldBe(PeerRight);
+    }
+
+    // #37: the local monitors in an L. A (primary) is 1920x2160 at the
+    // origin, B is 1920x1080 to its right, top-aligned. The center of the
+    // 3840x2160 bounding box (1920,1080) is on no monitor.
+    private static readonly ScreenConfiguration LScreen = new(0, 0, 3840, 2160);
+
+    private static readonly FixedMonitorLayout LLayout = new(
+        new MonitorRect(0, 0, 1920, 2160),
+        new MonitorRect(1920, 0, 3840, 1080));
+
+    [Fact]
+    public void SwitchingAway_ParksTheCursorAtThePrimaryMonitorsCenter()
+    {
+        var ownership = new CursorOwnership(SelfId);
+        var matrix = BuildMatrix();
+        var parked = new List<(int x, int y)>();
+        var switcher = new MachineSwitcher(
+            ownership, () => matrix, _ => { }, parked.Add,
+            screenProvider: () => LScreen, monitors: LLayout);
+
+        switcher.OnEdgeHit(new EdgeHitInfo(MachineMatrix.Direction.Right, 3839, 500, LScreen)).ShouldBeTrue();
+
+        parked.ShouldHaveSingleItem().ShouldBe((960, 1080));
+    }
+
+    [Theory]
+    [InlineData(65535 / 4, 3829, 539)]   // B is on the right edge there
+    [InlineData(49151, 3829, 1069)]      // nothing is: the bottom of B, the nearest monitor
+    [InlineData(65535, 3829, 1069)]
+    [InlineData(0, 3829, 10)]            // the corner of B, inset along the edge too
+    public void ComingHome_LandsInsideTheMonitorNearestTheEntry(int perpendicular, int expectedX, int expectedY)
+    {
+        var ownership = new CursorOwnership(SelfId);
+        var matrix = BuildMatrix();
+        var parked = new List<(int x, int y)>();
+        var switcher = new MachineSwitcher(
+            ownership, () => matrix, _ => { }, parked.Add,
+            screenProvider: () => LScreen, monitors: LLayout);
+        switcher.OnEdgeHit(new EdgeHitInfo(MachineMatrix.Direction.Right, 3839, 500, LScreen)).ShouldBeTrue();
+        parked.Clear();
+
+        switcher.OnRemoteEdgeHit(MachineMatrix.Direction.Left, perpendicular).ShouldBeTrue();
+
+        ownership.ActiveMachine.ShouldBe(SelfId);
+        parked.ShouldHaveSingleItem().ShouldBe((expectedX, expectedY));
+    }
+
+    [Fact]
+    public void OnEdgeHit_WhileAButtonIsHeldHere_IsRefusedAsADrag()
+    {
+        // #37: switching would release the button here and drop whatever
+        // is being dragged at the edge.
+        var ownership = new CursorOwnership(SelfId);
+        var matrix = BuildMatrix();
+        var sent = new List<MachineFocusEvent>();
+        var log = new DiagnosticLogCapture<MachineSwitcher>();
+        var held = true;
+        var switcher = new MachineSwitcher(
+            ownership, () => matrix, sent.Add, _ => { }, logger: log,
+            isButtonHeld: id => held && id == SelfId);
+
+        switcher.OnEdgeHit(RightEdgeHit()).ShouldBeFalse();
+
+        ownership.ActiveMachine.ShouldBe(SelfId);
+        sent.ShouldBeEmpty();
+        switcher.RefusedAttempts.ShouldBe(1);
+        var refusal = log.WithId(KvmLogEvents.SwitchRefused.Id).ShouldHaveSingleItem();
+        refusal.Level.ShouldBe(LogLevel.Debug);
+        refusal.Prop<object>("Reason").ToString().ShouldBe("MouseButtonHeld");
+        refusal.Prop<object>("Trigger").ToString().ShouldBe("Edge");
+        refusal.Prop<MachineId>("Target").ShouldBe(PeerRight);
+
+        held = false;   // the button came up: the next push crosses
+        switcher.OnEdgeHit(RightEdgeHit()).ShouldBeTrue();
+        ownership.ActiveMachine.ShouldBe(PeerRight);
+    }
+
+    [Fact]
+    public void OnRemoteEdgeHit_WhileAButtonIsHeldOnTheActivePeer_IsRefusedAsADrag()
+    {
+        var ownership = new CursorOwnership(SelfId);
+        var matrix = BuildMatrix();
+        var parked = new List<(int x, int y)>();
+        var log = new DiagnosticLogCapture<MachineSwitcher>();
+        var heldOn = MachineId.None;
+        var switcher = new MachineSwitcher(
+            ownership, () => matrix, _ => { }, parked.Add, logger: log,
+            screenProvider: () => Screen1080, monitors: FixedMonitorLayout.Single(Screen1080),
+            isButtonHeld: id => id == heldOn);
+        switcher.OnEdgeHit(RightEdgeHit()).ShouldBeTrue();
+        parked.Clear();
+        heldOn = PeerRight;   // dragging something on the peer to its left edge
+
+        switcher.OnRemoteEdgeHit(MachineMatrix.Direction.Left, perpendicular: 1234).ShouldBeFalse();
+
+        ownership.ActiveMachine.ShouldBe(PeerRight);
+        parked.ShouldBeEmpty();
+        switcher.RefusedAttempts.ShouldBe(1);
+        var refusal = log.WithId(KvmLogEvents.SwitchRefused.Id).ShouldHaveSingleItem();
+        refusal.Level.ShouldBe(LogLevel.Debug);
+        refusal.Prop<object>("Reason").ToString().ShouldBe("MouseButtonHeld");
+        refusal.Prop<object>("Trigger").ToString().ShouldBe("RemoteEdge");
+        refusal.Prop<MachineId>("Target").ShouldBe(SelfId);
+    }
+
+    [Fact]
+    public void AButtonHeldOnAMachineThatDoesNotOwnTheInput_DoesNotBlockTheEdge()
+    {
+        // Only the machine that owns the input can be dragging across the edge.
+        var ownership = new CursorOwnership(SelfId);
+        var matrix = BuildMatrix();
+        var heldOn = PeerRight;
+        var switcher = new MachineSwitcher(
+            ownership, () => matrix, _ => { }, _ => { }, isButtonHeld: id => id == heldOn);
+
+        switcher.OnEdgeHit(RightEdgeHit()).ShouldBeTrue();
+        ownership.ActiveMachine.ShouldBe(PeerRight);
+
+        heldOn = SelfId;
+        switcher.OnRemoteEdgeHit(MachineMatrix.Direction.Left, perpendicular: 1234).ShouldBeTrue();
+
+        ownership.ActiveMachine.ShouldBe(SelfId);
+        switcher.RefusedAttempts.ShouldBe(0);
     }
 }

@@ -75,6 +75,12 @@ public sealed class CapturedInputGate : IDisposable
     }
 
     /// <summary>
+    /// Whether a mouse button routed to <paramref name="machine"/> is still
+    /// held there (<see cref="HeldInputTracker.HoldsButton"/>).
+    /// </summary>
+    public bool HoldsButton(MachineId machine) => _held.HoldsButton(machine);
+
+    /// <summary>
     /// Release every key and button still recorded as held, on whichever
     /// machine saw the press, and forget them. Call when the hook can no
     /// longer see their releases: after an input-desktop or session change

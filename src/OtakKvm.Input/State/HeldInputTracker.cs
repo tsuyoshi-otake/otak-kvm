@@ -74,6 +74,20 @@ public sealed class HeldInputTracker
     }
 
     /// <summary>
+    /// Whether a mouse button pressed toward <paramref name="destination"/>
+    /// has not been released yet (a drag is in progress there). A release
+    /// the hook never saw keeps this true until that button is pressed and
+    /// released again.
+    /// </summary>
+    public bool HoldsButton(MachineId destination)
+    {
+        lock (_gate)
+        {
+            return _held.Exists(h => h.Press is MouseButtonEvent && h.Destination == destination);
+        }
+    }
+
+    /// <summary>
     /// Forget every press sent to <paramref name="destination"/> and return
     /// the matching releases, newest press first (Alt is released before
     /// the Ctrl pressed ahead of it). Each release keeps the press's key or

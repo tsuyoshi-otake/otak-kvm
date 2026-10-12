@@ -6,6 +6,8 @@
     <RootNamespace>OtakKvm.Service</RootNamespace>
     <AssemblyName>OtakKvm.Service</AssemblyName>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <!-- PerMonitorV2 DPI awareness for the session agent (#37). -->
+    <ApplicationManifest>app.manifest</ApplicationManifest>
     <UserSecretsId>dotnet-OtakKvm.Service-846dfe12-98cd-40af-81f2-8e67b710339f</UserSecretsId>
   </PropertyGroup>
 

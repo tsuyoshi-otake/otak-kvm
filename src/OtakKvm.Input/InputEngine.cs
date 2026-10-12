@@ -30,7 +30,8 @@ public sealed class InputEngine : IDisposable
     private readonly InputInjector _injector;
     private readonly Channel<InputEvent> _captured;
     private readonly HotkeyProcessor _hotkeys = new();
-    private readonly EdgeDetector _edgeDetector = new();
+    private readonly IMonitorLayout _monitors;
+    private readonly EdgeDetector _edgeDetector;
     private readonly HookHealth _hookHealth = new();
     private readonly Lock _hookGate = new();   // hook (re)install vs. Dispose
     private HookMessageThread? _pump;
@@ -51,9 +52,18 @@ public sealed class InputEngine : IDisposable
     private bool _started;
     private bool _disposed;
 
-    public InputEngine(ILogger? logger = null)
+    /// <param name="logger">Receives the engine's diagnostics.</param>
+    /// <param name="monitors">
+    /// Where the monitors are, for edge detection and the parked-cursor
+    /// anchor; defaults to <see cref="Win32MonitorLayout"/>. Give the
+    /// <see cref="MachineSwitcher"/> the same layout, since it parks the
+    /// cursor where this engine anchors.
+    /// </param>
+    public InputEngine(ILogger? logger = null, IMonitorLayout? monitors = null)
     {
         _logger = logger ?? NullLogger.Instance;
+        _monitors = monitors ?? Win32MonitorLayout.Instance;
+        _edgeDetector = new EdgeDetector(monitors: _monitors);
         _injector = new InputInjector(_logger);
         _captured = Channel.CreateUnbounded<InputEvent>(new UnboundedChannelOptions
         {
@@ -118,10 +128,18 @@ public sealed class InputEngine : IDisposable
             logger: _logger);
     }
 
+    /// <summary>
+    /// Whether a mouse button pressed through the hook is still held on
+    /// <paramref name="machine"/> (this PC or the peer that got the press).
+    /// The switcher refuses edge pushes during such a drag (#37). False
+    /// before <see cref="AttachOwnership"/>.
+    /// </summary>
+    public bool IsMouseButtonHeldOn(MachineId machine) => _gate?.HoldsButton(machine) == true;
+
     private void OnOwnershipSwitched(MachineId from, MachineId to)
     {
-        // MachineSwitcher has just SetCursorPos'd the local cursor to
-        // virtual-desktop center. Anchor the "parked" position there so
+        // MachineSwitcher parks the local cursor at the primary monitor's
+        // center (ParkPoint). Anchor the "parked" position there so
         // each subsequent absorbed WM_MOUSEMOVE's dx = (Pt - center) is
         // the real per-event physical delta (the LL hook's pt is tied
         // to the frozen cursor while we absorb — see MWB's InputHook).
@@ -129,9 +147,9 @@ public sealed class InputEngine : IDisposable
         // event after a switch still carries the pre-switch cursor
         // position (SetCursorPos has a one-event lag), so mark it for
         // suppression via _calibrateOnNextMove.
-        var screen = ScreenConfiguration.Snapshot();
-        Volatile.Write(ref _parkX, screen.VirtualLeft + screen.VirtualWidth / 2);
-        Volatile.Write(ref _parkY, screen.VirtualTop + screen.VirtualHeight / 2);
+        var (parkX, parkY) = _monitors.ParkPoint();
+        Volatile.Write(ref _parkX, parkX);
+        Volatile.Write(ref _parkY, parkY);
         _remotePointer.Reset();
         Volatile.Write(ref _calibrateOnNextMove, 1);
     }
@@ -145,6 +163,12 @@ public sealed class InputEngine : IDisposable
 
     /// <summary>What the hook callbacks record about themselves (#36).</summary>
     internal HookHealth HookHealth => _hookHealth;
+
+    /// <summary>
+    /// Where the parked local cursor is assumed to rest while a remote owns
+    /// the input: absorbed moves are measured from here (#37).
+    /// </summary>
+    internal (int X, int Y) ParkAnchor => (Volatile.Read(ref _parkX), Volatile.Read(ref _parkY));
 
     /// <summary>
     /// Install WH_MOUSE_LL + WH_KEYBOARD_LL and start the hook pump. Must
@@ -223,6 +247,7 @@ public sealed class InputEngine : IDisposable
         _watchdog.Start();
         _started = true;
         _logger.LogInformation("Input engine started (self={SelfId})", _selfId);
+        ScreenGeometryReport.Log(_logger, _monitors);
     }
 
     // On the hook thread.

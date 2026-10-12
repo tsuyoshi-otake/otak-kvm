@@ -180,7 +180,10 @@ state icons, hotkeys reference) landed on top of M8. Before writing a
 something already exists:
 
 - Cursor handoff / edge cross: `OtakKvm.Input/State/EdgeDetector.cs`,
-  `Switching/MachineSwitcher.cs`, `State/CursorOwnership.cs`
+  `State/MonitorLayout.cs` (per-monitor edges and the park point, #37),
+  `Switching/MachineSwitcher.cs` (also refuses an edge push during a
+  drag), `State/CursorOwnership.cs`; `OtakKvm.Service/app.manifest`
+  makes the agent PerMonitorV2 DPI aware, and 3055 logs what it got
 - Hotkeys: `OtakKvm.Input/Hotkeys/HotkeyProcessor.cs` (11 hardcoded
   combos; `HotkeysView` is currently read-only reference)
 - MWB clipboard / file transfer: `OtakKvm.Transport.Legacy/Clipboard/`

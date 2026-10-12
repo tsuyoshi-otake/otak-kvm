@@ -175,7 +175,7 @@ public static class KvmLogEvents
     /// <summary>Information (Warning when reverted). A switch finished. Target, Previous, Trigger (Edge | RemoteEdge | Hotkey | Api | SessionLoss | Revert | Unspecified), Result (Committed | RevertedSessionDropped).</summary>
     public static readonly EventId SwitchDecision = new(3001, nameof(SwitchDecision));
 
-    /// <summary>Information for NoLiveSession, Debug for the other reasons (first of a streak, then at most once per window). A switch attempt did not happen. Target, Trigger, Reason (NoLiveSession | EasyMouseBlocked | NoNeighbour | NoMatrixSlot | NoLiveNeighbour: an edge with machines beyond it but none connected; Target is the nearest), Suppressed (refusals since the last report).</summary>
+    /// <summary>Information for NoLiveSession, Debug for the other reasons (first of a streak, then at most once per window). A switch attempt did not happen. Target, Trigger, Reason (NoLiveSession | EasyMouseBlocked | NoNeighbour | NoMatrixSlot | NoLiveNeighbour: an edge with machines beyond it but none connected; Target is the nearest | MouseButtonHeld: an edge push during a drag, a mouse button still held on the machine that owns the input, #37), Suppressed (refusals since the last report).</summary>
     public static readonly EventId SwitchRefused = new(3002, nameof(SwitchRefused));
 
     /// <summary>Same level as the matching <see cref="SwitchRefused"/>. Refusals counted but not logged before the streak ended (a switch committed, or the window elapsed). Target, Reason, Suppressed.</summary>
@@ -216,6 +216,9 @@ public static class KvmLogEvents
 
     /// <summary>Critical. Installing the hooks failed or did not finish within the deadline, so input capture did not start and the agent stops (the launcher starts it again). TimeoutMs, Exception.</summary>
     public static readonly EventId InputHooksStartFailed = new(3054, nameof(InputHooksStartFailed));
+
+    /// <summary>Information when the agent is PerMonitorV2 DPI aware, Warning otherwise (the hook reports physical points while GetSystemMetrics and SetCursorPos are scaled for the process, so at display scaling other than 100% the edges and the parked cursor are off, #37), Warning with the exception when the geometry could not be read. Logged once when input capture starts. DpiAwareness (PerMonitorV2 | PerMonitor | System | UnawareGdiScaled | Unaware | Invalid), MonitorCount, VirtualLeft, VirtualTop, VirtualWidth, VirtualHeight, PrimaryWidth, PrimaryHeight.</summary>
+    public static readonly EventId ScreenGeometry = new(3055, nameof(ScreenGeometry));
 
     // ---- 4xxx: matrix ------------------------------------------------------
 
