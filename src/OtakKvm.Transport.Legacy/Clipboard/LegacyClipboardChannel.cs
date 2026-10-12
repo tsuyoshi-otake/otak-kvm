@@ -303,6 +303,7 @@ public sealed class LegacyClipboardChannelServer : IAsyncDisposable
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
         deadline.CancelAfter(Shorter(_limits.SetupTimeout, _limits.TransferTimeout));
         var phase = ReceivePhase.Detect;
+        var transferDeadlineArmed = false;
         MwbSecureStreams? streams = null;
         try
         {
@@ -337,12 +338,18 @@ public sealed class LegacyClipboardChannelServer : IAsyncDisposable
             while (total < payload.Length)
             {
                 var left = Stopwatch.GetElapsedTime(Stopwatch.GetTimestamp(), transferEnds);
+
+                // The reason follows the limit the timer is set for, not the
+                // clock read after it fired: a timer can fire a millisecond
+                // before the Stopwatch reaches transferEnds, which made a cut
+                // at the transfer deadline look like an idle one.
+                transferDeadlineArmed = left <= _limits.ReadIdleTimeout;
                 if (left <= TimeSpan.Zero)
                 {
                     throw new TimeoutException("The transfer took too long.");
                 }
 
-                deadline.CancelAfter(Shorter(left, _limits.ReadIdleTimeout));
+                deadline.CancelAfter(transferDeadlineArmed ? left : _limits.ReadIdleTimeout);
                 var n = await dec.ReadAsync(payload.AsMemory(total), deadline.Token).ConfigureAwait(false);
                 if (n == 0)
                 {
@@ -366,7 +373,7 @@ public sealed class LegacyClipboardChannelServer : IAsyncDisposable
                 await DisposeQuietlyAsync(streams).ConfigureAwait(false);
             }
 
-            var reason = RejectReason(ex, phase, transferEnds);
+            var reason = RejectReason(ex, phase, transferDeadlineArmed);
             return new ReceiveOutcome(null, streams?.Compat ?? _context.Compat, reason, reason == "Error" ? ex : null);
         }
         catch
@@ -389,10 +396,10 @@ public sealed class LegacyClipboardChannelServer : IAsyncDisposable
 
     // A timeout here is the server's own deadline: the caller's token was
     // not cancelled (ReceiveAsync filters that case out).
-    private static string RejectReason(Exception ex, ReceivePhase phase, long transferEnds) => ex switch
+    private static string RejectReason(Exception ex, ReceivePhase phase, bool transferDeadlineArmed) => ex switch
     {
         TimeoutException or OperationCanceledException when phase == ReceivePhase.Payload =>
-            Stopwatch.GetTimestamp() >= transferEnds ? "TransferTimeout" : "IdleTimeout",
+            transferDeadlineArmed ? "TransferTimeout" : "IdleTimeout",
         TimeoutException or OperationCanceledException => "SetupTimeout",
         InvalidDataException when phase == ReceivePhase.Detect => "UnknownScheme",
         InvalidDataException => "Malformed",

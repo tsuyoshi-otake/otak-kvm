@@ -201,6 +201,33 @@ public sealed class LegacyClipboardChannelServerTests
     }
 
     [Fact]
+    public async Task PayloadThatStopsWithLessLeftThanTheIdleTimeout_IsCutAtTheTransferDeadline()
+    {
+        using var cts = Timeout(TimeSpan.FromSeconds(20));
+        // Less of the transfer is left than the idle timeout, so the timer is
+        // set for the transfer deadline rather than 6 s after the last byte.
+        var whole = TimeSpan.FromSeconds(2);
+        var limits = LegacyClipboardLimits.Default with
+        {
+            ReadIdleTimeout = TimeSpan.FromSeconds(6),
+            TransferTimeout = whole,
+        };
+        await using var server = RunningClipboardServer.Start(ServerContext, _log, limits: limits);
+
+        await using (var sender = await RawSender.ConnectAsync(server.EndPoint, cts.Token))
+        {
+            await sender.WriteAsync(LegacyClipboardHeader.ForFile(1000, "stalled.bin").ToBytes(), cts.Token);
+            await sender.WriteAsync(new byte[32], cts.Token);
+            await sender.ReadUntilClosedAsync(cts.Token);
+        }
+
+        var entry = await SingleRejectionAsync(cts.Token);
+        entry.Prop<string>("Reason").ShouldBe("TransferTimeout");
+        entry.Prop<long>("ElapsedMs").ShouldBeInRange(
+            (long)whole.TotalMilliseconds - 100, (long)whole.TotalMilliseconds + 2000);
+    }
+
+    [Fact]
     public async Task HandlerThatThrows_DoesNotStopTheListener()
     {
         using var cts = Timeout(TimeSpan.FromSeconds(20));
