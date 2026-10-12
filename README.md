@@ -17,7 +17,9 @@ technical design.
   wire format (unchanged since 2008).
 - **Mixed mesh**: an otak-kvm host can simultaneously speak native QUIC to
   other otak-kvm peers and MWB TCP to XP/MWB peers, bridging both worlds.
-- **Self-updating** via Velopack, so the distribution does not go stale.
+- **One MSI per release**: the Service and the tray app ship together in
+  one per-machine MSI built by `release.yml`; updating means installing
+  the newer MSI over the old one, so the two never drift apart.
 
 ## Requirements
 

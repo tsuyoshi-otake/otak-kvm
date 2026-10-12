@@ -4,7 +4,6 @@ using System.Windows.Media;
 using System.Windows.Threading;
 using H.NotifyIcon;
 using OtakKvm.App.ViewModels;
-using OtakKvm.Updater;
 
 namespace OtakKvm.App;
 
@@ -23,11 +22,6 @@ public partial class App : Application
     protected override void OnStartup(StartupEventArgs e)
     {
         base.OnStartup(e);
-
-        // Velopack bootstrap MUST run before any UI. On a plain
-        // `dotnet run` (not packed) it is a no-op that swallows its own
-        // exception — see OtakKvmUpdaterService.AppBootstrap.
-        OtakKvmUpdaterService.AppBootstrap();
 
         // Render in software. This is a mostly idle tray app with a static
         // settings window; hardware rendering loads the GPU's Direct3D
@@ -75,12 +69,6 @@ public partial class App : Application
         // user asking for it: show the window rather than only a tray icon
         // they may not notice.
         ShowMainWindow();
-
-        _ = Task.Run(async () =>
-        {
-            var updater = new OtakKvmUpdaterService();
-            await updater.CheckAndApplyAsync().ConfigureAwait(false);
-        });
     }
 
     /// <summary>

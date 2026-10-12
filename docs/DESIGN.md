@@ -23,7 +23,7 @@ Microsoft Mouse Without Borders (以下 MWB) は 2008 年に Truong Do によっ
 
 1. **モダンなトランスポート** (QUIC + mDNS) により再接続/ローミングを構造的に解決
 2. **MWB 互換レイヤ** を同梱し、XP SP3 を含む既存 MWB マシンとも透過的にメッシュ参加
-3. **自動更新** (Velopack) によって継続配布
+3. **継続配布**: タグごとに GitHub Release へ MSI を出す (§12)
 4. **WinUI 3** によるモダン UI
 
 ## 2. スコープ
@@ -103,7 +103,6 @@ Microsoft Mouse Without Borders (以下 MWB) は 2008 年に Truong Do によっ
 | `OtakKvm.Service` | Windows Service ホスト (SYSTEM) | `Microsoft.Extensions.Hosting.WindowsServices`, 上記全部 |
 | `OtakKvm.Ipc` | App ⇄ Service 間の named pipe プロトコル | Core |
 | `OtakKvm.App` | WinUI 3 設定/状態 UI (user) | WinUI 3, Ipc |
-| `OtakKvm.Updater` | Velopack 自己更新 | Velopack |
 
 ---
 
@@ -387,7 +386,7 @@ otak-kvm ホスト A が Native ピア B と Legacy ピア XP の両方に接続
 - **`OtakKvm.Service`**: Windows Service として SYSTEM 権限で常駐。入力フックと注入、ネットワーク通信を担当。UAC プロンプト表示中も動作する必要があるため SYSTEM 必須。
 - インストール時の Service は session 0 のランチャーで、入力フック・注入・通信は、Service がコンソールセッションに起動するセッションエージェント (同じ exe、SYSTEM) が担う。エージェントのトークンからは使わない特権を削除する (§8.3、#35)
 - 対象は物理コンソールのセッションだけ。セッションエージェントはコンソールセッションに追従し、リモート デスクトップ (RDP) のセッションの入力はキャプチャしない。セキュアデスクトップ (UAC / ロック画面) の入力にも追従しない (#38)
-- **`OtakKvm.App`**: ユーザセッションで動く WinUI 3 設定 UI。Service の状態表示、ペアリング、Matrix 編集、自動更新の UI。
+- **`OtakKvm.App`**: ユーザセッションで動く WinUI 3 設定 UI。Service の状態表示、ペアリング、Matrix 編集の UI。
 
 ### 7.2 IPC
 
@@ -509,15 +508,11 @@ otak-kvm ホスト A が Native ピア B と Legacy ピア XP の両方に接続
 
 ---
 
-## 12. 自動更新
+## 12. 配布と更新
 
-- **Velopack** を採用
-- GitHub Releases にインストーラ + 差分更新パッケージを配置
-- App の起動時と Service の起動時に更新チェック
-- 更新は以下の手順で:
-  1. 新バージョンを Velopack が `%LocalAppData%\otak-kvm\update` にダウンロード
-  2. Service を一旦停止、新バイナリに差し替え、Service 再開
-  3. App はユーザに再起動を促す (自動再起動はしない)
+- 配布は per-machine の MSI 1 種類 (`build/installer/`、WiX v5)。`vX.Y.Z` タグで `release.yml` が MSI を作り、GitHub Release に添付する (docs/RELEASES.md)
+- 更新は新しい版の MSI を上書きインストールする (MajorUpgrade)。Service と App は同じ MSI に入るので、版がずれない
+- アプリ内の自動更新は持たない。以前の Velopack の Updater は、MSI でインストールした環境では動かず、動いても App だけを更新して Service と版がずれるため削除した (#39)
 
 MSIX は採用しない (Service 動作の制約が強いため)。
 
@@ -552,15 +547,14 @@ otak-kvm/
 │  ├─ OtakKvm.Input/
 │  ├─ OtakKvm.Service/
 │  ├─ OtakKvm.Ipc/
-│  ├─ OtakKvm.App/
-│  └─ OtakKvm.Updater/
+│  └─ OtakKvm.App/
 ├─ tests/
 │  ├─ OtakKvm.Core.Tests/
 │  ├─ OtakKvm.Transport.Native.Tests/
 │  ├─ OtakKvm.Transport.Legacy.Tests/
 │  └─ OtakKvm.Bridge.Tests/
 ├─ build/
-│  ├─ installer/                 (Velopack 設定)
+│  ├─ installer/                 (WiX v5 の MSI)
 │  └─ ci/                        (GitHub Actions)
 ├─ samples/
 │  └─ LegacyInterop/             (MWB 実機との相互運用試験用の小ツール)
@@ -610,8 +604,8 @@ otak-kvm/
 - [ ] Matrix 編集、ピア管理、PIN ペアリング、ログビューア
 - **成功基準**: 非エンジニアでもセットアップ可能
 
-### M8: 自動更新 + リリース (1w)
-- [ ] Velopack 統合
+### M8: 配布 + リリース (1w)
+- [ ] MSI インストーラ (Velopack は使わず MSI に一本化、#39)
 - [ ] GitHub Actions で CI/CD
 - [ ] 0.1.0 リリース
 
@@ -634,5 +628,4 @@ otak-kvm/
 - MWB ソース (PowerToys): https://github.com/microsoft/PowerToys/tree/main/src/modules/MouseWithoutBorders
 - QUIC in .NET 10: https://learn.microsoft.com/dotnet/fundamentals/networking/quic/quic-overview
 - WinUI 3: https://learn.microsoft.com/windows/apps/winui/winui3/
-- Velopack: https://github.com/velopack/velopack
 - Makaretu.Dns (mDNS): https://github.com/richardschneider/net-mdns
