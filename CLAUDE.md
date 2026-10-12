@@ -115,6 +115,12 @@ control commands; input events never cross the pipe.
 15100 is privileged-looking on some Windows hosts (`WSAEACCES 10013`
 bind error); dev builds move clipboard to 15198 to avoid the collision.
 
+`appsettings.Development.json` is local-only (git-ignored, excluded from the
+MSI) because it may hold a security code; copy
+`docs/appsettings.Development.example.json` to start one. Settings set by
+environment variables or the command line win over the active profile and
+show up as "locked" in the App (`ServiceConfiguration`).
+
 ### Project layout (non-obvious bits)
 
 | Project | Notes |
