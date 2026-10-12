@@ -15,11 +15,7 @@ public class NativeQuicLoopbackTests
     [Fact]
     public async Task ClientConnectsAndExchangesEvent()
     {
-        if (!QuicListener.IsSupported || !QuicConnection.IsSupported)
-        {
-            // libmsquic not available — treat as inconclusive skip.
-            return;
-        }
+        QuicTestSupport.SkipUnlessQuicIsAvailable();
 
         using var serverCert = SelfSignedCertificate.Generate("CN=server-test");
         using var clientCert = SelfSignedCertificate.Generate("CN=client-test");
@@ -74,10 +70,7 @@ public class NativeQuicLoopbackTests
     [Fact]
     public async Task SendAsync_NeverWaitsForTheStream_AndBoundsTheQueueByMergingMoves()
     {
-        if (!QuicListener.IsSupported || !QuicConnection.IsSupported)
-        {
-            return;
-        }
+        QuicTestSupport.SkipUnlessQuicIsAvailable();
 
         // Far more moves than the write pump can send while the loop runs:
         // the queue has to merge them instead of growing (#20).

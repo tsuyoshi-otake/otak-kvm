@@ -17,10 +17,7 @@ public class PairingFlowTests
     [Fact]
     public async Task PairAsync_ValidPin_BothSidesPersistFingerprint()
     {
-        if (!QuicListener.IsSupported || !QuicConnection.IsSupported)
-        {
-            return;
-        }
+        QuicTestSupport.SkipUnlessQuicIsAvailable();
 
         using var serverCert = SelfSignedCertificate.Generate("CN=inviter");
         using var clientCert = SelfSignedCertificate.Generate("CN=joiner");
@@ -64,10 +61,7 @@ public class PairingFlowTests
     [Fact]
     public async Task PairAsync_WrongPin_IsRejectedWithReason()
     {
-        if (!QuicListener.IsSupported || !QuicConnection.IsSupported)
-        {
-            return;
-        }
+        QuicTestSupport.SkipUnlessQuicIsAvailable();
 
         using var serverCert = SelfSignedCertificate.Generate("CN=inviter-w");
         using var clientCert = SelfSignedCertificate.Generate("CN=joiner-w");
@@ -107,10 +101,7 @@ public class PairingFlowTests
     [InlineData(false)]
     public async Task PairingResponse_StaysReadable_WhenTheJoinerReadsLate(bool validPin)
     {
-        if (!QuicListener.IsSupported || !QuicConnection.IsSupported)
-        {
-            return;
-        }
+        QuicTestSupport.SkipUnlessQuicIsAvailable();
 
         using var serverCert = SelfSignedCertificate.Generate("CN=inviter-late");
         using var clientCert = SelfSignedCertificate.Generate("CN=joiner-late");

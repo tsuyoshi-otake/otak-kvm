@@ -107,7 +107,10 @@ public sealed class OtakKvmOptions
     /// <summary>
     /// MWB "Same subnet only" — refuse peers from outside the local
     /// subnet. Safe default for home/office networks where cross-VPN
-    /// discovery is a misconfiguration.
+    /// discovery is a misconfiguration. A peer passes when it shares the
+    /// prefix (the address's prefix length) of an address on an Up
+    /// interface; an IPv6 link-local peer only on the interface it
+    /// arrived on. With no active interface every peer passes.
     /// </summary>
     public bool SameSubnetOnly { get; set; }
 

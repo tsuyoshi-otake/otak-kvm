@@ -191,7 +191,11 @@ something already exists:
   `ReceivedFilesLocation.cs` (`WTSQueryUserToken` + impersonation).
 - Profiles / matrix persistence: `OtakKvm.Service/{ProfileStore,MatrixStore}.cs`
 - Subnet gate: `OtakKvm.Transport.Native/Validation/SubnetValidator.cs`
-  (wired into the QUIC, Legacy control and 15100 clipboard accept paths)
+  (wired into the QUIC, Legacy control and 15100 clipboard accept paths):
+  each Up interface address's `PrefixLength` (IPv4 and IPv6), mapped
+  IPv4 compared as IPv4, link-local only on the interface whose scope id
+  it arrived with; the NIC list (`LocalAddressSnapshot`) is cached until
+  `NetworkChange` reports a change
 
 Style knobs: `Directory.Build.props` sets `TreatWarningsAsErrors=true` but
 relaxes style analyzers (`EnforceCodeStyleInBuild=false`). If you tighten
