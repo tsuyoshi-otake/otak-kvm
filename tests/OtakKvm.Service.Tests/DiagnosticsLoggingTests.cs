@@ -59,6 +59,12 @@ public sealed class DiagnosticsLoggingTests : IDisposable
     private string MainLog() =>
         string.Concat(Directory.EnumerateFiles(_dir, "service-*.log").Select(f => File.ReadAllText(f)));
 
+    private string DiagPath(DateTime day) =>
+        Path.Combine(_dir, "diag-" + day.ToString("yyyyMMdd", System.Globalization.CultureInfo.InvariantCulture) + ".jsonl");
+
+    private string ServiceLogPath(DateTime day) =>
+        Path.Combine(_dir, "service-" + day.ToString("yyyyMMdd", System.Globalization.CultureInfo.InvariantCulture) + ".log");
+
     private static JsonElement ParseLine(string line)
     {
         using var doc = JsonDocument.Parse(line);
@@ -229,7 +235,7 @@ public sealed class DiagnosticsLoggingTests : IDisposable
         peers[0].GetProperty("State").GetString().ShouldBe("Connected");
         peers[0].GetProperty("Direction").GetString().ShouldBe("Inbound");
         peers[0].GetProperty("Endpoint").GetString().ShouldBe("10.0.0.2:51234");
-        p.GetProperty("Matrix")[0].GetProperty("Name").GetString().ShouldBe("pc-b");
+        p.TryGetProperty("Matrix", out _).ShouldBeFalse();
         p.GetProperty("LinksDown").GetInt32().ShouldBe(1);
         var links = p.GetProperty("Links");
         links.GetArrayLength().ShouldBe(2);
@@ -244,12 +250,102 @@ public sealed class DiagnosticsLoggingTests : IDisposable
         DateTimeOffset.Parse(p.GetProperty("ProcessStartedAt").GetString()!, System.Globalization.CultureInfo.InvariantCulture)
             .ShouldBe(new DateTimeOffset(2026, 10, 11, 21, 0, 0, TimeSpan.Zero));
 
+        // The matrix has its own line (#16), ahead of the snapshot.
+        var matrix = events.Single(e => IdOf(e) == KvmLogEvents.MatrixLayout.Id);
+        LevelOf(matrix).ShouldBe("Information");
+        events.IndexOf(matrix).ShouldBeLessThan(events.IndexOf(health));
+        Props(matrix).GetProperty("SlotCount").GetInt32().ShouldBe(1);
+        var slot = Props(matrix).GetProperty("Matrix")[0];
+        slot.GetProperty("X").GetInt32().ShouldBe(1);
+        slot.GetProperty("Y").GetInt32().ShouldBe(0);
+        slot.GetProperty("Id").GetString().ShouldBe("0x0000000A");
+        slot.GetProperty("Name").GetString().ShouldBe("pc-b");
+
         var duplicate = events.Single(e => IdOf(e) == KvmLogEvents.DuplicatePeerSessions.Id);
         LevelOf(duplicate).ShouldBe("Warning");
         Props(duplicate).GetProperty("Name").GetString().ShouldBe("pc-b");
         Props(duplicate).GetProperty("SessionCount").GetInt32().ShouldBe(2);
         Props(duplicate).GetProperty("Sessions").GetArrayLength().ShouldBe(2);
         Props(duplicate).GetProperty("Sessions")[1].GetProperty("State").GetString().ShouldBe("Degraded");
+    }
+
+    [Fact]
+    public void DiagFiles_AreKeptForTwoWeeks_AndOlderOnesAreDeleted()
+    {
+        // 7 files used to keep about 3.5 days at the old volume (#16). Days 1
+        // to 12 back stay clear of the 14-day edge even across midnight.
+        var today = DateTime.Now.Date;
+        int[] recent = [.. Enumerable.Range(1, 12)];
+        int[] old = [16, 40];
+        foreach (var daysBack in recent.Concat(old))
+        {
+            File.WriteAllText(DiagPath(today.AddDays(-daysBack)), "{}\n");
+        }
+
+        Run(new DiagnosticsOptions(), factory =>
+            factory.CreateLogger("OtakKvm.Test").LogDebug("Marker-debug"));
+
+        foreach (var daysBack in recent)
+        {
+            File.Exists(DiagPath(today.AddDays(-daysBack))).ShouldBeTrue($"{daysBack} day(s) back");
+        }
+
+        foreach (var daysBack in old)
+        {
+            File.Exists(DiagPath(today.AddDays(-daysBack))).ShouldBeFalse($"{daysBack} day(s) back");
+        }
+    }
+
+    [Fact]
+    public void DiagFiles_StopAtRetainedFileCount_EvenInsideRetainedDays()
+    {
+        var today = DateTime.Now.Date;
+        for (var daysBack = 1; daysBack <= 5; daysBack++)
+        {
+            File.WriteAllText(DiagPath(today.AddDays(-daysBack)), "{}\n");
+        }
+
+        Run(new DiagnosticsOptions { RetainedFileCount = 3 }, factory =>
+            factory.CreateLogger("OtakKvm.Test").LogDebug("Marker-debug"));
+
+        // Today's file and the two newest before it.
+        DiagFiles().Length.ShouldBe(3);
+        File.Exists(DiagPath(today.AddDays(-2))).ShouldBeTrue();
+        File.Exists(DiagPath(today.AddDays(-3))).ShouldBeFalse();
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(-1)]
+    public void RetainedDaysOfZeroOrLess_CountsAsOneDay(int retainedDays)
+    {
+        var today = DateTime.Now.Date;
+        File.WriteAllText(DiagPath(today.AddDays(-2)), "{}\n");
+
+        Run(new DiagnosticsOptions { RetainedDays = retainedDays }, factory =>
+            factory.CreateLogger("OtakKvm.Test").LogDebug("Marker-debug"));
+
+        File.Exists(DiagPath(today.AddDays(-2))).ShouldBeFalse();
+        DiagEvents().ShouldContain(e => e.GetProperty("RenderedMessage").GetString() == "Marker-debug");
+    }
+
+    [Fact]
+    public void ServiceLogs_AreKeptForTwoWeeks()
+    {
+        var today = DateTime.Now.Date;
+        for (var daysBack = 1; daysBack <= 15; daysBack++)
+        {
+            File.WriteAllText(ServiceLogPath(today.AddDays(-daysBack)), "x\n");
+        }
+
+        Run(new DiagnosticsOptions(), factory =>
+            factory.CreateLogger("OtakKvm.Test").LogInformation("Marker-info"));
+
+        // 14 files, today's included: the 13 days before it survive.
+        File.Exists(ServiceLogPath(today.AddDays(-13))).ShouldBeTrue();
+        File.Exists(ServiceLogPath(today.AddDays(-14))).ShouldBeFalse();
+        File.Exists(ServiceLogPath(today.AddDays(-15))).ShouldBeFalse();
+        Directory.EnumerateFiles(_dir, "service-*.log").Count().ShouldBe(DiagnosticsLogging.MainLogRetainedFileCount);
     }
 
     [Fact]

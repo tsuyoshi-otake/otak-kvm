@@ -4,13 +4,17 @@ using OtakKvm.Ipc.JsonRpc;
 
 namespace OtakKvm.Ipc.Tests;
 
-/// <summary>IPC connect and disconnect are written to the diagnostics log at Debug.</summary>
+/// <summary>
+/// IPC connect and a client's own close are written at Trace, below the
+/// diagnostics log's Debug default (#16); a disconnect for any other reason
+/// stays at Debug.
+/// </summary>
 public class IpcDiagnosticsTests
 {
     private static readonly TimeSpan Patience = TimeSpan.FromSeconds(5);
 
     [Fact]
-    public async Task ClientConnectAndDisconnect_AreLoggedAtDebugWithTheRemainingClientCount()
+    public async Task ClientConnectAndDisconnect_AreLoggedAtTraceWithTheRemainingClientCount()
     {
         var pipeName = $"otak-kvm-test-{Guid.NewGuid():N}";
         var log = new IpcLogCapture();
@@ -41,9 +45,9 @@ public class IpcDiagnosticsTests
 
             var joined = log.WithId(KvmLogEvents.IpcClientConnected.Id);
             joined.Count.ShouldBe(2);
-            joined.ShouldAllBe(e => e.Level == LogLevel.Debug);
+            joined.ShouldAllBe(e => e.Level == LogLevel.Trace);
             var left = log.WithId(KvmLogEvents.IpcClientDisconnected.Id).ShouldHaveSingleItem();
-            left.Level.ShouldBe(LogLevel.Debug);
+            left.Level.ShouldBe(LogLevel.Trace);
             left.Reason.ShouldBe("Closed");
             left.RemainingClients.ShouldBe(1);
             left.HasException.ShouldBeFalse();
@@ -52,6 +56,30 @@ public class IpcDiagnosticsTests
         {
             await closeFirst.Value;
         }
+    }
+
+    [Fact]
+    public async Task ADisconnectForAnotherReason_StaysAtDebug()
+    {
+        var pipeName = $"otak-kvm-test-{Guid.NewGuid():N}";
+        var log = new IpcLogCapture();
+        await using var server = new NdjsonRpcServer(
+            pipeName, log, new NdjsonRpcServerOptions { MaxLineChars = 64 });
+        server.RegisterMethod("echo", (_, _) => Task.FromResult("ok"));
+        server.Start();
+
+        await using (var client = await NdjsonRpcClient.ConnectAsync(pipeName, Patience))
+        {
+            // The server answers a too-long line with an error and hangs up.
+            await Should.ThrowAsync<Exception>(
+                client.CallAsync<string>("echo", new string('x', 200), TestContext.Current.CancellationToken)
+                    .WaitAsync(Patience, TestContext.Current.CancellationToken));
+            await WaitUntilAsync(() => log.WithId(KvmLogEvents.IpcClientDisconnected.Id).Count == 1);
+        }
+
+        var left = log.WithId(KvmLogEvents.IpcClientDisconnected.Id).ShouldHaveSingleItem();
+        left.Reason.ShouldBe("RequestTooLarge");
+        left.Level.ShouldBe(LogLevel.Debug);
     }
 
     private static async Task WaitUntilAsync(Func<bool> condition)

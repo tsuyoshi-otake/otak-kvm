@@ -4,8 +4,9 @@ using OtakKvm.Core.Diagnostics;
 namespace OtakKvm.Service;
 
 /// <summary>
-/// Logs a <see cref="HealthSnapshot"/> every <c>interval</c> (EventId 9001)
-/// and warns about duplicate live sessions of one machine (EventId 9004).
+/// Logs a <see cref="HealthSnapshot"/> every <c>interval</c> (EventId 9001),
+/// the machine matrix when it changes (EventId 9007) and warns about
+/// duplicate live sessions of one machine (EventId 9004).
 /// Observes only: it reads counters and state and never touches routing,
 /// switching or sessions.
 /// </summary>
@@ -21,7 +22,11 @@ public sealed class HealthReporter : IAsyncDisposable
     private readonly ILogger _logger;
     private readonly TimeSpan _interval;
     private readonly CancellationTokenSource _cts = new();
+    private readonly object _matrixGate = new();
     private Task? _loop;
+
+    // The matrix the last 9007 line carried; guarded by _matrixGate.
+    private MatrixSlotHealth[]? _loggedMatrix;
 
     /// <param name="collect">Reads the current state.</param>
     /// <param name="logger">Destination of the snapshot lines.</param>
@@ -96,6 +101,8 @@ public sealed class HealthReporter : IAsyncDisposable
 
     private void Log(HealthSnapshot s)
     {
+        LogMatrixIfChanged(s.Matrix);
+
         var c = s.Router;
         _logger.LogInformation(
             KvmLogEvents.HealthSnapshot,
@@ -103,7 +110,7 @@ public sealed class HealthReporter : IAsyncDisposable
             + "routedIn={RoutedIn} routedLocal={RoutedLocal} routedOut={RoutedOut} echoDropped={EchoDropped} "
             + "unknownTargetDropped={UnknownTargetDropped} deliveredLocal={DeliveredLocal} deliveryFailures={DeliveryFailures} "
             + "sendFailures={SendFailures} stalledSkipped={StalledSkipped} switches={CommittedSwitches} refusedAttempts={RefusedSwitchAttempts} "
-            + "peerList={@Peers} matrix={@Matrix} linksDown={LinksDown} links={@Links} pid={ProcessId} processStartedAt={ProcessStartedAt}",
+            + "peerList={@Peers} linksDown={LinksDown} links={@Links} pid={ProcessId} processStartedAt={ProcessStartedAt}",
             (long)s.Uptime.TotalSeconds,
             s.Self,
             s.ActiveMachine,
@@ -121,7 +128,6 @@ public sealed class HealthReporter : IAsyncDisposable
             s.CommittedSwitches,
             s.RefusedSwitchAttempts,
             s.Peers,
-            s.Matrix,
             s.LinksDown,
             s.Links,
             s.Process.Id,
@@ -135,6 +141,32 @@ public sealed class HealthReporter : IAsyncDisposable
                 group.Name,
                 group.Sessions.Count,
                 group.Sessions);
+        }
+    }
+
+    /// <summary>
+    /// The matrix rarely changes, so it is logged on the first snapshot and
+    /// then only when it differs from the last one logged (#16); it used to
+    /// ride on every 9001 line. The line comes before its 9001 so a script
+    /// reading forward always has the matrix in effect.
+    /// </summary>
+    private void LogMatrixIfChanged(IReadOnlyList<MatrixSlotHealth> matrix)
+    {
+        // Held while logging so two racing reports cannot log their
+        // matrices in the opposite order to the one they recorded.
+        lock (_matrixGate)
+        {
+            if (_loggedMatrix is not null && _loggedMatrix.SequenceEqual(matrix))
+            {
+                return;
+            }
+
+            _loggedMatrix = [.. matrix];
+            _logger.LogInformation(
+                KvmLogEvents.MatrixLayout,
+                "Matrix: {SlotCount} slot(s) {@Matrix}",
+                _loggedMatrix.Length,
+                _loggedMatrix);
         }
     }
 

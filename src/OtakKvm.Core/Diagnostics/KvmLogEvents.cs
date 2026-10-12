@@ -43,13 +43,13 @@ public static class KvmLogEvents
     /// <summary>Warning. The bridge rejected a new session (a live session with the same id is still attached), so it was closed instead of staying connected but unrouted. Kind, Direction, PeerId, Name, Outcome (Disposed: an inbound session was disposed | Redial: an outbound session went back to its reconnector, which closes it and dials again after its backoff), Error, Exception.</summary>
     public static readonly EventId PeerAttachFailed = new(1007, nameof(PeerAttachFailed));
 
-    /// <summary>Information. Reconnect round starting. Host, Attempt (1-based round number), Candidates.</summary>
+    /// <summary>Information (Trace for the quiet rounds of an outage: neither its first round nor the one after a wake). Reconnect round starting. Host, Attempt (1-based round number), Candidates.</summary>
     public static readonly EventId ReconnectAttemptStarted = new(1010, nameof(ReconnectAttemptStarted));
 
-    /// <summary>Debug. Probing one candidate on one resolved address. Host, Address, Port, Compat.</summary>
+    /// <summary>Debug (Trace in the quiet rounds of an outage). Probing one candidate on one resolved address. Host, Address, Port, Compat.</summary>
     public static readonly EventId ReconnectCandidateProbing = new(1011, nameof(ReconnectCandidateProbing));
 
-    /// <summary>Debug. One candidate did not accept on one address. Host, Address, Port, Compat, Reason (Unreachable | Timeout | Refused | Handshake | Other), Exception.</summary>
+    /// <summary>Debug (Trace in the quiet rounds of an outage). One candidate did not accept on one address. Host, Address, Port, Compat, Reason (Unreachable | Timeout | Refused | Handshake | Other); Exception only in the first round of an outage.</summary>
     public static readonly EventId ReconnectCandidateRejected = new(1012, nameof(ReconnectCandidateRejected));
 
     /// <summary>Information. Connect succeeded. Host, Address, Port (the endpoint actually dialled), Attempt (1-based round it connected on; 1 = first try), PeerId, Name.</summary>
@@ -58,10 +58,10 @@ public static class KvmLogEvents
     /// <summary>Information. A connected session dropped and the loop will redial. PeerId, DetectedBy (Session: the peer ended it, see its 1021 / 1022 Reason | SocketPoll: the socket was found closed before the read pump noticed).</summary>
     public static readonly EventId ReconnectPeerDropped = new(1014, nameof(ReconnectPeerDropped));
 
-    /// <summary>Warning. A reconnect round failed on every candidate. Host, Attempt (failed rounds so far, this one included), Reason (furthest stage reached: NameResolution | Unreachable | Timeout | Refused | Handshake | Other), Error, Exception.</summary>
+    /// <summary>Warning on the first failed round of an outage, the round after a wake and a round whose Reason differs from the previous one; Trace for the other rounds (see 1035). A reconnect round failed on every candidate. Host, Attempt (failed rounds so far, this one included), Reason (furthest stage reached: NameResolution | Unreachable | Timeout | Refused | Handshake | Other), Error; Exception only on the first failed round.</summary>
     public static readonly EventId ReconnectAttemptFailed = new(1015, nameof(ReconnectAttemptFailed));
 
-    /// <summary>Information. Sleeping before the next round. Host, Attempt (failed rounds so far; 0 after a clean session end), DelayMs.</summary>
+    /// <summary>Information (Trace after a quiet failed round). Sleeping before the next round. Host, Attempt (failed rounds so far; 0 after a clean session end), DelayMs.</summary>
     public static readonly EventId ReconnectBackoff = new(1016, nameof(ReconnectBackoff));
 
     /// <summary>Information. Backoff cut short by a network-resume notification. Host.</summary>
@@ -91,7 +91,7 @@ public static class KvmLogEvents
     /// <summary>Debug. A received legacy packet failed its magic or checksum check and was skipped. PeerId, Kind, Outcome (InvalidMagic|InvalidChecksum).</summary>
     public static readonly EventId PacketSkipped = new(1025, nameof(PacketSkipped));
 
-    /// <summary>Information. A reconnect round's name lookup failed or timed out. Host, Error, Fallback (the last address that worked, or none).</summary>
+    /// <summary>Information (Trace in the quiet rounds of an outage). A reconnect round's name lookup failed or timed out. Host, Error, Fallback (the last address that worked, or none).</summary>
     public static readonly EventId ReconnectResolveFailed = new(1026, nameof(ReconnectResolveFailed));
 
     /// <summary>Warning. The remembered legacy endpoints (legacy-endpoints.json) could not be read or written, or had unusable entries; reconnects then probe every candidate. Path, Operation (read|written) or Count, Exception.</summary>
@@ -117,6 +117,9 @@ public static class KvmLogEvents
 
     /// <summary>Information. The legacy listener finished the handshake with an inbound client; the session goes to the bridge next. Endpoint, PeerId, Name, Compat, ElapsedMs.</summary>
     public static readonly EventId InboundAccepted = new(1034, nameof(InboundAccepted));
+
+    /// <summary>Warning. A legacy reconnect outage is still going on; logged every 10 minutes of it while the quiet rounds log at Trace. Host, Attempt (failed rounds so far), DownForSeconds (since the outage's first failed round started), Reason (of the latest round), Error.</summary>
+    public static readonly EventId ReconnectStillFailing = new(1035, nameof(ReconnectStillFailing));
 
     // ---- 2xxx: routing -----------------------------------------------------
 
@@ -213,10 +216,10 @@ public static class KvmLogEvents
 
     // ---- 5xxx: IPC ---------------------------------------------------------
 
-    /// <summary>Debug. An IPC client connected. (no properties)</summary>
+    /// <summary>Trace. An IPC client connected. (no properties)</summary>
     public static readonly EventId IpcClientConnected = new(5001, nameof(IpcClientConnected));
 
-    /// <summary>Debug. An IPC client disconnected. Reason (Closed | Cancelled | Failed | RequestTooLarge | NotifyTimeout), RemainingClients; Exception when Failed.</summary>
+    /// <summary>Trace when the client closed the pipe (Reason Closed), Debug otherwise. An IPC client disconnected. Reason (Closed | Cancelled | Failed | RequestTooLarge | NotifyTimeout), RemainingClients; Exception when Failed.</summary>
     public static readonly EventId IpcClientDisconnected = new(5002, nameof(IpcClientDisconnected));
 
     /// <summary>Information. An IPC client asked to move the input (switchActiveMachine). Target, Result (Switched | AlreadyActive | Refused | NotReady | CaptureOff | InvalidRequest).</summary>
@@ -247,13 +250,13 @@ public static class KvmLogEvents
 
     // ---- 9xxx: health ------------------------------------------------------
 
-    /// <summary>Information. Periodic health snapshot; counters are cumulative since start. UptimeSeconds, SelfId, ActiveMachine, PeerCount, OccupiedSlots, RoutedIn, RoutedLocal, RoutedOut, EchoDropped, UnknownTargetDropped, DeliveredLocal, DeliveryFailures, SendFailures, StalledSkipped, CommittedSwitches, RefusedSwitchAttempts, Peers[] (Id, Name, Kind, State, Direction, Endpoint), Matrix[] (X, Y, Id, Name).</summary>
+    /// <summary>Information. Periodic health snapshot; counters are cumulative since start. UptimeSeconds, SelfId, ActiveMachine, PeerCount, OccupiedSlots, RoutedIn, RoutedLocal, RoutedOut, EchoDropped, UnknownTargetDropped, DeliveredLocal, DeliveryFailures, SendFailures, StalledSkipped, CommittedSwitches, RefusedSwitchAttempts, Peers[] (Id, Name, Kind, State, Direction, Endpoint), LinksDown, Links[], ProcessId, ProcessStartedAt. The matrix is in 9007.</summary>
     public static readonly EventId HealthSnapshot = new(9001, nameof(HealthSnapshot));
 
     /// <summary>Warning. Producing a health snapshot failed. Exception.</summary>
     public static readonly EventId HealthSnapshotFailed = new(9002, nameof(HealthSnapshotFailed));
 
-    /// <summary>Information (Warning when MinimumLevel is not a known level name). Diagnostics settings in effect, logged once at startup. Enabled, Directory, MinimumLevel, MinimumLevelValid, HealthIntervalSeconds, RetainedFileCount, MaxFileSizeMegabytes.</summary>
+    /// <summary>Information (Warning when MinimumLevel is not a known level name). Diagnostics settings in effect, logged once at startup. Enabled, Directory, MinimumLevel, MinimumLevelValid, HealthIntervalSeconds, RetainedDays, RetainedFileCount, MaxFileSizeMegabytes.</summary>
     public static readonly EventId DiagnosticsConfigured = new(9003, nameof(DiagnosticsConfigured));
 
     /// <summary>Warning (once per health snapshot while it holds). Two or more live (not Lost) sessions share one display name, compared case-insensitively - typically one machine connected both inbound and outbound under different MWB ids, so broadcast input can arrive twice. Name, SessionCount, Sessions[] (Id, Name, Kind, State, Direction, Endpoint).</summary>
@@ -264,4 +267,7 @@ public static class KvmLogEvents
 
     /// <summary>Information (Error when the stop event or the launcher process cannot be opened). The session agent's own lifetime: started under launcher ParentPid, or stopping because the Service asked (Reason=StopRequested) or the launcher exited (Reason=LauncherExited). ParentPid, Session, Reason.</summary>
     public static readonly EventId SessionAgentLifetime = new(9006, nameof(SessionAgentLifetime));
+
+    /// <summary>Information. The machine matrix, logged with the first health snapshot and again before the first snapshot that sees it changed. SlotCount, Matrix[] (X, Y, Id, Name).</summary>
+    public static readonly EventId MatrixLayout = new(9007, nameof(MatrixLayout));
 }

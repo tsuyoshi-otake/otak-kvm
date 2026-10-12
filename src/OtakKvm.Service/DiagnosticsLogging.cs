@@ -16,6 +16,12 @@ public static class DiagnosticsLogging
     /// <summary>Level of the console and <c>service-*.log</c> sinks.</summary>
     public const LogEventLevel MainLevel = LogEventLevel.Information;
 
+    /// <summary>
+    /// Daily <c>service-*.log</c> files kept, today's included: two weeks, like
+    /// the diagnostics default (#16). Also used by the bootstrap logger.
+    /// </summary>
+    public const int MainLogRetainedFileCount = 14;
+
     /// <summary><c>%ProgramData%\otak-kvm\logs</c>, shared by every log file.</summary>
     public static string DefaultLogDirectory { get; } = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
@@ -44,7 +50,7 @@ public static class DiagnosticsLogging
                 Path.Combine(logDirectory, "service-.log"),
                 restrictedToMinimumLevel: MainLevel,
                 rollingInterval: RollingInterval.Day,
-                retainedFileCountLimit: 7,
+                retainedFileCountLimit: MainLogRetainedFileCount,
                 shared: true);
 
         if (diagnostics.Enabled)
@@ -59,6 +65,7 @@ public static class DiagnosticsLogging
                 rollOnFileSizeLimit: true,
                 rollingInterval: RollingInterval.Day,
                 retainedFileCountLimit: Math.Max(1, diagnostics.RetainedFileCount),
+                retainedFileTimeLimit: TimeSpan.FromDays(Math.Max(1, diagnostics.RetainedDays)),
                 shared: true);
         }
 

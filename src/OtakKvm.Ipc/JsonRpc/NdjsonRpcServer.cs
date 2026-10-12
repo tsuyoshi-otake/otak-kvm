@@ -147,9 +147,13 @@ public sealed class NdjsonRpcServer : IAsyncDisposable
                 // for the next connecting client. Without this, any client
                 // holding a long-lived connection (push subscriber) would
                 // starve everyone else.
+                // Not started with ct: a dispose before the task ran would
+                // cancel it unrun, leaving the accepted pipe open and its
+                // client's calls hanging until they time out. Once running,
+                // ServeClientAsync sees ct and closes the pipe itself.
                 var clientPipe = pipe;
                 pipe = null;
-                _ = Task.Run(() => ServeClientAsync(clientPipe, ct), ct);
+                _ = Task.Run(() => ServeClientAsync(clientPipe, ct), CancellationToken.None);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
@@ -202,7 +206,8 @@ public sealed class NdjsonRpcServer : IAsyncDisposable
 
             // Logged only once the client is registered, so it already gets
             // push notifications and counts in every later RemainingClients.
-            _logger.LogDebug(KvmLogEvents.IpcClientConnected, "IPC client connected");
+            // Trace: every short-lived call from the App connects (#16).
+            _logger.LogTrace(KvmLogEvents.IpcClientConnected, "IPC client connected");
             var disconnectReason = "Closed";
             Exception? disconnectFailure = null;
             try
@@ -303,7 +308,11 @@ public sealed class NdjsonRpcServer : IAsyncDisposable
             finally
             {
                 _clients.TryRemove(session, out _);
-                _logger.LogDebug(
+
+                // A client that closed its end is routine; anything else
+                // may explain a tray that lost the service.
+                _logger.Log(
+                    disconnectReason == "Closed" ? LogLevel.Trace : LogLevel.Debug,
                     KvmLogEvents.IpcClientDisconnected,
                     disconnectFailure,
                     "IPC client disconnected ({Reason}), {RemainingClients} client(s) left",

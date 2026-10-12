@@ -14,7 +14,8 @@ public sealed class DiagnosticsOptionsTests
         options.EffectiveMinimumLevel.ShouldBe(LogEventLevel.Debug);
         options.MinimumLevelIsValid.ShouldBeTrue();
         options.HealthInterval.ShouldBe(TimeSpan.FromSeconds(60));
-        options.RetainedFileCount.ShouldBe(7);
+        options.RetainedDays.ShouldBe(14);
+        options.RetainedFileCount.ShouldBe(30);
         options.MaxFileSizeMegabytes.ShouldBe(20);
     }
 

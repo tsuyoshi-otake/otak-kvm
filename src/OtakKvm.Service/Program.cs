@@ -24,7 +24,7 @@ Log.Logger = new LoggerConfiguration()
     .WriteTo.File(
         Path.Combine(logDir, "service-.log"),
         rollingInterval: RollingInterval.Day,
-        retainedFileCountLimit: 7,
+        retainedFileCountLimit: DiagnosticsLogging.MainLogRetainedFileCount,
         shared: true)
     .CreateLogger();
 

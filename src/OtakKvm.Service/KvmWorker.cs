@@ -846,12 +846,13 @@ internal sealed class KvmWorker(
             diagnostics.MinimumLevelIsValid ? LogLevel.Information : LogLevel.Warning,
             KvmLogEvents.DiagnosticsConfigured,
             "Diagnostics: enabled={Enabled} directory={Directory} minimumLevel={MinimumLevel} minimumLevelValid={MinimumLevelValid} "
-            + "healthIntervalSeconds={HealthIntervalSeconds} retainedFileCount={RetainedFileCount} maxFileSizeMegabytes={MaxFileSizeMegabytes}",
+            + "healthIntervalSeconds={HealthIntervalSeconds} retainedDays={RetainedDays} retainedFileCount={RetainedFileCount} maxFileSizeMegabytes={MaxFileSizeMegabytes}",
             diagnostics.Enabled,
             DiagnosticsLogging.DefaultLogDirectory,
             diagnostics.EffectiveMinimumLevel,
             diagnostics.MinimumLevelIsValid,
             diagnostics.HealthIntervalSeconds,
+            diagnostics.RetainedDays,
             diagnostics.RetainedFileCount,
             diagnostics.MaxFileSizeMegabytes);
     }

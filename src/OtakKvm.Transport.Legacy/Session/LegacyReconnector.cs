@@ -40,6 +40,12 @@ namespace OtakKvm.Transport.Legacy.Session;
 /// <see cref="LegacyReconnectorOptions.HealthySession"/> or a
 /// <see cref="NotifyNetworkResume"/> starts the ladder over, so a peer that
 /// drops right after the handshake is not redialled every second.</para>
+/// <para>Logging during an outage (#16): the first failed round, a round
+/// after a wake and a round whose Reason changed log as before; the other
+/// rounds of the same outage log at Trace, without stacks, and a
+/// <see cref="KvmLogEvents.ReconnectStillFailing"/> line every 10 minutes
+/// says the peer is still down. A 10-hour outage used to write about
+/// 1,200 identical rounds at Debug and above.</para>
 /// <para><see cref="NotifyNetworkResume"/> is meant to be wired up to
 /// <c>Microsoft.Win32.SystemEvents.PowerModeChanged</c> on the Service
 /// side — the reconnector itself stays cross-platform-neutral so the
@@ -53,6 +59,9 @@ public sealed class LegacyReconnector : IAsyncDisposable
 
     private static readonly TimeSpan SingleCandidateTimeout = TimeSpan.FromSeconds(60);
     private static readonly TimeSpan ProbeCandidateTimeout = TimeSpan.FromSeconds(6);
+
+    /// <summary>How often a long outage logs <see cref="KvmLogEvents.ReconnectStillFailing"/>.</summary>
+    internal static readonly TimeSpan StillFailingInterval = TimeSpan.FromMinutes(10);
 
     private readonly string _host;
     private readonly IReadOnlyList<LegacyConnectionCandidate> _candidates;
@@ -82,6 +91,9 @@ public sealed class LegacyReconnector : IAsyncDisposable
 
     // The address the last session ran on (zone id included); loop-thread only.
     private IPAddress? _lastGoodAddress;
+
+    // How the current round logs its per-candidate lines; loop-thread only.
+    private RoundVerbosity _verbosity;
 
     /// <summary>
     /// Single-candidate convenience constructor. Used for code paths where
@@ -268,7 +280,8 @@ public sealed class LegacyReconnector : IAsyncDisposable
                     continue;
                 }
 
-                _logger.LogDebug(
+                _logger.Log(
+                    _verbosity == RoundVerbosity.Quiet ? LogLevel.Trace : LogLevel.Debug,
                     KvmLogEvents.ReconnectCandidateProbing,
                     "Legacy reconnector probing {Host} at {Address} port {Port} [{Compat}]",
                     _host, address.ToString(), cand.Port, cand.Compat);
@@ -321,9 +334,11 @@ public sealed class LegacyReconnector : IAsyncDisposable
 
         void Reject(IPAddress address, LegacyConnectionCandidate cand, LegacyConnectFailure reason, Exception ex)
         {
-            _logger.LogDebug(
+            // The stacks repeat every round: only the outage's first keeps them.
+            _logger.Log(
+                _verbosity == RoundVerbosity.Quiet ? LogLevel.Trace : LogLevel.Debug,
                 KvmLogEvents.ReconnectCandidateRejected,
-                ex,
+                _verbosity == RoundVerbosity.Full ? ex : null,
                 "Legacy reconnector candidate {Host} at {Address} port {Port} [{Compat}] did not accept ({Reason})",
                 _host, address.ToString(), cand.Port, cand.Compat, reason);
 
@@ -399,7 +414,8 @@ public sealed class LegacyReconnector : IAsyncDisposable
         }
 
         var fallback = _lastGoodAddress;
-        _logger.LogInformation(
+        _logger.Log(
+            _verbosity == RoundVerbosity.Quiet ? LogLevel.Trace : LogLevel.Information,
             KvmLogEvents.ReconnectResolveFailed,
             "Legacy reconnector could not resolve {Host}: {Error} (falling back to {Fallback})",
             _host, error.Message, fallback?.ToString() ?? "none");
@@ -461,13 +477,29 @@ public sealed class LegacyReconnector : IAsyncDisposable
         // drop). Unlike the backoff-ladder index it keeps counting past the
         // 30 s cap, so a long outage is measurable. Loop-thread only.
         var failedRounds = 0;
+
+        // The outage's bookkeeping for the quiet logging (#16): a wake
+        // makes the next round loud, a changed Reason makes its failure
+        // loud, and the summary is due every StillFailingInterval of
+        // downtime. Loop-thread only.
+        var woken = false;
+        long outageStartedAt = 0;
+        var nextSummary = StillFailingInterval;
+        LegacyConnectFailure? lastReason = null;
         while (!ct.IsCancellationRequested)
         {
             LegacyPeer? peer = null;
             long? connectedAt = null;
+            var roundStartedAt = _time.GetTimestamp();
+            _verbosity = failedRounds == 0
+                ? RoundVerbosity.Full
+                : woken ? RoundVerbosity.NoStacks : RoundVerbosity.Quiet;
+            woken = false;
+            var quiet = _verbosity == RoundVerbosity.Quiet;
             try
             {
-                _logger.LogInformation(
+                _logger.Log(
+                    quiet ? LogLevel.Trace : LogLevel.Information,
                     KvmLogEvents.ReconnectAttemptStarted,
                     "Legacy reconnector connecting to {Host} (attempt {Attempt}, {Candidates} candidate(s))",
                     _host, failedRounds + 1, _candidates.Count);
@@ -497,34 +529,52 @@ public sealed class LegacyReconnector : IAsyncDisposable
                     "Legacy reconnector: peer {PeerId} dropped (seen by {DetectedBy})", peer.Id, detectedBy);
                 _status?.Dropped($"Session ended (seen by {detectedBy})");
             }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            catch (Exception) when (ct.IsCancellationRequested)
             {
+                // Stopping, whatever the round threw: a dispose that lands
+                // mid-handshake or mid-session tears the socket down, and
+                // the write or read under it fails with an IOException, not
+                // a cancellation. That is not a failed round; counting it
+                // logged a 1015 Warning (Reason Other) at every shutdown.
                 return;
             }
             catch (Exception ex)
             {
                 failedRounds++;
+                if (failedRounds == 1)
+                {
+                    outageStartedAt = roundStartedAt;
+                    nextSummary = StillFailingInterval;
+                }
+
                 var reason = ex is ReconnectRoundFailedException round
                     ? round.Reason
                     : LegacyConnectFailure.Other;
                 _status?.Failed(ToLinkError(reason), ex.Message);
 
                 // The stack is identical every round of an outage: keep it
-                // for the first failure, then only the message.
-                if (failedRounds == 1)
+                // for the first failure, then only the message, and only
+                // when something changed.
+                _logger.Log(
+                    quiet && reason == lastReason ? LogLevel.Trace : LogLevel.Warning,
+                    KvmLogEvents.ReconnectAttemptFailed,
+                    failedRounds == 1 ? ex : null,
+                    "Legacy reconnector attempt {Attempt} for {Host} failed ({Reason}): {Error}",
+                    failedRounds, _host, reason, ex.Message);
+                lastReason = reason;
+
+                var downFor = _time.GetElapsedTime(outageStartedAt);
+                if (downFor >= nextSummary)
                 {
                     _logger.LogWarning(
-                        KvmLogEvents.ReconnectAttemptFailed,
-                        ex,
-                        "Legacy reconnector attempt {Attempt} for {Host} failed ({Reason}): {Error}",
-                        failedRounds, _host, reason, ex.Message);
-                }
-                else
-                {
-                    _logger.LogWarning(
-                        KvmLogEvents.ReconnectAttemptFailed,
-                        "Legacy reconnector attempt {Attempt} for {Host} failed ({Reason}): {Error}",
-                        failedRounds, _host, reason, ex.Message);
+                        KvmLogEvents.ReconnectStillFailing,
+                        "Legacy reconnector for {Host} still failing after {Attempt} round(s) over {DownForSeconds} s ({Reason}): {Error}",
+                        _host, failedRounds, (long)downFor.TotalSeconds, reason, ex.Message);
+
+                    // The next one at the next whole interval, so a sleep
+                    // that skipped several does not log them back to back.
+                    nextSummary = TimeSpan.FromTicks(
+                        ((downFor.Ticks / StillFailingInterval.Ticks) + 1) * StillFailingInterval.Ticks);
                 }
             }
             finally
@@ -567,7 +617,8 @@ public sealed class LegacyReconnector : IAsyncDisposable
 
             var delay = _backoff.NextDelay();
 
-            _logger.LogInformation(
+            _logger.Log(
+                quiet && failedRounds > 0 ? LogLevel.Trace : LogLevel.Information,
                 KvmLogEvents.ReconnectBackoff,
                 "Legacy reconnector for {Host} sleeping {DelayMs} ms before retry (attempt {Attempt} ended)",
                 _host, (long)delay.TotalMilliseconds, failedRounds);
@@ -585,6 +636,7 @@ public sealed class LegacyReconnector : IAsyncDisposable
 
                 if (winner == wakeTask)
                 {
+                    woken = true;
                     _logger.LogInformation(
                         KvmLogEvents.ReconnectWoken,
                         "Legacy reconnector for {Host} woken by NotifyNetworkResume", _host);
@@ -664,6 +716,19 @@ public sealed class LegacyReconnector : IAsyncDisposable
         _cts.Dispose();
         _wake.Dispose();
     }
+}
+
+/// <summary>How a reconnect round logs its own lines during an outage (#16).</summary>
+internal enum RoundVerbosity
+{
+    /// <summary>The first round after a session or at start: every line, stacks included.</summary>
+    Full,
+
+    /// <summary>The first round after a wake: every line at its usual level, no stacks.</summary>
+    NoStacks,
+
+    /// <summary>Any other round of an outage: Trace, no stacks; a changed Reason still logs its failure.</summary>
+    Quiet,
 }
 
 /// <summary>How far the furthest attempt of a failed round got, from nowhere to a refused handshake.</summary>

@@ -178,8 +178,8 @@ if ($Since) {
 
 # Everything below this set is skipped by a cheap substring test, without parsing JSON.
 $relevantIds = [System.Collections.Generic.HashSet[int]]::new([int[]](
-        1001, 1003, 1005, 1007, 1010, 1013, 1014, 1015, 1016, 1017, 1018, 1021, 1022, 1028, 1029, 1030, 1031, 1032, 1033, 1034,
-        2002, 2003, 2004, 2005, 2013, 2014, 3001, 3002, 3003, 3004, 3010, 3020, 3050, 3051, 3052, 3053, 3054, 4001, 4002, 4003, 5003, 9001, 9002, 9003, 9004))
+        1001, 1003, 1005, 1007, 1010, 1013, 1014, 1015, 1016, 1017, 1018, 1021, 1022, 1028, 1029, 1030, 1031, 1032, 1033, 1034, 1035,
+        2002, 2003, 2004, 2005, 2013, 2014, 3001, 3002, 3003, 3004, 3010, 3020, 3050, 3051, 3052, 3053, 3054, 4001, 4002, 4003, 5003, 9001, 9002, 9003, 9004, 9007))
 $levelCounts = [ordered]@{ Verbose = 0; Debug = 0; Information = 0; Warning = 0; Error = 0; Fatal = 0 }
 $events = [System.Collections.Generic.List[DiagEvent]]::new()
 $totalLines = 0
@@ -351,7 +351,8 @@ foreach ($e in $ordered) {
             $nm = $e.P['Name']
             if ($pid0 -and $nm) { $names[$pid0] = $nm }
         }
-        9001 {
+        # 9001 carried the matrix itself before 9007 existed.
+        { $_ -in 9001, 9007 } {
             if ($null -eq $self -and $e.P['SelfId']) { $self = $e.P['SelfId'] }
             foreach ($p in @($e.P['Peers']) + @($e.P['Matrix'])) {
                 if ($p -is [hashtable] -and $p['Id'] -and $p['Name']) { $names[$p['Id']] = $p['Name'] }
@@ -447,7 +448,7 @@ if ($null -ne $self) {
 # Reconnect loops: faulted, cancelled while the service kept running, or silently stalled.
 $hostEvents = [ordered]@{}
 $peerHost = @{}
-foreach ($e in (Select-ById @(1010, 1013, 1014, 1015, 1016, 1017, 1018))) {
+foreach ($e in (Select-ById @(1010, 1013, 1014, 1015, 1016, 1017, 1018, 1035))) {
     $h = $e.P['Host']
     if ($e.Id -eq 1013 -and $e.P['PeerId']) { $peerHost[$e.P['PeerId']] = $h }
     if ($e.Id -eq 1014) { $h = $peerHost[$e.P['PeerId']] }
@@ -469,12 +470,23 @@ foreach ($h in $hostEvents.Keys) {
     }
 
     $last = $list[$list.Count - 1]
-    if ($last.Id -eq 1016) {
+    if ($last.Id -eq 1016 -and [int]($last.P['Attempt'] ?? 0) -eq 0) {
         $due = $last.T.AddMilliseconds([double]($last.P['DelayMs'] ?? 0))
         if (($logEnd - $due).TotalSeconds -gt 15) {
             Add-Anomaly $last.T 'ReconnectLoopStalled' (
                 'reconnect loop for {0} slept {1} ms and never started the next round; the log runs on for {2} after it was due' -f
                 $h, $last.P['DelayMs'], (Format-Span ($logEnd - $due)))
+        }
+    }
+    elseif ($last.Id -in 1015, 1016, 1035) {
+        # During an outage the rounds after the first log at Trace (#16); a
+        # live loop still logs 1035 every 10 minutes, so only a longer
+        # silence (15 minutes: 10, plus a backoff and a slow round) means stalled.
+        $quietFor = $logEnd - $last.T
+        if ($quietFor.TotalMinutes -gt 15) {
+            Add-Anomaly $last.T 'ReconnectLoopStalled' (
+                'reconnect loop for {0} was failing (attempt {1}) and logged nothing more, not even its 10-minute 1035, for {2}' -f
+                $h, $last.P['Attempt'], (Format-Span $quietFor))
         }
     }
 }
@@ -651,15 +663,28 @@ Write-Section 'Reconnect loops (by host)'
 if ($hostEvents.Count -eq 0) { Write-Output '  (no reconnect events)' }
 foreach ($h in $hostEvents.Keys) {
     $list = $hostEvents[$h]
-    $rounds = @($list | Where-Object { $_.Id -eq 1010 }).Count
-    $failed = @($list | Where-Object { $_.Id -eq 1015 }).Count
+    # Quiet rounds log their 1010 / 1015 at Trace (#16), so count failed
+    # rounds from Attempt: it rises through an outage and starts over after
+    # a connect (or in a restarted agent).
+    $failed = 0
+    $outageMax = 0
+    foreach ($e in $list) {
+        if ($e.Id -eq 1013) { $failed += $outageMax; $outageMax = 0; continue }
+        if ($e.Id -notin 1015, 1016, 1035) { continue }
+        $a = [int]($e.P['Attempt'] ?? 0)
+        if ($a -lt $outageMax) { $failed += $outageMax }
+        $outageMax = $a
+    }
+    $failed += $outageMax
     $connected = @($list | Where-Object { $_.Id -eq 1013 }).Count
+    $rounds = $failed + $connected
+    $stillFailing = @($list | Where-Object { $_.Id -eq 1035 }).Count
     $woken = @($list | Where-Object { $_.Id -eq 1017 }).Count
     $delays = @($list | Where-Object { $_.Id -eq 1016 } | ForEach-Object { [long]$_.P['DelayMs'] })
     $maxDelay = if ($delays.Count -gt 0) { ($delays | Measure-Object -Maximum).Maximum } else { 0 }
     $final = $list[$list.Count - 1]
-    Write-Output ('{0}: rounds={1} failed={2} connected={3} woken={4} longest-backoff={5}ms last-event={6} ({7})' -f
-        $h, $rounds, $failed, $connected, $woken, $maxDelay, $final.Id, (Format-Time $final.T))
+    Write-Output ('{0}: rounds={1} failed={2} connected={3} woken={4} still-failing={5} longest-backoff={6}ms last-event={7} ({8})' -f
+        $h, $rounds, $failed, $connected, $woken, $stillFailing, $maxDelay, $final.Id, (Format-Time $final.T))
     $items = [System.Collections.Generic.List[object]]::new()
     $n = 0
     foreach ($e in $list) {
@@ -679,6 +704,10 @@ foreach ($h in $hostEvents.Keys) {
             1016 { $text = 'backoff          {0} ms' -f $e.P['DelayMs']; $key = '1016|' + $e.P['DelayMs'] }
             1017 { $text = 'woken            network resume'; $key = '1017' }
             1018 { $text = 'LOOP STOPPED     {0}' -f $e.P['Reason'] }
+            1035 {
+                $down = Format-Span ([TimeSpan]::FromSeconds([double]($e.P['DownForSeconds'] ?? 0)))
+                $text = 'still failing    down {0}, {1} round(s) [{2}] {3}' -f $down, $e.P['Attempt'], $e.P['Reason'], (Limit-Text ([string]$e.P['Error']))
+            }
         }
 
         if ($null -eq $text) { continue } # 1010 is only counted in the summary line

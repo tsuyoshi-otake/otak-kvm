@@ -493,7 +493,7 @@ MSIX は採用しない (Service 動作の制約が強いため)。
 ## 13. ロギング
 
 - `Microsoft.Extensions.Logging` + Serilog
-- Service: `%ProgramData%\otak-kvm\logs\service-{date}.log` (ローリング、7 日保持)
+- Service: `%ProgramData%\otak-kvm\logs\service-{date}.log` (ローリング、14 日保持。診断用 `diag-*.jsonl` は docs/LOGGING.md)
 - App: `%LocalAppData%\otak-kvm\logs\app-{date}.log`
 - 高頻度のマウス移動は既定で DEBUG 以上、本番は INFO 以上
 - ETW プロバイダ (`otak-kvm`) も提供し、Windows Performance Recorder で解析可能にする

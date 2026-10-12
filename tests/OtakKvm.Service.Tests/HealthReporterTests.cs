@@ -6,8 +6,9 @@ using OtakKvm.Core.Diagnostics;
 namespace OtakKvm.Service.Tests;
 
 /// <summary>
-/// The health snapshot line (9001), the duplicate-session warning (9004),
-/// failure isolation (9002) and the periodic loop's lifecycle.
+/// The health snapshot line (9001), the matrix line (9007), the
+/// duplicate-session warning (9004), failure isolation (9002) and the
+/// periodic loop's lifecycle.
 /// </summary>
 public sealed class HealthReporterTests
 {
@@ -79,12 +80,82 @@ public sealed class HealthReporterTests
         line.Prop<long>("RefusedSwitchAttempts").ShouldBe(10);
         // MEL keeps the destructuring marker in the key; Serilog strips it.
         line.Prop<IReadOnlyList<PeerHealth>>("@Peers").Select(p => p.Name).ShouldBe(["pc-a", "pc-b"]);
-        line.Prop<IReadOnlyList<MatrixSlotHealth>>("@Matrix").ShouldHaveSingleItem().Id.ShouldBe("0xA0000001");
+        line.Properties.ContainsKey("@Matrix").ShouldBeFalse();
         line.Message.ShouldContain("uptime=125s");
         line.Prop<int>("LinksDown").ShouldBe(2);
         line.Prop<IReadOnlyList<LinkHealth>>("@Links").Select(l => l.Target).ShouldBe(["pc-c", "pc-d", "pc-a"]);
         line.Prop<int>("ProcessId").ShouldBe(4242);
         line.Prop<DateTimeOffset>("ProcessStartedAt").ShouldBe(new DateTimeOffset(2026, 10, 11, 21, 0, 0, TimeSpan.Zero));
+    }
+
+    [Fact]
+    public void Report_LogsTheMatrixOnItsOwnLineBeforeTheFirstSnapshot()
+    {
+        var log = new DiagnosticLogCapture<HealthReporter>();
+        var reporter = new HealthReporter(() => Snapshot(), log, LongInterval);
+
+        reporter.Report();
+
+        log.Entries.Select(e => e.EventId.Id).ShouldBe([KvmLogEvents.MatrixLayout.Id, KvmLogEvents.HealthSnapshot.Id]);
+        var matrix = log.WithId(KvmLogEvents.MatrixLayout.Id).ShouldHaveSingleItem();
+        matrix.Level.ShouldBe(LogLevel.Information);
+        matrix.EventId.Name.ShouldBe(nameof(KvmLogEvents.MatrixLayout));
+        matrix.Prop<int>("SlotCount").ShouldBe(1);
+        matrix.Prop<IReadOnlyList<MatrixSlotHealth>>("@Matrix").ShouldHaveSingleItem().Id.ShouldBe("0xA0000001");
+    }
+
+    [Fact]
+    public void Report_DoesNotRepeatAnUnchangedMatrix()
+    {
+        // Every collection builds a new list with equal slots, as the
+        // worker's does.
+        var log = new DiagnosticLogCapture<HealthReporter>();
+        var reporter = new HealthReporter(() => Snapshot(), log, LongInterval);
+
+        reporter.Report();
+        reporter.Report();
+        reporter.Report();
+
+        log.WithId(KvmLogEvents.MatrixLayout.Id).Count.ShouldBe(1);
+        log.WithId(KvmLogEvents.HealthSnapshot.Id).Count.ShouldBe(3);
+    }
+
+    [Fact]
+    public void Report_LogsTheMatrixAgainBeforeTheSnapshotThatSeesItChange()
+    {
+        var self = new MatrixSlotHealth(0, 0, "0xA0000001", null);
+        var peer = new MatrixSlotHealth(1, 0, "0x0000000A", null);
+        MatrixSlotHealth[][] layouts =
+        [
+            [self],
+            [self, peer],
+            [self, peer],
+            [self, peer with { Name = "pc-a" }],
+            [self, peer with { X = 0, Y = 1, Name = "pc-a" }],
+            [self],
+        ];
+        var next = 0;
+        var log = new DiagnosticLogCapture<HealthReporter>();
+        var reporter = new HealthReporter(
+            () => Snapshot() with { Matrix = [.. layouts[next++]] }, log, LongInterval);
+
+        for (var i = 0; i < layouts.Length; i++)
+        {
+            reporter.Report();
+        }
+
+        int matrixId = KvmLogEvents.MatrixLayout.Id, healthId = KvmLogEvents.HealthSnapshot.Id;
+        log.Entries.Select(e => e.EventId.Id).ShouldBe(
+        [
+            matrixId, healthId,
+            matrixId, healthId,
+            healthId,
+            matrixId, healthId,
+            matrixId, healthId,
+            matrixId, healthId,
+        ]);
+        log.WithId(matrixId).Select(e => e.Prop<int>("SlotCount")).ShouldBe([1, 2, 2, 2, 1]);
+        log.WithId(matrixId)[3].Prop<IReadOnlyList<MatrixSlotHealth>>("@Matrix")[1].Y.ShouldBe(1);
     }
 
     [Fact]

@@ -20,8 +20,8 @@ id without parsing prose.
 
 | File | Rolls | Kept |
 |---|---|---|
-| `service-YYYYMMDD.log` | daily | 7 files |
-| `diag-YYYYMMDD.jsonl`, `diag-YYYYMMDD_001.jsonl`, ... | daily and at `MaxFileSizeMegabytes` | `RetainedFileCount` files |
+| `service-YYYYMMDD.log` | daily | 14 files (two weeks, today's included) |
+| `diag-YYYYMMDD.jsonl`, `diag-YYYYMMDD_001.jsonl`, ... | daily and at `MaxFileSizeMegabytes` | `RetainedDays` days, and never more than `RetainedFileCount` files |
 
 The files are opened shared, so they can be read while the service runs.
 
@@ -38,7 +38,8 @@ service** after a change.
 | `Enabled` | `true` | Write `diag-*.jsonl`. `false` leaves console and `service-*.log` exactly as before (the health snapshot is still logged at Information). |
 | `MinimumLevel` | `Debug` | Lowest level written to `diag-*.jsonl`: `Verbose`, `Debug`, `Information`, `Warning`, `Error` (case-insensitive). An unknown name falls back to `Debug` and 9003 is logged as a Warning. `Verbose` adds the guarded per-event Trace lines (2009, 3005): a lot of output, use it for a short capture only. |
 | `HealthIntervalSeconds` | `60` | Seconds between health snapshots (9001). `0` or less turns them off. |
-| `RetainedFileCount` | `7` | Diagnostics files kept. |
+| `RetainedDays` | `14` | Days of diagnostics files kept: a file is deleted once its day is more than this many days old. `0` or less counts as 1. |
+| `RetainedFileCount` | `30` | Upper bound on the diagnostics files kept (daily files plus size-roll parts), so a heavy day cannot fill the disk: at most this many times `MaxFileSizeMegabytes`. Whichever of this and `RetainedDays` is reached first deletes the oldest files. |
 | `MaxFileSizeMegabytes` | `20` | Size at which a diagnostics file rolls to a new part. |
 
 Environment variables use the double-underscore form and win over the file,
@@ -68,8 +69,8 @@ The settings in effect are logged once at startup as event 9003.
   present) is one top-level string with the stack trace.
 * `RenderedMessage` is the human sentence. Serilog quotes string values in it;
   use `Properties.*` for exact values.
-* Structured collections (`Peers`, `Matrix`, `Links` in 9001, `Sessions` in
-  9004) are arrays of objects.
+* Structured collections (`Peers`, `Links` in 9001, `Matrix` in 9007,
+  `Sessions` in 9004) are arrays of objects.
 * Timestamps carry the local UTC offset. Compare them as instants, not as text.
 
 ## Rate limiting: what "suppressed" means
@@ -117,11 +118,17 @@ occupied matrix slots, cumulative counters (`RoutedIn`, `RoutedLocal`,
 `DeliveryFailures`, `SendFailures`, `StalledSkipped`, `CommittedSwitches`,
 `RefusedSwitchAttempts`),
 the peer list (`Peers[]`: Id, Name, Kind, State, Direction, Endpoint), the
-matrix (`Matrix[]`: X, Y, Id, Name), the configured outbound links
+configured outbound links
 (`Links[]`: Target, Transport, Phase, Error, Since, Attempts; `LinksDown` counts
 the ones whose Phase is not `Up`) and the process that runs the KVM
 (`ProcessId`, `ProcessStartedAt`). Counters are cumulative since service
 start, so look at differences between snapshots.
+
+The matrix rarely changes, so it is not repeated in every snapshot: event
+**9007 MatrixLayout** (`SlotCount`, `Matrix[]`: X, Y, Id, Name) is logged
+right before the first 9001 and again right before the first 9001 that sees
+the layout changed (a slot moved, appeared, went away or was renamed). The
+layout in effect at any snapshot is the last 9007 before it.
 
 A link's `Since` is when its current phase began; while attempts keep failing
 it stays at the first failure, so "down since 22:39" survives every retry.
@@ -140,6 +147,26 @@ When two or more sessions that are not `Lost` share a display name
 Warning, once per snapshot while it holds, listing both sessions with their
 Direction and Endpoint. The attach event (1001) carries the same Direction and
 Endpoint, so the two sessions can be traced back to their origin.
+
+## Reconnect outages: quiet rounds and 1035
+
+A peer that is switched off makes its reconnector fail a round about every
+30 s. Writing every round at Debug and above filled about 36 MB a day with the
+same lines and stacks, so during one outage only these rounds log as usual:
+
+* the first failed round (all of 1010, 1011, 1012, 1015, 1016, with the
+  stacks);
+* the round right after a wake (1017): the same lines, without stacks;
+* a round whose Reason differs from the previous round's: its 1015 only, at
+  Warning, without a stack.
+
+The other rounds are **quiet**: their 1010, 1011, 1012, 1015, 1016 and 1026
+lines are Trace, so the default `Debug` floor drops them. Instead, **1035
+ReconnectStillFailing** is logged at Warning every 10 minutes of the outage
+with the round count, how long the peer has been down, and the latest Reason
+and Error. A session that connects (1013) ends the outage; the next failure
+starts a new one with a full first round. To see every round, set
+`MinimumLevel` to `Verbose` for a short capture.
 
 ## EventId table
 
@@ -161,13 +188,13 @@ The Exception property, when listed, is the top-level `Exception` string.
 | 1005 | PeerDetachedHandlerFailed | Warning | A PeerDetached subscriber threw. | PeerId, Exception |
 | 1006 | PumpEndedWithError | Debug | A peer's incoming channel completed with an error. | PeerId, Exception |
 | 1007 | PeerAttachFailed | Warning | The bridge rejected a new session (a live session with the same id is still attached), so it was closed instead of staying connected but unrouted. | Kind, Direction, PeerId, Name, Outcome (Disposed: an inbound session was disposed / Redial: an outbound session went back to its reconnector, which closes it and dials again after its backoff), Error, Exception |
-| 1010 | ReconnectAttemptStarted | Information | Reconnect round starting. | Host, Attempt (1-based round number), Candidates |
-| 1011 | ReconnectCandidateProbing | Debug | Probing one candidate on one resolved address. The host is looked up once per round; an endpoint that refused or timed out is not dialled again for another compat in the same round. | Host, Address, Port, Compat |
-| 1012 | ReconnectCandidateRejected | Debug | One candidate did not accept on one address. | Host, Address, Port, Compat, Reason (Unreachable / Timeout / Refused / Handshake / Other), Exception |
+| 1010 | ReconnectAttemptStarted | Information (Trace in a quiet round, see below) | Reconnect round starting. | Host, Attempt (1-based round number), Candidates |
+| 1011 | ReconnectCandidateProbing | Debug (Trace in a quiet round) | Probing one candidate on one resolved address. The host is looked up once per round; an endpoint that refused or timed out is not dialled again for another compat in the same round. | Host, Address, Port, Compat |
+| 1012 | ReconnectCandidateRejected | Debug (Trace in a quiet round) | One candidate did not accept on one address. | Host, Address, Port, Compat, Reason (Unreachable / Timeout / Refused / Handshake / Other), Exception (first round of an outage only) |
 | 1013 | ReconnectConnected | Information | Reconnect connect succeeded. | Host, Address, Port (the endpoint actually dialled; an IPv6 address carries its zone id), Compat (the MWB key derivation that worked: Garage / PowerToys / ...), Attempt (1-based round it connected on; 1 = first try), PeerId, Name |
 | 1014 | ReconnectPeerDropped | Information | A connected session dropped and the loop will redial. | PeerId, DetectedBy (Session: the session ended itself, its 1021 / 1022 line says why; SocketPoll: the 1 s socket poll found the connection closed before the read pump did, and the reason is unknown) |
-| 1015 | ReconnectAttemptFailed | Warning | A reconnect round failed on every candidate (about every 30 s per offline peer once the backoff is at its ceiling). | Host, Attempt (failed rounds so far, this one included), Reason (the furthest stage any attempt reached: NameResolution / Unreachable / Timeout / Refused / Handshake / Other), Error, Exception (first failed round of a streak only) |
-| 1016 | ReconnectBackoff | Information | Sleeping before the next round. The delay climbs 1, 2, 4, 8, 16, 30 s (±20 % jitter) with every round that ends, and starts over only after a session that lasted 60 s or a resume notification. | Host, Attempt (failed rounds so far; 0 after a clean session end), DelayMs |
+| 1015 | ReconnectAttemptFailed | Warning for the first failed round of an outage, the round after a wake and a round whose Reason differs from the previous round's; Trace for the other rounds (about every 30 s per offline peer once the backoff is at its ceiling) | A reconnect round failed on every candidate. | Host, Attempt (failed rounds so far, this one included), Reason (the furthest stage any attempt reached: NameResolution / Unreachable / Timeout / Refused / Handshake / Other), Error, Exception (first failed round of a streak only) |
+| 1016 | ReconnectBackoff | Information (Trace after a quiet failed round) | Sleeping before the next round. The delay climbs 1, 2, 4, 8, 16, 30 s (±20 % jitter) with every round that ends, and starts over only after a session that lasted 60 s or a resume notification. | Host, Attempt (failed rounds so far; 0 after a clean session end), DelayMs |
 | 1017 | ReconnectWoken | Information | Backoff cut short by a network-resume notification. Further notifications within 200 ms join the same round. | Host |
 | 1018 | ReconnectLoopStopped | Information (Error when faulted) | The reconnect loop ended. | Host, Reason (Cancelled / Faulted), Exception when Faulted |
 | 1019 | ReconnectDisposeFailed | Debug | Disposing the dropped peer threw. | Host, PeerId, Exception |
@@ -177,7 +204,7 @@ The Exception property, when listed, is the top-level `Exception` string.
 | 1023 | PeerTeardownStepFailed | Debug | A best-effort teardown step failed or timed out. | PeerId, Kind, Step, Exception when it threw |
 | 1024 | ControlPacketSendFailed | Debug | A keep-alive or hello control packet could not be sent. | PeerId, Kind, PacketType, Exception |
 | 1025 | PacketSkipped | Debug | A received legacy packet failed its magic or checksum check and was skipped. Clipboard drops (6003) count these per transfer. | PeerId, Kind, Outcome (InvalidMagic, InvalidChecksum) |
-| 1026 | ReconnectResolveFailed | Information | A reconnect round's name lookup failed or timed out (5 s). The round dials the last address that worked instead; with none, it fails with Reason NameResolution. | Host, Error, Fallback (address, or none) |
+| 1026 | ReconnectResolveFailed | Information (Trace in a quiet round) | A reconnect round's name lookup failed or timed out (5 s). The round dials the last address that worked instead; with none, it fails with Reason NameResolution. | Host, Error, Fallback (address, or none) |
 | 1027 | ReconnectHistoryFailed | Warning | `%ProgramData%\otak-kvm\legacy-endpoints.json` (the control port, scheme and address each outbound legacy peer last connected on) could not be read or written, or some entries were unusable. Reconnects still work; the first round after a start probes every candidate. | Path, Operation (read, written) or Count, Exception |
 | 1028 | NetworkChanged | Information (Warning when waking the reconnectors threw) | A burst of network change notifications (address changes, network available / unavailable) settled: logged once per burst, after 1.5 s without a change or at the latest 5 s after the first one. Wakes every legacy reconnector (cutting its backoff short) unless no network is available. Logged even without reconnectors, to line up with inbound disconnects. | Changes, SpanMs (first to last change), Kinds (AddressChanged, Available, Unavailable, in first-seen order), Available, Notified (reconnectors woken), Exception |
 | 1029 | PowerModeChanged | Information (Debug for StatusChange) | The system suspended or resumed. A resume wakes every legacy reconnector; a suspend only marks the time, so the disconnects that follow can be matched to it. StatusChange is a battery / AC change. | Mode (Suspend, Resume, StatusChange), Notified |
@@ -186,6 +213,7 @@ The Exception property, when listed, is the top-level `Exception` string.
 | 1032 | SendQueueBackedUp | Warning (once per episode) | A session's send queue (legacy or native) holds 256 events: the connection is not keeping up. Mouse moves now merge into the last queued move (the cursor still ends in the right place) until half the queue is written; keys, buttons and everything else are always queued. If a legacy session's writes stay stuck, 1022 WriteTimeout ends it. | PeerId, Kind, Capacity |
 | 1033 | InboundRejected | Warning (SubnetPolicy, Error) / Information (the rest) | The legacy listener closed an inbound connection before it became a session. | Endpoint, Reason (SubnetPolicy: refused by the same-subnet policy / DetectTimeout: too few bytes to identify the encryption scheme within 10 s / UnknownScheme: no scheme decoded the first packet, so a different shared key or not MWB / ClosedDuringSetup: the client closed or reset during setup / HandshakeTimeout: detected but did not finish the handshake within 10 s / PeerClosed, NonceMismatch, TooManyInvalidPackets: the handshake failed / Error: unexpected, with Exception), ElapsedMs (since the TCP accept), Exception |
 | 1034 | InboundAccepted | Information | The legacy listener finished the handshake with an inbound client; the session goes to the bridge next (1001, or 1007 when rejected). | Endpoint, PeerId, Name, Compat (detected scheme), ElapsedMs |
+| 1035 | ReconnectStillFailing | Warning | A reconnect outage is still going on: logged by the failed round that crosses each whole 10 minutes since the outage's first failed round started, while the quiet rounds log at Trace. | Host, Attempt (failed rounds so far), DownForSeconds, Reason (of that round), Error |
 
 ### 2xxx routing
 
@@ -235,8 +263,8 @@ The Exception property, when listed, is the top-level `Exception` string.
 
 | Id | Name | Level | Meaning | Properties |
 |---|---|---|---|---|
-| 5001 | IpcClientConnected | Debug | An IPC client connected. | (none) |
-| 5002 | IpcClientDisconnected | Debug | An IPC client disconnected. | Reason (Closed / Cancelled / Failed / RequestTooLarge / NotifyTimeout), RemainingClients, Exception when Failed |
+| 5001 | IpcClientConnected | Trace | An IPC client connected (the tray connects for every poll). | (none) |
+| 5002 | IpcClientDisconnected | Trace when the client closed the pipe (Reason Closed), Debug otherwise | An IPC client disconnected. | Reason (Closed / Cancelled / Failed / RequestTooLarge / NotifyTimeout), RemainingClients, Exception when Failed |
 | 5003 | IpcSwitchRequested | Information | An IPC client asked to move the input (switchActiveMachine). Switched: the input moved; AlreadyActive: the target already had it; Refused: the switcher refused (no live session to the peer); NotReady: the service was still starting; CaptureOff: input capture is off; InvalidRequest: no numeric machineId. The last three are returned to the client as errors. | Target, Result |
 | 5004 | IpcClientRejected | Warning | A pipe client from another Windows session (RDP, fast user switching) was refused before it could send anything. | ClientSession (4294967295 when it could not be read) |
 | 5005 | IpcAcceptFailed | Warning | Creating or connecting a pipe instance failed; the accept loop waits with exponential backoff and jitter before the next try. | Failures (in a row), RetryDelayMs, Exception |
@@ -257,12 +285,13 @@ Clipboard content is never logged: only its size.
 
 | Id | Name | Level | Meaning | Properties |
 |---|---|---|---|---|
-| 9001 | HealthSnapshot | Information | Periodic health snapshot; counters are cumulative since start. | UptimeSeconds, SelfId, ActiveMachine, PeerCount, OccupiedSlots, RoutedIn, RoutedLocal, RoutedOut, EchoDropped, UnknownTargetDropped, DeliveredLocal, DeliveryFailures, SendFailures, StalledSkipped, CommittedSwitches, RefusedSwitchAttempts, Peers[] (Id, Name, Kind, State, Direction, Endpoint), Matrix[] (X, Y, Id, Name), LinksDown, Links[] (Target, Transport, Phase, Error, Since, Attempts), ProcessId, ProcessStartedAt |
+| 9001 | HealthSnapshot | Information | Periodic health snapshot; counters are cumulative since start. | UptimeSeconds, SelfId, ActiveMachine, PeerCount, OccupiedSlots, RoutedIn, RoutedLocal, RoutedOut, EchoDropped, UnknownTargetDropped, DeliveredLocal, DeliveryFailures, SendFailures, StalledSkipped, CommittedSwitches, RefusedSwitchAttempts, Peers[] (Id, Name, Kind, State, Direction, Endpoint), LinksDown, Links[] (Target, Transport, Phase, Error, Since, Attempts), ProcessId, ProcessStartedAt |
 | 9002 | HealthSnapshotFailed | Warning | Producing a health snapshot failed (the loop keeps running). | Exception |
-| 9003 | DiagnosticsConfigured | Information (Warning when MinimumLevel is not a known level name) | Diagnostics settings in effect, logged once at startup. | Enabled, Directory, MinimumLevel, MinimumLevelValid, HealthIntervalSeconds, RetainedFileCount, MaxFileSizeMegabytes |
+| 9003 | DiagnosticsConfigured | Information (Warning when MinimumLevel is not a known level name) | Diagnostics settings in effect, logged once at startup. | Enabled, Directory, MinimumLevel, MinimumLevelValid, HealthIntervalSeconds, RetainedDays, RetainedFileCount, MaxFileSizeMegabytes |
 | 9004 | DuplicatePeerSessions | Warning (once per health snapshot while it holds) | Two or more live (not Lost) sessions share one display name, compared case-insensitively. Typically one machine connected both inbound and outbound under different MWB ids, so broadcast input can arrive twice. | Name, SessionCount, Sessions[] (Id, Name, Kind, State, Direction, Endpoint) |
 | 9005 | SessionAgentLauncher | Information (Warning when the agent exits, cannot start, misses a liveness check or the status file cannot be written; Error when it survives termination) | The installed Service's session-agent supervision: launcher start/stop, agent started / stopped / exited and the restart delay, console session changes, liveness checks (`getAgentHealth` every 10 s: each miss with its Reason, the answer after misses, the restart after 3 misses in a row) and whether `launcher-status.json` could be written (once per streak). | Pid, Session, From, To, ExitCode, RanForMs, DelayMs, Failures, GraceMs, Reason, Misses, MaxMisses; Exception when a start or stop fails or the status file cannot be written |
 | 9006 | SessionAgentLifetime | Information (Error when the stop event or the launcher process cannot be opened) | The session agent's own lifetime: started under the launcher, or stopping because the Service asked (StopRequested) or the launcher exited (LauncherExited). | ParentPid, Session, Reason |
+| 9007 | MatrixLayout | Information | The machine matrix, logged right before the first health snapshot and again right before the first snapshot that sees it changed. | SlotCount, Matrix[] (X, Y, Id, Name) |
 
 ## Privacy rules
 
@@ -323,7 +352,7 @@ timeline, send failures per peer, health trend, and an **Anomalies** list:
 | OwnerDroppedWithoutReturn | The machine that owned the cursor detached (not Replaced) and no 3004 back to the local machine, 3020 or 3010 ReturnLocal followed within `-OwnerDropWindowSeconds`. |
 | ReconnectLoopFaulted | A 1018 with Reason Faulted. |
 | ReconnectLoopStoppedEarly | A 1018 with Reason Cancelled although the log continues for more than 10 s afterwards. |
-| ReconnectLoopStalled | The last event of a host is a backoff (1016) and the log ran on well past that delay without the next round (1010) or a stop (1018). |
+| ReconnectLoopStalled | After a clean session end (last event a 1016 with Attempt 0) the log ran on well past that delay without the next round (1010) or a stop (1018). During an outage the rounds after the first log at Trace, so a host whose last event is a failed round (1015), its backoff (1016 with Attempt 1 or more) or a 1035 counts as stalled only when the log ran on for more than 15 minutes past it: a live loop logs 1035 every 10 minutes, and one backoff plus one slow round can push it a few minutes later. |
 | RepeatedRefusals | At least `-RefusalThreshold` refusals of the same switch (true count including suppressed ones). |
 | DuplicateLiveSessions | Event 9004 was logged, or two sessions with the same name were attached at the same time per the 1001 / 1003 events. |
 
@@ -350,7 +379,7 @@ script for a full day.)
 | Input arrives twice on a remote machine | 9004 and the two 1001 lines (Direction, Endpoint) |
 | A peer connects but never gets input | 1007 (the bridge rejected the session; Outcome Redial means the reconnector dials again), 4003 (no matrix slot was saved) |
 | A peer cannot connect to this machine | 1033 Reason for its address (SubnetPolicy, UnknownScheme, HandshakeTimeout); no 1033 or 1034 at all means the connection never reached the listener (firewall, port, address) |
-| A peer keeps reconnecting | 1015 Error text, 1016 DelayMs, 1021 / 1022 for the previous session |
+| A peer keeps reconnecting | 1015 Error text, 1016 DelayMs, 1021 / 1022 for the previous session; during a long outage one 1035 every 10 minutes (set `MinimumLevel` to `Verbose` to see every round) |
 | A configured PC never connects (tray icon red) | 9001 `Links[]` of that Target: Phase, Error and Since say what fails and since when; then that host's 1015 lines for the exact text. A listener that did not start is a 1xxx / service Error line at start (the tray names the port) |
 | The session agent restarted | 9001 `ProcessId` / `ProcessStartedAt` changed between snapshots (the analyser marks the row `*restart`) |
 | The tray says the agent is restarting or does not respond | 9005 in `service-*.log`: "did not answer the liveness check" (Reason: no answer, another pid, hook thread not responding) and "stopped after 3 missed liveness checks"; `logs\launcher-status.json` holds the launcher's current phase |

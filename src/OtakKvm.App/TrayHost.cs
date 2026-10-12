@@ -181,11 +181,10 @@ internal sealed class TrayHost : IDisposable
         _polling = true;
         try
         {
-            ServiceStatusSnapshot state;
-            await using (var client = await ServiceConnection.ConnectAsync())
-            {
-                state = await client.GetStateAsync();
-            }
+            // On the push connection when there is one (#16): a connection
+            // per poll wrote two IPC log lines every 5 s.
+            var state = await ServiceStateReader.ReadAsync(
+                _pushClient, () => ServiceConnection.ConnectAsync());
 
             if (_disposed)
             {

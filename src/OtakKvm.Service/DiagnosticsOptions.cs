@@ -35,8 +35,19 @@ public sealed class DiagnosticsOptions
     /// </summary>
     public int HealthIntervalSeconds { get; set; } = 60;
 
-    /// <summary>Diagnostics files kept (daily files plus size-roll parts).</summary>
-    public int RetainedFileCount { get; set; } = 7;
+    /// <summary>
+    /// Days of diagnostics files kept; a daily file is deleted once its day is
+    /// more than this many days old (#16). 0 or less counts as 1.
+    /// </summary>
+    public int RetainedDays { get; set; } = 14;
+
+    /// <summary>
+    /// Upper bound on the diagnostics files kept (daily files plus size-roll
+    /// parts), so a day that logs heavily cannot fill the disk: at most this
+    /// many times <see cref="MaxFileSizeMegabytes"/>. Whichever of this and
+    /// <see cref="RetainedDays"/> is reached first deletes the oldest files.
+    /// </summary>
+    public int RetainedFileCount { get; set; } = 30;
 
     /// <summary>Size at which a diagnostics file rolls over to a new part.</summary>
     public int MaxFileSizeMegabytes { get; set; } = 20;
