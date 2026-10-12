@@ -87,8 +87,11 @@ without an explicit design decision.
     and `SendInput` reaches no user desktop, so it starts a copy of itself
     as SYSTEM in the console session (`WtsSessionAgentHost`: duplicated
     token + `TokenSessionId` + `CreateProcessAsUser` on `winsta0\default`,
-    MWB's design), restarts it with backoff, and moves it on a console
-    session change;
+    MWB's design), restarts it with backoff (also after 3 missed
+    `getAgentHealth` liveness checks, one every 10 s), moves it on a
+    console session change, and writes its phase to
+    `%ProgramData%\otak-kvm\logs\launcher-status.json`, which the tray
+    reads together with the SCM state while the pipe is down (#15);
   - session agent (`--agent-stop-event=` / `--agent-parent=` args): owns
     `PacketRouter`, input hooks, transports and the named-pipe IPC; stops
     when the launcher signals or exits (`AgentLifetimeWatcher`); one at a

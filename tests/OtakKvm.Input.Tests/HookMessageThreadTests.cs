@@ -134,4 +134,48 @@ public sealed class HookMessageThreadTests
         release.Set();
         await Task.WhenAll(stuck, queued).WaitAsync(TimeSpan.FromSeconds(5), ct);
     }
+
+    [Fact]
+    public async Task RespondsAsync_IsTrue_WhileThePumpRuns()
+    {
+        using var pump = new HookMessageThread();
+        pump.Start(_ => { });
+
+        (await pump.RespondsAsync(TimeSpan.FromSeconds(5))).ShouldBeTrue();
+    }
+
+    [Fact]
+    public async Task RespondsAsync_IsFalseWithinItsTimeout_WhileThePumpIsStuck()
+    {
+        // The agent's liveness answer (#15): a hook thread stuck in a
+        // callback reads as not responding, without holding up the answer.
+        using var release = new ManualResetEventSlim();
+        using var pump = new HookMessageThread();
+        pump.Start(_ => { });
+        var stuck = pump.InvokeAsync(() => release.Wait());
+        try
+        {
+            (await pump.RespondsAsync(TimeSpan.FromMilliseconds(200))
+                .WaitAsync(TimeSpan.FromSeconds(3), TestContext.Current.CancellationToken)).ShouldBeFalse();
+        }
+        finally
+        {
+            release.Set();
+        }
+
+        await stuck.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+        (await pump.RespondsAsync(TimeSpan.FromSeconds(5))).ShouldBeTrue();
+    }
+
+    [Fact]
+    public async Task RespondsAsync_IsFalse_WhenThePumpIsNotRunning()
+    {
+        using var notStarted = new HookMessageThread();
+        (await notStarted.RespondsAsync(TimeSpan.FromSeconds(5))).ShouldBeFalse();
+
+        var disposed = new HookMessageThread();
+        disposed.Start(_ => { });
+        disposed.Dispose();
+        (await disposed.RespondsAsync(TimeSpan.FromSeconds(5))).ShouldBeFalse();
+    }
 }

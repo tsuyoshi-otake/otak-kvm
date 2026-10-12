@@ -177,6 +177,10 @@ public sealed class OtakKvmServiceClient : IAsyncDisposable
     public Task<string> PingAsync(CancellationToken ct = default) =>
         CallAsync<string>("ping", null, ct);
 
+    /// <summary>The session agent's liveness answer (the launcher's check, #15).</summary>
+    public Task<AgentHealthSnapshot> GetAgentHealthAsync(CancellationToken ct = default) =>
+        CallAsync<AgentHealthSnapshot>(OtakKvmIpcConstants.GetAgentHealthMethod, null, ct);
+
     /// <summary>
     /// Full service snapshot: self id/name, listener endpoints, peers.
     /// </summary>

@@ -25,6 +25,13 @@ public static class OtakKvmIpcConstants
     public const string LinkChangedNotification = "linkChanged";
 
     /// <summary>
+    /// Launcher → agent liveness check without parameters; returns an
+    /// <see cref="AgentHealthSnapshot"/>. The installed Service calls it
+    /// every 10 s and restarts an agent that misses three in a row (#15).
+    /// </summary>
+    public const string GetAgentHealthMethod = "getAgentHealth";
+
+    /// <summary>
     /// App → Service method with local clipboard text,
     /// <c>{ "text": string }</c>; returns <c>true</c> when it was sent to the
     /// peers, <c>false</c> when the Service refused it.

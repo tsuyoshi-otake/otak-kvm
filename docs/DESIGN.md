@@ -388,6 +388,12 @@ otak-kvm ホスト A が Native ピア B と Legacy ピア XP の両方に接続
 - トレイは、Up でない接続先が 60 秒 (`TrayStatus.LinkGracePeriod`) 以上続くか、待ち受けが起動しなかったときに赤にし、ツールチップに「対象: 理由（継続時間）」を出す。60 秒未満は再接続中として黄色のまま。新しい問題は一度だけトースト (Error カテゴリ) で知らせる。
 - 健康スナップショット 9001 は `LinksDown`、`Links[]`、`ProcessId`、`ProcessStartedAt` を記録する (docs/LOGGING.md)。
 
+### 7.4 エージェントの監視とトレイの停止表示 (#15)
+
+- ランチャー (`SessionAgentLauncher`) は、エージェントの終了とコンソールセッションの変更に加えて、10 秒ごとに pipe で `getAgentHealth` を呼ぶ。5 秒以内に答えない、別のプロセスが答えた、フックスレッドが 2 秒以内に空の処理を実行できなかった (`HooksResponsive: false`) のどれかが 3 回続くと、エージェントを止めて再起動する。1 回でも正しく答えれば数え直す。入力キャプチャが動いていない (`HooksResponsive: null`) のは失敗に数えない。
+- ランチャーは自分の状態 (`LauncherPhase`: Starting / WaitingForSession / Running / RestartPending / Stopped、最後の終了理由 `AgentEndReason` と終了コード、次の再起動時刻、連続失敗回数) を、変わったときだけ `%ProgramData%\otak-kvm\logs\launcher-status.json` に書く (一時ファイルからの置き換え)。logs は Users が読めるので App が直接読む。中身は状態だけで、秘密は含まない。書けなくても監視は続ける。
+- App は pipe につながらないとき、SCM のサービス状態 (`ServiceControlQuery`) とこのファイルから表示を決める (`ServiceOutageStatus`)。サービス停止・停止中は赤、起動中は黄色、コンソールのセッション待ちは灰色、エージェントの再起動待ちは黄色で残り秒数を出す。3 回以上続けて失敗しているか、予定より 30 秒以上遅れていれば赤。起動から 30 秒を過ぎても pipe がない Running は「応答しません」(赤)。ファイルがない・読めない・知らない状態は従来どおり「接続できません」(赤)。
+
 ---
 
 ## 8. セキュリティ

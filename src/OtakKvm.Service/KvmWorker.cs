@@ -43,6 +43,10 @@ internal sealed class KvmWorker(
     LegacyEndpointHistory endpointHistory,
     ConfigurationLocks locks) : BackgroundService
 {
+    // How long getAgentHealth waits for the hook thread; under the
+    // launcher's own 5 s deadline for the whole answer (#15).
+    internal static readonly TimeSpan AgentHealthHookTimeout = TimeSpan.FromSeconds(2);
+
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         var opts = options.Value;
@@ -211,6 +215,14 @@ internal sealed class KvmWorker(
         var localPinnedPeers = pinnedPeers;
         var localPairing = pairing;
         ipcServer.RegisterMethod<string>("ping", (_, _) => Task.FromResult("pong"));
+
+        // The launcher's liveness check (#15): this process answered, and the
+        // hook thread still runs work. Set once input capture has started.
+        InputEngine? hookEngine = null;
+        ipcServer.RegisterMethod<AgentHealthSnapshot>(OtakKvmIpcConstants.GetAgentHealthMethod, async (_, _) =>
+            new AgentHealthSnapshot(
+                Environment.ProcessId,
+                hookEngine is { } hooks ? await hooks.HookThreadRespondsAsync(AgentHealthHookTimeout).ConfigureAwait(false) : null));
 
         // A link going up or down, or a listener result, reaches the tray at
         // once instead of on its next poll; it reads the rest with getState.
@@ -678,6 +690,7 @@ internal sealed class KvmWorker(
             // deadline (3054): the host stops and the launcher starts the
             // agent again, instead of running on with no capture (#36).
             engine.Start(router.SelfId);
+            hookEngine = engine;
             captureDrain = Task.Run(
                 () => DrainCapturedAsync(engine, stoppingToken),
                 CancellationToken.None);

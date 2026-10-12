@@ -145,4 +145,23 @@ public sealed class InputEngineHookStartTests
         engine.Dispose();
         await Should.ThrowAsync<ObjectDisposedException>(engine.ReinstallHooksAsync());
     }
+
+    [Fact]
+    public async Task HookThreadRespondsAsync_IsNullUntilStarted_ThenFollowsTheHookThread()
+    {
+        // The agent's liveness answer (#15): null is "capture is off", not a miss.
+        var timeout = TimeSpan.FromSeconds(5);
+        using var engine = new InputEngine();
+        (await engine.HookThreadRespondsAsync(timeout)).ShouldBeNull();
+
+        Should.Throw<InvalidOperationException>(() =>
+            engine.Start(Self, timeout, () => throw new InvalidOperationException("fake install failure")));
+        (await engine.HookThreadRespondsAsync(timeout)).ShouldBeNull();
+
+        engine.Start(Self, timeout, installHooks: () => { });
+        (await engine.HookThreadRespondsAsync(timeout)).ShouldBe(true);
+
+        engine.Dispose();
+        (await engine.HookThreadRespondsAsync(timeout)).ShouldBe(false);
+    }
 }

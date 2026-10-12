@@ -4,6 +4,7 @@ using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Hosting.WindowsServices;
 using Microsoft.Extensions.Logging;
 using OtakKvm.Core;
+using OtakKvm.Ipc;
 using OtakKvm.Service;
 using OtakKvm.Service.SessionAgent;
 using Serilog;
@@ -86,7 +87,14 @@ static async Task RunLauncherAsync(string[] args)
     await UseDiagnosticsLoggingAsync(builder);
     SecureDataDirectory();
     builder.Services.AddSingleton<ISessionAgentHost, WtsSessionAgentHost>();
-    builder.Services.AddHostedService<SessionAgentLauncher>();
+    builder.Services.AddHostedService(services => new SessionAgentLauncher(
+        services.GetRequiredService<ISessionAgentHost>(),
+        services.GetRequiredService<ILogger<SessionAgentLauncher>>(),
+        new AgentRestartPolicy())
+    {
+        Probe = AgentLivenessProbe.QueryAsync,
+        StatusChanged = status => LauncherStatusFile.Write(LauncherStatusFile.DefaultPath, status),
+    });
     await builder.Build().RunAsync();
 }
 

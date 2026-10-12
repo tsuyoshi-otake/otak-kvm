@@ -7,19 +7,22 @@ namespace OtakKvm.App.ViewModels;
 /// <summary>Colour of the tray icon.</summary>
 internal enum TrayState
 {
-    /// <summary>Not checked yet (grey).</summary>
+    /// <summary>Not checked yet, or no console session for the agent (grey).</summary>
     Disconnected,
 
-    /// <summary>The Service answers but no peer can receive input (amber).</summary>
+    /// <summary>
+    /// The Service answers but no peer can receive input, or the Service or
+    /// its agent is starting or restarting (amber).
+    /// </summary>
     Connecting,
 
     /// <summary>At least one peer's link is up (green).</summary>
     Connected,
 
     /// <summary>
-    /// The Service does not answer, a configured link has been down for
-    /// <see cref="TrayStatus.LinkGracePeriod"/> or longer, or a listener did
-    /// not start (red).
+    /// The Service is stopped or does not answer, its agent keeps failing, a
+    /// configured link has been down for <see cref="TrayStatus.LinkGracePeriod"/>
+    /// or longer, or a listener did not start (red).
     /// </summary>
     Error,
 }

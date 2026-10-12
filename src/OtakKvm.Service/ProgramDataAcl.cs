@@ -15,7 +15,9 @@ namespace OtakKvm.Service;
 /// account running the process, for a console run during development) have
 /// full control, nobody else has access. Existing children inherit it.</para>
 /// <para><c>logs</c> also lets Users read: the App's log viewer reads the
-/// files directly, and log templates never contain secrets.</para>
+/// files directly, the tray reads the launcher's status file
+/// (<c>launcher-status.json</c>) while the pipe is down, and neither log
+/// templates nor that file contain secrets.</para>
 /// <para>A user who created a file or folder before the root was hardened
 /// still owns it, and an owner can always rewrite its DACL, so such entries
 /// (and any link) are moved aside (<c>*.untrusted</c>) instead of being

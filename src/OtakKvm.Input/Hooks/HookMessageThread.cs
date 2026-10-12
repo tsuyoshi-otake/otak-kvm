@@ -113,6 +113,25 @@ public sealed class HookMessageThread : IDisposable
         return done.Task;
     }
 
+    /// <summary>
+    /// Whether the pump thread runs a no-op within <paramref name="timeout"/>
+    /// (the agent's liveness answer, #15): <see langword="false"/> while it is
+    /// stuck in a callback or once it stopped pumping. Never throws and never
+    /// waits longer than <paramref name="timeout"/>.
+    /// </summary>
+    public async Task<bool> RespondsAsync(TimeSpan timeout)
+    {
+        try
+        {
+            await InvokeAsync(static () => { }).WaitAsync(timeout).ConfigureAwait(false);
+            return true;
+        }
+        catch (Exception ex) when (ex is TimeoutException or ObjectDisposedException or Win32Exception)
+        {
+            return false;
+        }
+    }
+
     private void Run()
     {
         try

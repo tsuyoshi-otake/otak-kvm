@@ -276,6 +276,15 @@ public sealed class InputEngine : IDisposable
     }
 
     /// <summary>
+    /// Whether the hook thread answers within <paramref name="timeout"/>
+    /// (the agent's liveness answer, #15; see
+    /// <see cref="HookMessageThread.RespondsAsync"/>). <see langword="null"/>
+    /// means input capture has not started.
+    /// </summary>
+    public async Task<bool?> HookThreadRespondsAsync(TimeSpan timeout) =>
+        _pump is { } pump ? await pump.RespondsAsync(timeout).ConfigureAwait(false) : null;
+
+    /// <summary>
     /// Replay a remote <see cref="InputEvent"/> on the local machine via
     /// <c>SendInput</c>. Safe to call while capture is active; the OS marks
     /// injected events with <c>LLMHF_INJECTED</c> so the hook can filter

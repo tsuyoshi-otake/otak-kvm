@@ -217,9 +217,17 @@ internal sealed class TrayHost : IDisposable
                 return;
             }
 
-            SetStatusText(ex is ServiceUnavailableException
-                ? TrayStatus.ServiceDownTooltip
-                : TrayStatus.NoResponseTooltip);
+            // No pipe: say whether the Service is stopped, or the agent is
+            // restarting or waiting for a console session (#15). A pipe that
+            // accepted but did not answer is a hung agent the launcher will
+            // restart; it stays "no response".
+            var outage = ex is ServiceUnavailableException
+                ? ServiceOutageStatus.For(
+                    ServiceControlQuery.Query(),
+                    LauncherStatusFile.TryRead(LauncherStatusFile.DefaultPath),
+                    DateTimeOffset.UtcNow)
+                : new TrayOutage(TrayState.Error, TrayStatus.NoResponseTooltip);
+            SetStatusText(outage.Tooltip);
             if (!_pollFailing
                 && ex is not (ServiceUnavailableException or TimeoutException or IOException))
             {
@@ -233,7 +241,7 @@ internal sealed class TrayHost : IDisposable
             _lastPeers = null;
             _lastProblems = null;
             _pollFailing = true;
-            UpdateTrayState(TrayState.Error);
+            UpdateTrayState(outage.State);
         }
         finally
         {
