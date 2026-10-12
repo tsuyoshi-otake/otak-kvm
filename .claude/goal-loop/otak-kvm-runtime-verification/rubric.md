@@ -4,7 +4,7 @@ Workdir: C:\Codes\tsuyoshi-otake\otak-kvm
 Rules for the grader:
 - NEVER open, read, cat, grep or print `src/OtakKvm.Service/appsettings.Development.json` (it holds a secret). Exclude it from every search (`--exclude=appsettings.Development.json`).
 - Build and test through TKW: `"$LOCALAPPDATA/Programs/TKW/tkw.exe" run --caller claude --mode auto --format text --timeout-ms <ms> -- "C:/Program Files/dotnet/dotnet.exe" <args>` (Git Bash). Test output is Japanese: 成功! = passed run, 失敗 = failed, 合格 = passed count.
-- Java: `C:/Program Files/Microsoft/jdk-11.0.31.11-hotspot/bin/java.exe`; TLC jar: `C:/Users/developer/tmp/tkw-preview13-20261001/tla2tools.jar`. Use a `-metadir` under the scratchpad or `C:/Users/developer/tmp/` and delete it afterwards with pwsh `[System.IO.Directory]::Delete($p,$true)` (`rm -rf` is blocked). TLC exit codes: 0 = no error, 12 = safety violation, 13 = liveness violation.
+- Java: `C:/Program Files/Microsoft/jdk-11.0.31.11-hotspot/bin/java.exe`; TLC jar: `~/tmp/tkw-preview13-20261001/tla2tools.jar`. Use a `-metadir` under the scratchpad or `~/tmp/` and delete it afterwards with pwsh `[System.IO.Directory]::Delete($p,$true)` (`rm -rf` is blocked). TLC exit codes: 0 = no error, 12 = safety violation, 13 = liveness violation.
 - Do not edit any file in the Workdir.
 
 ## Criteria

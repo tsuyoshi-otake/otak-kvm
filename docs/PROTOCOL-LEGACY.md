@@ -1,7 +1,7 @@
 # Mouse Without Borders (Legacy) Protocol
 
 > Status: v0.1 (2026-04-18) — derived from Microsoft Mouse Without Borders
-> source (`C:\Users\developer\tmp\mwb-src\src\modules\MouseWithoutBorders\App\`,
+> source (`%USERPROFILE%\tmp\mwb-src\src\modules\MouseWithoutBorders\App\`,
 > MIT, © Microsoft Corporation). This document is the **canonical reference**
 > for implementing `OtakKvm.Transport.Legacy`. Cite it, don't re-derive.
 
@@ -24,7 +24,7 @@ This document covers:
 - Minimum viable packet set for a first interop test
 
 Source line numbers refer to the shallow clone at
-`C:\Users\developer\tmp\mwb-src\src\modules\MouseWithoutBorders\App\`.
+`%USERPROFILE%\tmp\mwb-src\src\modules\MouseWithoutBorders\App\`.
 
 ---
 

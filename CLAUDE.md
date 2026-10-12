@@ -152,7 +152,7 @@ context menu. When the user wants a specific page, call
 MWB (MIT licensed) is the primary reference for the Legacy transport and
 for input hook / tray UX behaviour. Expect to consult it often.
 
-- Shallow clone lives at `C:\Users\developer\tmp\mwb-src` (outside this repo).
+- Shallow clone lives at `%USERPROFILE%\tmp\mwb-src` (outside this repo).
 - Key files: `App/Core/DATA.cs` (packet struct), `App/Core/PackageType.cs`
   (57 packet types), `App/Core/Encryption.cs` (AES-CBC + magic number),
   `App/Class/SocketStuff.cs` (connect/reconnect loop), `App/Class/InputHook.cs`

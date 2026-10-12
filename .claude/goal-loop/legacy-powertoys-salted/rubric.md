@@ -1,7 +1,7 @@
 # Goal: otak-kvm Legacy transport interoperates with Garage MWB 2.2.1, PowerToys MWB <=0.100 (fixed salt/IV) and PowerToys MWB >=0.101 (per-connection salt+IV header, PBKDF2-SHA512 100,000) at the same time
 Workdir: C:\Codes\tsuyoshi-otake\otak-kvm
 
-Reference for PowerToys 0.101 behaviour (MIT, read-only): C:\Users\developer\tmp\pt-mwb-0.101.2362\App\Core\Encryption.cs (GetEncryptedStream / GetDecryptedStream / Get24BitHash), App\Core\Common.cs (SendOrReceiveARandomDataBlockPerInitialIV), App\Core\Clipboard.cs (ShakeHand).
+Reference for PowerToys 0.101 behaviour (MIT, read-only): %USERPROFILE%\tmp\pt-mwb-0.101.2362\App\Core\Encryption.cs (GetEncryptedStream / GetDecryptedStream / Get24BitHash), App\Core\Common.cs (SendOrReceiveARandomDataBlockPerInitialIV), App\Core\Clipboard.cs (ShakeHand).
 Use "C:/Program Files/dotnet/dotnet.exe". Never print security codes or the file src/OtakKvm.Service/appsettings.Development.json.
 
 ## Criteria

@@ -4,7 +4,7 @@ Workdir: C:\Codes\tsuyoshi-otake\otak-kvm
 Rules for the grader:
 - NEVER open, read, cat, grep or print `src/OtakKvm.Service/appsettings.Development.json` (it holds a secret). Exclude it from every search.
 - Build and test through TKW: `"$LOCALAPPDATA/Programs/TKW/tkw.exe" run --caller claude --mode auto --format text --timeout-ms <ms> -- "C:/Program Files/dotnet/dotnet.exe" <args>` (Git Bash). Test output is Japanese: 成功! = passed run, 失敗 = failed, 合格 = passed count.
-- Screenshot harness: `C:/Users/developer/tmp/otak-kvm-uishot` (outside the repo). Build it with TKW `dotnet build` in that folder, then run `bin/Debug/net10.0-windows10.0.19041.0/UiShot.exe <outdir> offline all` and `... <outdir> online all` (each ≤ 120 s, use `timeout 150`). "offline" = no Service, "online" = a fake IPC server with fictitious data. It writes `<mode>-<Page>.png` (+ `-full.png` for scrolled pages). Use an `<outdir>` under the scratchpad and delete it afterwards. Look at the PNGs with the Read tool. Do not run the harness while a real Service is running (`tasklist | grep -i OtakKvm.Service` must be empty).
+- Screenshot harness: `~/tmp/otak-kvm-uishot` (outside the repo). Build it with TKW `dotnet build` in that folder, then run `bin/Debug/net10.0-windows10.0.19041.0/UiShot.exe <outdir> offline all` and `... <outdir> online all` (each ≤ 120 s, use `timeout 150`). "offline" = no Service, "online" = a fake IPC server with fictitious data. It writes `<mode>-<Page>.png` (+ `-full.png` for scrolled pages). Use an `<outdir>` under the scratchpad and delete it afterwards. Look at the PNGs with the Read tool. Do not run the harness while a real Service is running (`tasklist | grep -i OtakKvm.Service` must be empty).
 - Do not edit any file in the Workdir.
 
 ## Criteria
