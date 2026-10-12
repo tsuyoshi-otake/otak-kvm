@@ -16,6 +16,23 @@ public sealed class NdjsonRpcHardeningTests
 
     private static string UniquePipeName() => $"otak-kvm-test-{Guid.NewGuid():N}";
 
+    /// <summary>
+    /// A bare server end for tests that talk to the client directly. It uses
+    /// the Service's own security so the owner is named explicitly: without
+    /// it, an elevated administrator (the CI runner) creates pipes owned by
+    /// BUILTIN\Administrators, which the client refuses.
+    /// </summary>
+    private static NamedPipeServerStream RawServerPipe(string pipeName) =>
+        NamedPipeServerStreamAcl.Create(
+            pipeName,
+            PipeDirection.InOut,
+            maxNumberOfServerInstances: 1,
+            PipeTransmissionMode.Byte,
+            PipeOptions.Asynchronous,
+            inBufferSize: 0,
+            outBufferSize: 0,
+            PipeAccess.CreateServerSecurity());
+
     [Fact]
     public async Task MalformedRequestLine_GetsParseError_AndTheConnectionStaysUsable()
     {
@@ -179,8 +196,7 @@ public sealed class NdjsonRpcHardeningTests
     public async Task ClientDispose_AfterTheServerWentAway_DoesNotThrow()
     {
         var pipeName = UniquePipeName();
-        var serverPipe = new NamedPipeServerStream(
-            pipeName, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
+        var serverPipe = RawServerPipe(pipeName);
         var accept = serverPipe.WaitForConnectionAsync();
         var client = await NdjsonRpcClient.ConnectAsync(pipeName, TimeSpan.FromSeconds(5));
         await accept.WaitAsync(Deadline);
@@ -197,8 +213,7 @@ public sealed class NdjsonRpcHardeningTests
     public async Task Client_SkipsAMalformedLine_AndKeepsReading()
     {
         var pipeName = UniquePipeName();
-        await using var serverPipe = new NamedPipeServerStream(
-            pipeName, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
+        await using var serverPipe = RawServerPipe(pipeName);
         var accept = serverPipe.WaitForConnectionAsync();
         await using var client = await NdjsonRpcClient.ConnectAsync(pipeName, TimeSpan.FromSeconds(5));
         await accept.WaitAsync(Deadline);
