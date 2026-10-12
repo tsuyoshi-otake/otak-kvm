@@ -608,6 +608,11 @@ internal sealed class KvmWorker(
         var ownership = new OtakKvm.Input.State.CursorOwnership(router.SelfId);
         var easyMouse = new OtakKvm.Input.State.EasyMouseState(
             engine.Modifiers, opts.EasyMouseMode);
+        // A window of its own thread hides the cursor: ShowCursor only acts
+        // on a thread whose window is under the cursor (#21).
+        using var cursorCloak = opts.HideCursorWhenRemote
+            ? OtakKvm.Input.Switching.CursorCloak.TryStart(logger)
+            : null;
         var switcher = new OtakKvm.Input.Switching.MachineSwitcher(
             ownership,
             () => matrixStore.Current,
@@ -618,7 +623,8 @@ internal sealed class KvmWorker(
             easyMouse: easyMouse,
             isReachable: router.HasPeer,
             // No switch during a drag (#37).
-            isButtonHeld: engine.IsMouseButtonHeldOn);
+            isButtonHeld: engine.IsMouseButtonHeldOn,
+            setCursorHidden: cursorCloak is { } cloak ? cloak.SetHidden : null);
         switcher.HideCursorWhenRemote = opts.HideCursorWhenRemote;
         engine.AttachSwitcher(switcher);
         engine.AttachOwnership(ownership);

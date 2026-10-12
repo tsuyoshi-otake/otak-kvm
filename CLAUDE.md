@@ -183,7 +183,9 @@ something already exists:
   `State/MonitorLayout.cs` (per-monitor edges and the park point, #37),
   `Switching/MachineSwitcher.cs` (also refuses an edge push during a
   drag), `State/CursorOwnership.cs`; `OtakKvm.Service/app.manifest`
-  makes the agent PerMonitorV2 DPI aware, and 3055 logs what it got
+  makes the agent PerMonitorV2 DPI aware, and 3055 logs what it got;
+  `Switching/CursorCloak.cs` hides the local cursor while another machine
+  has the input (a window under the cursor; `ShowCursor` cannot, #21)
 - Hotkeys: `OtakKvm.Input/Hotkeys/HotkeyProcessor.cs` (11 hardcoded
   combos; `HotkeysView` is currently read-only reference)
 - MWB clipboard / file transfer: `OtakKvm.Transport.Legacy/Clipboard/`

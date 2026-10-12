@@ -220,6 +220,12 @@ public static class KvmLogEvents
     /// <summary>Information when the agent is PerMonitorV2 DPI aware, Warning otherwise (the hook reports physical points while GetSystemMetrics and SetCursorPos are scaled for the process, so at display scaling other than 100% the edges and the parked cursor are off, #37), Warning with the exception when the geometry could not be read. Logged once when input capture starts. DpiAwareness (PerMonitorV2 | PerMonitor | System | UnawareGdiScaled | Unaware | Invalid), MonitorCount, VirtualLeft, VirtualTop, VirtualWidth, VirtualHeight, PrimaryWidth, PrimaryHeight.</summary>
     public static readonly EventId ScreenGeometry = new(3055, nameof(ScreenGeometry));
 
+    /// <summary>Warning. The window that hides the local cursor while another machine has the input (HideCursorWhenRemote) could not be created, so the cursor stays visible then; switching works as before (#21). Exception.</summary>
+    public static readonly EventId CursorHideUnavailable = new(3056, nameof(CursorHideUnavailable));
+
+    /// <summary>Warning. A request to hide or show the local cursor could not be applied, so the cursor stays as it was until the next request; the agent stopping always shows it (#21). Request (Hide | Show), Step (CursorPosition | SetWindowPos | WindowThread), Win32Error (0 for WindowThread); Exception for WindowThread.</summary>
+    public static readonly EventId CursorHideFailed = new(3057, nameof(CursorHideFailed));
+
     // ---- 4xxx: matrix ------------------------------------------------------
 
     /// <summary>Debug for Ignored and AlreadyPresent, Information for placements, Warning for NoRoom. A peer was placed in (or found in) the matrix. PeerId, Name, Placement (PeerPlacementKind name), SlotX, SlotY (-1 when not placed), Replaced (previous occupant, 0x00000000 when none; for MovedToSameName the disconnected session whose slot it took).</summary>

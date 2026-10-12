@@ -113,8 +113,9 @@ public sealed class MachineSwitcher
     /// </param>
     /// <param name="setCursorHidden">
     /// Applies local cursor visibility (true = hide); invoked only when the
-    /// visibility derived from ownership changes. Defaults to
-    /// <see cref="CursorParker"/>.
+    /// visibility derived from ownership changes, on whichever thread made
+    /// the switch. The agent passes <see cref="CursorCloak.SetHidden"/>.
+    /// Null = the cursor is never hidden.
     /// </param>
     /// <param name="monitors">
     /// Where the monitors are, for the park point and the landing spot;
@@ -148,17 +149,7 @@ public sealed class MachineSwitcher
         _screenProvider = screenProvider ?? ScreenConfiguration.Snapshot;
         _monitors = monitors ?? Win32MonitorLayout.Instance;
         _isButtonHeld = isButtonHeld;
-        _setCursorHidden = setCursorHidden ?? (hidden =>
-        {
-            if (hidden)
-            {
-                CursorParker.HideCursor();
-            }
-            else
-            {
-                CursorParker.ShowCursor();
-            }
-        });
+        _setCursorHidden = setCursorHidden ?? (static _ => { });
         _logger = logger ?? NullLogger.Instance;
         _refusalGate = new LogRateLimiter<(MachineId, SwitchRefusalReason)>(PacketRouter.DefaultLogWindow, timeProvider);
         EasyMouse = easyMouse;
@@ -202,7 +193,8 @@ public sealed class MachineSwitcher
 
     /// <summary>
     /// MWB "Hide mouse at screen edge" — when true, the local cursor is
-    /// hidden while a remote machine owns input and restored on return.
+    /// hidden while a remote machine owns input and restored on return
+    /// (through <c>setCursorHidden</c>).
     /// </summary>
     public bool HideCursorWhenRemote { get; set; }
 
@@ -657,43 +649,14 @@ public sealed class MachineSwitcher
 }
 
 /// <summary>
-/// Wraps <c>SetCursorPos</c> + <c>ShowCursor</c> for production callers —
-/// separate from <see cref="MachineSwitcher"/> so unit tests don't drag
-/// the Win32 interop in.
+/// Wraps <c>SetCursorPos</c> for production callers — separate from
+/// <see cref="MachineSwitcher"/> so unit tests don't drag the Win32 interop
+/// in. Hiding the cursor is <see cref="CursorCloak"/>'s job (#21).
 /// </summary>
 public static class CursorParker
 {
-    private static int _hideDepth;
-
     public static void SetCursorPosPx(int x, int y)
     {
         NativeMethods.SetCursorPos(x, y);
-    }
-
-    /// <summary>
-    /// Hide the cursor (refcounted internally, matching Win32's
-    /// <c>ShowCursor</c> behaviour). Call <see cref="ShowCursor"/> to
-    /// pair. MWB hides the cursor while a remote machine owns input so
-    /// the user's own display doesn't show a stale arrow.
-    /// </summary>
-    public static void HideCursor()
-    {
-        if (Interlocked.Increment(ref _hideDepth) == 1)
-        {
-            NativeMethods.ShowCursor(false);
-        }
-    }
-
-    public static void ShowCursor()
-    {
-        if (Interlocked.Decrement(ref _hideDepth) == 0)
-        {
-            NativeMethods.ShowCursor(true);
-        }
-
-        if (_hideDepth < 0)
-        {
-            Interlocked.Exchange(ref _hideDepth, 0);
-        }
     }
 }

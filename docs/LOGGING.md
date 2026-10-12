@@ -264,6 +264,8 @@ The Exception property, when listed, is the top-level `Exception` string.
 | 3053 | InputHookResumed | Information | The hooks saw input again after the 3052 reinstalls; the outage is over. | Reinstalls, SinceReinstallMs |
 | 3054 | InputHooksStartFailed | Critical | Installing the hooks threw or did not finish within the deadline (5 s). Input capture did not start; the agent stops and the launcher starts it again. | TimeoutMs, Exception |
 | 3055 | ScreenGeometry | Information when PerMonitorV2, Warning otherwise or when the geometry could not be read | Logged once when input capture starts. The agent's manifest declares PerMonitorV2: the hook's points, GetSystemMetrics and SetCursorPos are then all physical pixels. Any other awareness means they disagree at display scaling other than 100%, and edges and the parked cursor are off. | DpiAwareness (PerMonitorV2 / PerMonitor / System / UnawareGdiScaled / Unaware / Invalid), MonitorCount, VirtualLeft, VirtualTop, VirtualWidth, VirtualHeight, PrimaryWidth, PrimaryHeight; Exception when not read |
+| 3056 | CursorHideUnavailable | Warning | Logged at start when `HideCursorWhenRemote` is on but the window that hides the local cursor could not be created (or not within 5 s). The cursor then stays visible while another machine has the input; switching works as before. | Exception |
+| 3057 | CursorHideFailed | Warning | A request to hide or show the local cursor could not be applied, so the cursor stays as it was until the next request. CursorPosition: the cursor position could not be read. SetWindowPos: the window could not be shown or hidden. WindowThread: the window's thread no longer runs. The agent stopping always shows the cursor, because its window goes with it. | Request (Hide / Show), Step (CursorPosition / SetWindowPos / WindowThread), Win32Error (0 for WindowThread), Exception (WindowThread only) |
 
 ### 4xxx matrix
 
@@ -397,6 +399,7 @@ script for a full day.)
 | Symptom | Look at |
 |---|---|
 | Cursor stuck on a remote machine | 3004 timeline, then 1003 / 1021 / 1022 of that machine, then 3020 (did control return?) |
+| The local cursor stays visible while another machine has the input, or stays hidden after control returned | `HideCursorWhenRemote` (off: it is never hidden), 3056 (the window that hides it was not created), 3057 Request / Step (a hide or show failed); a topmost window opened later over the parked cursor shows it too |
 | Edge crossing and hotkeys stop working while the service runs | 3052 (the hooks went silent and were reinstalled; 3053 when they work again), 3051 (callbacks ran long, the usual reason Windows removes a hook), 3050 (callbacks threw), 3054 (the hooks never started) |
 | Switching does nothing | 3002 Reason: NoLiveSession (session is down), EasyMouseBlocked, NoNeighbour (no machine on that edge), NoLiveNeighbour (machines beyond the edge, none connected; Target is the nearest), NoMatrixSlot, MouseButtonHeld (a button is held, or its release was never seen: one click clears it); 3055 (DPI awareness other than PerMonitorV2 shifts the edges under display scaling) |
 | Input arrives twice on a remote machine | 9004 and the two 1001 lines (Direction, Endpoint) |
