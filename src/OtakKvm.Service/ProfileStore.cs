@@ -1,15 +1,24 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using OtakKvm.Transport.Legacy.Crypto;
 
 namespace OtakKvm.Service;
 
 /// <summary>
-/// Named-profile store. Each profile is one <see cref="OtakKvmOptions"/>
-/// persisted as JSON under <c>%ProgramData%\otak-kvm\profiles\</c>. A tiny
-/// marker file identifies the currently active profile so the Service can
-/// load it on startup.
+/// Named-profile store. Each profile holds the <see cref="OtakKvmOptions"/>
+/// members the App edits (the members of <c>ProfileBody</c>), persisted as
+/// JSON under <c>%ProgramData%\otak-kvm\profiles\</c>. A tiny marker file
+/// identifies the currently active profile so the Service can load it on
+/// startup.
 /// </summary>
 /// <remarks>
+/// <para>
+/// Only the App's members are stored. A profile used to hold every option
+/// with its default, so saving one in the App silently replaced settings the
+/// App never shows (<c>SameSubnetOnly</c>, <c>Diagnostics</c>, ...) that came
+/// from appsettings. Older full files still load; their extra members are
+/// ignored.
+/// </para>
 /// <para>
 /// Profile switches do not hot-reload the Service. The UI writes a new
 /// active profile and asks the user (or future code) to restart the Service.
@@ -70,18 +79,42 @@ public sealed class ProfileStore
             return null;
         }
 
-        using var stream = File.OpenRead(path);
-        return JsonSerializer.Deserialize<OtakKvmOptions>(stream, SerializerOptions);
+        return ReadDocument(path)?.ToOptions();
     }
 
-    /// <summary>Write profile <paramref name="name"/> (replacing if present).</summary>
+    /// <summary>
+    /// Profile <paramref name="name"/> as a configuration source
+    /// (<c>{"OtakKvm": {...}}</c>) holding only the stored members, or null
+    /// when it does not exist.
+    /// </summary>
+    public string? LoadAsConfigurationJson(string name)
+    {
+        ValidateName(name);
+        var path = ProfilePath(name);
+        if (!File.Exists(path))
+        {
+            return null;
+        }
+
+        var document = ReadDocument(path) ?? new ProfileDocument();
+        return "{\"" + OtakKvmOptions.SectionName + "\":"
+            + JsonSerializer.Serialize(document, SerializerOptions) + "}";
+    }
+
+    /// <summary>
+    /// Write profile <paramref name="name"/> (replacing if present). The file
+    /// is written next to the old one and moved over it, so a crash never
+    /// leaves a half-written profile.
+    /// </summary>
     public void Save(string name, OtakKvmOptions options)
     {
         ValidateName(name);
         ArgumentNullException.ThrowIfNull(options);
         var path = ProfilePath(name);
-        var json = JsonSerializer.Serialize(options, SerializerOptions);
-        File.WriteAllText(path, json);
+        var json = JsonSerializer.Serialize(ProfileDocument.From(options), SerializerOptions);
+        var temp = path + ".tmp";
+        File.WriteAllText(temp, json);
+        File.Move(temp, path, overwrite: true);
     }
 
     /// <summary>Delete profile. Returns false if the file didn't exist.</summary>
@@ -160,6 +193,12 @@ public sealed class ProfileStore
     private string ProfilePath(string name) =>
         Path.Combine(ProfilesDirectory, name + ".json");
 
+    private static ProfileDocument? ReadDocument(string path)
+    {
+        using var stream = File.OpenRead(path);
+        return JsonSerializer.Deserialize<ProfileDocument>(stream, SerializerOptions);
+    }
+
     private static void ValidateName(string name)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(name);
@@ -186,5 +225,53 @@ public sealed class ProfileStore
     private sealed class ActiveMarker
     {
         public string? Name { get; set; }
+    }
+
+    /// <summary>The stored members: exactly what <c>ProfileBody</c> carries.</summary>
+    private sealed class ProfileDocument
+    {
+        public string? LegacySecurityCode { get; set; }
+
+        public MwbCompat LegacyCompat { get; set; } = MwbCompat.Garage;
+
+        public int LegacyListenPort { get; set; } = 15101;
+
+        public int NativeListenPort { get; set; } = 15201;
+
+        public bool CaptureInput { get; set; }
+
+        public bool AdvertiseMdns { get; set; } = true;
+
+        public string? SelfNameOverride { get; set; }
+
+        public List<LegacyOutboundPeer> OutboundLegacyPeers { get; set; } = [];
+
+        public Dictionary<string, string> IpMappings { get; set; } = [];
+
+        public static ProfileDocument From(OtakKvmOptions o) => new()
+        {
+            LegacySecurityCode = o.LegacySecurityCode,
+            LegacyCompat = o.LegacyCompat,
+            LegacyListenPort = o.LegacyListenPort,
+            NativeListenPort = o.NativeListenPort,
+            CaptureInput = o.CaptureInput,
+            AdvertiseMdns = o.AdvertiseMdns,
+            SelfNameOverride = o.SelfNameOverride,
+            OutboundLegacyPeers = [.. o.OutboundLegacyPeers],
+            IpMappings = new Dictionary<string, string>(o.IpMappings),
+        };
+
+        public OtakKvmOptions ToOptions() => new()
+        {
+            LegacySecurityCode = LegacySecurityCode,
+            LegacyCompat = LegacyCompat,
+            LegacyListenPort = LegacyListenPort,
+            NativeListenPort = NativeListenPort,
+            CaptureInput = CaptureInput,
+            AdvertiseMdns = AdvertiseMdns,
+            SelfNameOverride = SelfNameOverride,
+            OutboundLegacyPeers = [.. OutboundLegacyPeers],
+            IpMappings = new Dictionary<string, string>(IpMappings),
+        };
     }
 }

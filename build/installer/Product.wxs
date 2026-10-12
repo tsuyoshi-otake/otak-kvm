@@ -1,0 +1,119 @@
+<!--
+  otak-kvm MSI (WiX v5).
+
+  Installs per machine under Program Files\otak-kvm:
+    Service\  OtakKvm.Service.exe, registered as the Windows Service
+              "otak-kvm" (LocalSystem, automatic start, restart on failure)
+              with an inbound firewall exception for that executable only.
+    App\      otak-kvm.exe, the tray app, with a Start menu shortcut.
+
+  Built by build-msi.ps1, which publishes both projects into
+  $(PayloadDir)\service and $(PayloadDir)\app first. Both are
+  framework-dependent: the machine needs the .NET 10 Desktop Runtime.
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:fw="http://wixtoolset.org/schemas/v4/wxs/firewall"
+     xmlns:util="http://wixtoolset.org/schemas/v4/wxs/util">
+
+  <Package Name="otak-kvm"
+           Manufacturer="otak-kvm"
+           Version="$(ProductVersion)"
+           UpgradeCode="e816845f-8545-4d51-9d32-bf52fbe8e914"
+           Codepage="65001"
+           Scope="perMachine"
+           Compressed="yes">
+
+    <MajorUpgrade AllowSameVersionUpgrades="yes" DowngradeErrorMessage="新しいバージョンの otak-kvm が既にインストールされています。" />
+    <MediaTemplate EmbedCab="yes" />
+
+    <Icon Id="AppIcon" SourceFile="$(AppIcon)" />
+    <Property Id="ARPPRODUCTICON" Value="AppIcon" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="otak-kvm">
+        <Directory Id="ServiceFolder" Name="Service" />
+        <Directory Id="AppFolder" Name="App" />
+      </Directory>
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder" />
+
+    <!-- %ProgramData%\otak-kvm holds the MWB codes and pinned peer keys:
+         SYSTEM and Administrators only, logs readable by Users (the App's
+         log viewer). The Service applies the same rules at every start
+         (ProgramDataAcl); this covers the window before its first start. -->
+    <StandardDirectory Id="CommonAppDataFolder">
+      <Directory Id="DataFolder" Name="otak-kvm">
+        <Directory Id="DataLogsFolder" Name="logs" />
+      </Directory>
+    </StandardDirectory>
+
+    <Feature Id="Main" Title="otak-kvm">
+      <ComponentGroupRef Id="ServiceFiles" />
+      <ComponentGroupRef Id="AppFiles" />
+      <ComponentGroupRef Id="DataFolders" />
+    </Feature>
+  </Package>
+
+  <Fragment>
+    <ComponentGroup Id="ServiceFiles" Directory="ServiceFolder">
+      <Component Id="ServiceExe" Bitness="always64">
+        <File Id="ServiceExeFile" Source="$(PayloadDir)\service\OtakKvm.Service.exe" KeyPath="yes">
+          <!-- Inbound for this program only: MWB TCP 15100/15101, QUIC UDP 15201, mDNS UDP 5353. -->
+          <fw:FirewallException Id="ServiceFirewall" Name="otak-kvm Service" Scope="any" />
+        </File>
+
+        <ServiceInstall Id="ServiceInstall"
+                        Name="otak-kvm"
+                        DisplayName="otak-kvm KVM"
+                        Description="Software KVM with Mouse Without Borders interop."
+                        Type="ownProcess"
+                        Start="auto"
+                        Account="LocalSystem"
+                        ErrorControl="normal">
+          <util:ServiceConfig FirstFailureActionType="restart"
+                              SecondFailureActionType="restart"
+                              ThirdFailureActionType="restart"
+                              RestartServiceDelayInSeconds="5"
+                              ResetPeriodInDays="1" />
+        </ServiceInstall>
+        <ServiceControl Id="ServiceControl" Name="otak-kvm" Start="install" Stop="both" Remove="uninstall" Wait="yes" />
+      </Component>
+
+      <Files Include="$(PayloadDir)\service\**">
+        <Exclude Files="$(PayloadDir)\service\OtakKvm.Service.exe" />
+        <!-- Developer-only settings, may hold a security code: never shipped. -->
+        <Exclude Files="$(PayloadDir)\service\appsettings.Development.json" />
+      </Files>
+    </ComponentGroup>
+
+    <ComponentGroup Id="DataFolders">
+      <Component Id="DataFolderAcl" Directory="DataFolder" Bitness="always64">
+        <CreateFolder>
+          <PermissionEx Sddl="D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)" />
+        </CreateFolder>
+        <RegistryValue Root="HKLM" Key="Software\otak-kvm" Name="DataFolderAcl" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+      <Component Id="DataLogsFolderAcl" Directory="DataLogsFolder" Bitness="always64">
+        <CreateFolder>
+          <PermissionEx Sddl="D:AI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FRFX;;;BU)" />
+        </CreateFolder>
+        <RegistryValue Root="HKLM" Key="Software\otak-kvm" Name="DataLogsFolderAcl" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <ComponentGroup Id="AppFiles" Directory="AppFolder">
+      <Component Id="AppShortcut" Bitness="always64">
+        <Shortcut Id="AppStartMenuShortcut"
+                  Directory="ProgramMenuFolder"
+                  Name="otak-kvm"
+                  Description="otak-kvm の設定とトレイアイコン"
+                  Target="[AppFolder]otak-kvm.exe"
+                  WorkingDirectory="AppFolder" />
+        <RegistryValue Root="HKLM" Key="Software\otak-kvm" Name="StartMenuShortcut" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+
+      <Files Include="$(PayloadDir)\app\**" />
+    </ComponentGroup>
+  </Fragment>
+</Wix>

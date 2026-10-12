@@ -6,10 +6,10 @@
     xmlns:views="clr-namespace:OtakKvm.App.Views"
     Title="otak-kvm"
     Icon="pack://application:,,,/Assets/app.ico"
-    Width="900"
-    Height="560"
-    MinWidth="720"
-    MinHeight="480"
+    Width="1100"
+    Height="820"
+    MinWidth="960"
+    MinHeight="680"
     WindowStartupLocation="CenterScreen"
     ExtendsContentIntoTitleBar="True"
     WindowBackdropType="Mica">
@@ -26,31 +26,46 @@
             Grid.Row="1"
             IsBackButtonVisible="Collapsed"
             IsPaneToggleVisible="True"
-            PaneDisplayMode="Left">
+            PaneDisplayMode="Left"
+            AlwaysShowHeader="True"
+            HeaderVisibility="Visible">
+            <!-- Visible heading of the current page; set from the page's
+                 Title on Navigated, so it always matches the menu label. -->
+            <ui:NavigationView.Header>
+                <ui:TextBlock
+                    x:Name="PageHeader"
+                    Margin="24,16,24,4"
+                    FontTypography="Title"
+                    Text="全般" />
+            </ui:NavigationView.Header>
             <ui:NavigationView.MenuItems>
                 <ui:NavigationViewItem
                     Content="全般"
+                    NavigationCacheMode="Enabled"
                     TargetPageType="{x:Type views:GeneralView}">
                     <ui:NavigationViewItem.Icon>
                         <ui:SymbolIcon Symbol="Home24" />
                     </ui:NavigationViewItem.Icon>
                 </ui:NavigationViewItem>
                 <ui:NavigationViewItem
-                    Content="ピア"
+                    Content="ペアリング"
+                    NavigationCacheMode="Enabled"
                     TargetPageType="{x:Type views:PeersView}">
                     <ui:NavigationViewItem.Icon>
                         <ui:SymbolIcon Symbol="PeopleTeam24" />
                     </ui:NavigationViewItem.Icon>
                 </ui:NavigationViewItem>
                 <ui:NavigationViewItem
-                    Content="Matrix"
+                    Content="配置"
+                    NavigationCacheMode="Enabled"
                     TargetPageType="{x:Type views:MatrixView}">
                     <ui:NavigationViewItem.Icon>
                         <ui:SymbolIcon Symbol="Grid24" />
                     </ui:NavigationViewItem.Icon>
                 </ui:NavigationViewItem>
                 <ui:NavigationViewItem
-                    Content="プロファイル"
+                    Content="設定"
+                    NavigationCacheMode="Enabled"
                     TargetPageType="{x:Type views:ProfilesView}">
                     <ui:NavigationViewItem.Icon>
                         <ui:SymbolIcon Symbol="Settings24" />
@@ -58,6 +73,7 @@
                 </ui:NavigationViewItem>
                 <ui:NavigationViewItem
                     Content="ホットキー"
+                    NavigationCacheMode="Enabled"
                     TargetPageType="{x:Type views:HotkeysView}">
                     <ui:NavigationViewItem.Icon>
                         <ui:SymbolIcon Symbol="Keyboard24" />
@@ -65,6 +81,7 @@
                 </ui:NavigationViewItem>
                 <ui:NavigationViewItem
                     Content="ログ"
+                    NavigationCacheMode="Enabled"
                     TargetPageType="{x:Type views:LogView}">
                     <ui:NavigationViewItem.Icon>
                         <ui:SymbolIcon Symbol="DocumentText24" />
@@ -75,6 +92,7 @@
             <ui:NavigationView.FooterMenuItems>
                 <ui:NavigationViewItem
                     Content="バージョン情報"
+                    NavigationCacheMode="Enabled"
                     TargetPageType="{x:Type views:AboutView}">
                     <ui:NavigationViewItem.Icon>
                         <ui:SymbolIcon Symbol="Info24" />

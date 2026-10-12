@@ -60,6 +60,29 @@ public class NdjsonRpcTests
     }
 
     [Fact]
+    public async Task DisposingTheServerRightAfterAConnect_StillHangsUpOnThatClient()
+    {
+        // The accepted pipe's serving task used to take the server's token:
+        // a dispose before the task ran cancelled it unrun, the pipe stayed
+        // open, and the client's next call hung until its timeout instead of
+        // failing at once (found by the tray's poll tests, #16).
+        for (var i = 0; i < 20; i++)
+        {
+            var pipeName = UniquePipeName();
+            var server = new NdjsonRpcServer(pipeName);
+            server.RegisterMethod<string>("ping", (_, _) => Task.FromResult("pong"));
+            server.Start();
+            await using var client = await NdjsonRpcClient.ConnectAsync(
+                pipeName, TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+            await server.DisposeAsync();
+
+            using var patience = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+            patience.CancelAfter(TimeSpan.FromSeconds(5));
+            await Should.ThrowAsync<IOException>(client.CallAsync<string>("ping", ct: patience.Token));
+        }
+    }
+
+    [Fact]
     public async Task MethodNotFound_ThrowsRpcException()
     {
         var pipeName = UniquePipeName();

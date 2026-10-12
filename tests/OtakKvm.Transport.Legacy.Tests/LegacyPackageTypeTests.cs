@@ -10,8 +10,6 @@ public class LegacyPackageTypeTests
         yield return [LegacyPackageType.Awake];
         yield return [LegacyPackageType.Heartbeat];
         yield return [LegacyPackageType.HeartbeatEx];
-        yield return [LegacyPackageType.HeartbeatExL2];
-        yield return [LegacyPackageType.HeartbeatExL3];
         yield return [LegacyPackageType.Handshake];
         yield return [LegacyPackageType.HandshakeAck];
         yield return [LegacyPackageType.ClipboardPush];
@@ -25,6 +23,8 @@ public class LegacyPackageTypeTests
     public static IEnumerable<object[]> SmallPackageTypes()
     {
         yield return [LegacyPackageType.Hi];
+        yield return [LegacyPackageType.HeartbeatExL2];
+        yield return [LegacyPackageType.HeartbeatExL3];
         yield return [LegacyPackageType.ByeBye];
         yield return [LegacyPackageType.HideMouse];
         yield return [LegacyPackageType.Mouse];

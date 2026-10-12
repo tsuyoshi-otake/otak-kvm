@@ -10,11 +10,26 @@ namespace OtakKvm.Ipc;
 /// </summary>
 public sealed class OtakKvmServiceClient : IAsyncDisposable
 {
-    private readonly NdjsonRpcClient _rpc;
+    /// <summary>
+    /// Default upper bound for one request/response round trip. A Service
+    /// that accepted the pipe but never answers would otherwise leave the
+    /// caller (and any UI "busy" flag guarding it) waiting forever.
+    /// </summary>
+    public static readonly TimeSpan DefaultCallTimeout = TimeSpan.FromSeconds(10);
 
-    private OtakKvmServiceClient(NdjsonRpcClient rpc)
+    /// <summary>
+    /// <c>joinPeer</c> dials the remote PC and runs the pairing handshake
+    /// inside the Service, so it gets a longer bound than ordinary calls.
+    /// </summary>
+    public static readonly TimeSpan JoinCallTimeout = TimeSpan.FromSeconds(60);
+
+    private readonly NdjsonRpcClient _rpc;
+    private readonly TimeSpan _callTimeout;
+
+    private OtakKvmServiceClient(NdjsonRpcClient rpc, TimeSpan callTimeout)
     {
         _rpc = rpc;
+        _callTimeout = callTimeout;
         _rpc.NotificationReceived += OnNotificationReceived;
     }
 
@@ -25,9 +40,52 @@ public sealed class OtakKvmServiceClient : IAsyncDisposable
     /// </summary>
     public event EventHandler<HotkeyFiredEventArgs>? HotkeyFired;
 
+    /// <summary>
+    /// Raised when the service pushes clipboard text received from a peer.
+    /// The handler owns applying it to the user clipboard.
+    /// </summary>
+    public event EventHandler<ClipboardTextReceivedEventArgs>? ClipboardTextReceived;
+
+    /// <summary>
+    /// Raised when the service reports a connection status change (a link
+    /// up or down, a new reason, a listener result); read the details with
+    /// <see cref="GetStateAsync"/>.
+    /// </summary>
+    public event EventHandler? LinkChanged;
+
     private void OnNotificationReceived(object? sender, RpcNotificationEventArgs e)
     {
-        if (e.Method != "hotkeyFired" || e.Params is not { } p)
+        if (e.Method == OtakKvmIpcConstants.LinkChangedNotification)
+        {
+            try
+            {
+                LinkChanged?.Invoke(this, EventArgs.Empty);
+            }
+            catch { }
+
+            return;
+        }
+
+        if (e.Params is not { } p)
+        {
+            return;
+        }
+
+        if (e.Method == OtakKvmIpcConstants.ClipboardTextNotification)
+        {
+            try
+            {
+                if (p.TryGetProperty("text", out var textProp) && textProp.GetString() is { } text)
+                {
+                    ClipboardTextReceived?.Invoke(this, new ClipboardTextReceivedEventArgs(text));
+                }
+            }
+            catch { }
+
+            return;
+        }
+
+        if (e.Method != "hotkeyFired")
         {
             return;
         }
@@ -42,40 +100,107 @@ public sealed class OtakKvmServiceClient : IAsyncDisposable
         catch { }
     }
 
+    /// <summary>
+    /// Connect to the Service pipe.
+    /// </summary>
+    /// <param name="connectTimeout">How long to wait for the pipe; null waits until <paramref name="ct"/> fires.</param>
+    /// <param name="ct">Cancels the connect attempt.</param>
+    /// <param name="pipeName">Override for tests; defaults to <see cref="OtakKvmIpcConstants.PipeName"/>.</param>
+    /// <param name="callTimeout">
+    /// Upper bound for each later call on this client (default
+    /// <see cref="DefaultCallTimeout"/>; <see cref="Timeout.InfiniteTimeSpan"/> disables it).
+    /// A call that exceeds it throws <see cref="TimeoutException"/>. The
+    /// Service answers one request per connection at a time, so after a
+    /// timeout this client is no longer usable: dispose it and connect again.
+    /// </param>
+    /// <exception cref="ServiceUnavailableException">
+    /// The pipe did not accept a connection within <paramref name="connectTimeout"/>.
+    /// </exception>
     public static async Task<OtakKvmServiceClient> ConnectAsync(
         TimeSpan? connectTimeout = null,
         CancellationToken ct = default,
-        string? pipeName = null)
+        string? pipeName = null,
+        TimeSpan? callTimeout = null)
     {
-        var rpc = await NdjsonRpcClient.ConnectAsync(
-            pipeName ?? OtakKvmIpcConstants.PipeName, connectTimeout, ct).ConfigureAwait(false);
-        return new OtakKvmServiceClient(rpc);
+        NdjsonRpcClient rpc;
+        try
+        {
+            rpc = await NdjsonRpcClient.ConnectAsync(
+                pipeName ?? OtakKvmIpcConstants.PipeName, connectTimeout, ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException ex) when (!ct.IsCancellationRequested)
+        {
+            throw new ServiceUnavailableException(
+                "The otak-kvm service pipe did not accept a connection in time.", ex);
+        }
+
+        return new OtakKvmServiceClient(rpc, callTimeout ?? DefaultCallTimeout);
+    }
+
+    /// <summary>
+    /// One bounded round trip. Caller cancellation surfaces as
+    /// <see cref="OperationCanceledException"/>; hitting the bound surfaces
+    /// as <see cref="TimeoutException"/>.
+    /// </summary>
+    private async Task<TResult> CallAsync<TResult>(
+        string method, object? parameters, CancellationToken ct, TimeSpan? timeout = null)
+    {
+        var limit = timeout ?? _callTimeout;
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        if (limit != Timeout.InfiniteTimeSpan)
+        {
+            cts.CancelAfter(limit);
+        }
+
+        try
+        {
+            return await _rpc.CallAsync<TResult>(method, parameters, cts.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException ex) when (!ct.IsCancellationRequested)
+        {
+            throw new TimeoutException(
+                $"IPC call '{method}' did not complete within {limit.TotalSeconds:0.###} s.", ex);
+        }
+    }
+
+    /// <summary>
+    /// Send local clipboard text to every peer. Returns false when the
+    /// service refused it (clipboard sharing off, or the text is too large).
+    /// </summary>
+    public Task<bool> PublishClipboardTextAsync(string text, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(text);
+        return CallAsync<bool>(OtakKvmIpcConstants.PublishClipboardTextMethod, new { text }, ct);
     }
 
     /// <summary>Service health check. Returns "pong".</summary>
     public Task<string> PingAsync(CancellationToken ct = default) =>
-        _rpc.CallAsync<string>("ping", null, ct);
+        CallAsync<string>("ping", null, ct);
+
+    /// <summary>The session agent's liveness answer (the launcher's check, #15).</summary>
+    public Task<AgentHealthSnapshot> GetAgentHealthAsync(CancellationToken ct = default) =>
+        CallAsync<AgentHealthSnapshot>(OtakKvmIpcConstants.GetAgentHealthMethod, null, ct);
 
     /// <summary>
     /// Full service snapshot: self id/name, listener endpoints, peers.
     /// </summary>
     public Task<ServiceStatusSnapshot> GetStateAsync(CancellationToken ct = default) =>
-        _rpc.CallAsync<ServiceStatusSnapshot>("getState", null, ct);
+        CallAsync<ServiceStatusSnapshot>("getState", null, ct);
 
     /// <summary>List every paired peer in <c>peers.json</c>.</summary>
     public Task<IReadOnlyList<PairedPeerSnapshot>> ListPairedPeersAsync(CancellationToken ct = default) =>
-        _rpc.CallAsync<IReadOnlyList<PairedPeerSnapshot>>("listPairedPeers", null, ct);
+        CallAsync<IReadOnlyList<PairedPeerSnapshot>>("listPairedPeers", null, ct);
 
     /// <summary>
     /// Mint a pairing invitation. Displays the PIN in the UI so the user
     /// can read it to the joiner.
     /// </summary>
     public Task<InvitationSnapshot> BeginInviteAsync(string displayName, CancellationToken ct = default) =>
-        _rpc.CallAsync<InvitationSnapshot>("beginInvite", new { displayName }, ct);
+        CallAsync<InvitationSnapshot>("beginInvite", new { displayName }, ct);
 
     /// <summary>Cancel an outstanding invitation (PIN no longer valid).</summary>
     public Task CancelInviteAsync(string pin, CancellationToken ct = default) =>
-        _rpc.CallAsync<bool>("cancelInvite", new { pin }, ct);
+        CallAsync<bool>("cancelInvite", new { pin }, ct);
 
     /// <summary>
     /// Dial a remote otak-kvm instance, present <paramref name="pin"/>, and
@@ -84,37 +209,37 @@ public sealed class OtakKvmServiceClient : IAsyncDisposable
     public Task<JoinResult> JoinPeerAsync(
         string host, int port, string pin, string displayName,
         CancellationToken ct = default) =>
-        _rpc.CallAsync<JoinResult>("joinPeer",
-            new { host, port, pin, displayName }, ct);
+        CallAsync<JoinResult>("joinPeer",
+            new { host, port, pin, displayName }, ct, JoinCallTimeout);
 
     /// <summary>Remove a paired peer from <c>peers.json</c>.</summary>
     public Task<bool> RemovePairedPeerAsync(string fingerprintHex, CancellationToken ct = default) =>
-        _rpc.CallAsync<bool>("removePairedPeer", new { fingerprintHex }, ct);
+        CallAsync<bool>("removePairedPeer", new { fingerprintHex }, ct);
 
     // ---- Profile management ----
 
     /// <summary>List all named profiles on disk.</summary>
     public Task<IReadOnlyList<ProfileSummary>> ListProfilesAsync(CancellationToken ct = default) =>
-        _rpc.CallAsync<IReadOnlyList<ProfileSummary>>("listProfiles", null, ct);
+        CallAsync<IReadOnlyList<ProfileSummary>>("listProfiles", null, ct);
 
     /// <summary>Load a profile's full body (null if missing).</summary>
     public Task<ProfileBody?> GetProfileAsync(string name, CancellationToken ct = default) =>
-        _rpc.CallAsync<ProfileBody?>("getProfile", new { name }, ct);
+        CallAsync<ProfileBody?>("getProfile", new { name }, ct);
 
     /// <summary>Create or replace a profile.</summary>
     public Task<bool> SaveProfileAsync(string name, ProfileBody body, CancellationToken ct = default) =>
-        _rpc.CallAsync<bool>("saveProfile", new { name, body }, ct);
+        CallAsync<bool>("saveProfile", new { name, body }, ct);
 
     /// <summary>Delete a profile. Returns false if it didn't exist.</summary>
     public Task<bool> DeleteProfileAsync(string name, CancellationToken ct = default) =>
-        _rpc.CallAsync<bool>("deleteProfile", new { name }, ct);
+        CallAsync<bool>("deleteProfile", new { name }, ct);
 
     /// <summary>
     /// Mark a profile as active. Takes effect on the next Service restart.
     /// Pass null to clear the marker (fall back to appsettings.json only).
     /// </summary>
     public Task<bool> SetActiveProfileAsync(string? name, CancellationToken ct = default) =>
-        _rpc.CallAsync<bool>("setActiveProfile", new { name }, ct);
+        CallAsync<bool>("setActiveProfile", new { name }, ct);
 
     /// <summary>
     /// Ask the Service to exit with a non-zero code so the SCM auto-restart
@@ -122,26 +247,32 @@ public sealed class OtakKvmServiceClient : IAsyncDisposable
     /// Service simply exits and must be relaunched manually.
     /// </summary>
     public Task<bool> RestartServiceAsync(CancellationToken ct = default) =>
-        _rpc.CallAsync<bool>("restartService", null, ct);
+        CallAsync<bool>("restartService", null, ct);
 
     // ---- Matrix management ----
 
     /// <summary>Fetch the current machine matrix layout for the editor.</summary>
     public Task<MatrixSnapshot> GetMatrixAsync(CancellationToken ct = default) =>
-        _rpc.CallAsync<MatrixSnapshot>("getMatrix", null, ct);
+        CallAsync<MatrixSnapshot>("getMatrix", null, ct);
 
     /// <summary>
     /// Replace the layout. Width/Height + Slots determine cell contents.
-    /// Slots not present are treated as empty.
+    /// Slots not present are treated as empty. Send the
+    /// <see cref="MatrixSnapshot.Revision"/> of the layout the edit started
+    /// from; see <see cref="MatrixSaveOutcome"/> for what can come back.
     /// </summary>
-    public Task<bool> SaveMatrixAsync(MatrixSnapshot layout, CancellationToken ct = default) =>
-        _rpc.CallAsync<bool>("saveMatrix", new { layout }, ct);
+    public Task<MatrixSaveResult> SaveMatrixAsync(MatrixSnapshot layout, CancellationToken ct = default) =>
+        CallAsync<MatrixSaveResult>("saveMatrix", new { layout }, ct);
 
     /// <summary>
-    /// Force a focus switch to <paramref name="machineId"/>. 0 = self.
+    /// Move the input to <paramref name="machineId"/> (0 = the Service's own
+    /// PC). Returns <see langword="true"/> when that machine has the input
+    /// afterwards and <see langword="false"/> when the switch was refused
+    /// (no live session to it). Fails with an error while the Service is
+    /// starting or when its input capture is off.
     /// </summary>
     public Task<bool> SwitchActiveMachineAsync(uint machineId, CancellationToken ct = default) =>
-        _rpc.CallAsync<bool>("switchActiveMachine", new { machineId }, ct);
+        CallAsync<bool>("switchActiveMachine", new { machineId }, ct);
 
     /// <summary>
     /// Ask the Service to push <paramref name="path"/> to the peer at
@@ -156,7 +287,9 @@ public sealed class OtakKvmServiceClient : IAsyncDisposable
         var args = port is { } p
             ? (object)new { host, port = p, path }
             : new { host, path };
-        return _rpc.CallAsync<bool>("uploadFile", args, ct);
+        // The Service answers only after the whole file was sent, so the
+        // duration depends on file size; the caller's token is the bound.
+        return CallAsync<bool>("uploadFile", args, ct, Timeout.InfiniteTimeSpan);
     }
 
     public ValueTask DisposeAsync()
@@ -174,4 +307,15 @@ public sealed class HotkeyFiredEventArgs : EventArgs
     }
 
     public string Action { get; }
+}
+
+public sealed class ClipboardTextReceivedEventArgs : EventArgs
+{
+    public ClipboardTextReceivedEventArgs(string text)
+    {
+        Text = text;
+    }
+
+    /// <summary>Clipboard text from a peer. Never log it.</summary>
+    public string Text { get; }
 }

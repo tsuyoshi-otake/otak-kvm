@@ -124,4 +124,41 @@ public sealed class LegacyClipboardChannelTests
         Assert.Equal("image", transfer.Header.Label);
         Assert.Equal(payload, transfer.Payload);
     }
+
+    [Fact]
+    public async Task OneServer_ReceivesFromSendersOfEveryScheme()
+    {
+        // Test value only; not a real security code.
+        const string code = "clipboard-scheme-code-01";
+        var ct = TestContext.Current.CancellationToken;
+
+        // Configured Garage: the PowerToys schemes are only reached by detection.
+        var serverCtx = new LegacyPeerLite(new MachineId(0x0A0B0C0D), "receiver", code, MwbCompat.Garage);
+        await using var server = new LegacyClipboardChannelServer(
+            serverCtx, new IPEndPoint(IPAddress.Loopback, 0));
+        server.Start();
+
+        // An odd length, so the last cipher block carries zero padding.
+        var payload = new byte[100_003];
+        for (var i = 0; i < payload.Length; i++)
+        {
+            payload[i] = (byte)((i * 7) & 0xFF);
+        }
+
+        foreach (var compat in Enum.GetValues<MwbCompat>())
+        {
+            var senderCtx = new LegacyPeerLite(new MachineId(0x55660000u + (uint)compat), $"sender-{compat}", code, compat);
+            var header = new LegacyClipboardHeader(payload.Length, "file:report.bin");
+            var acceptTask = server.AcceptOneAsync(ct);
+
+            await new LegacyClipboardChannelClient(senderCtx).SendAsync(
+                server.LocalEndPoint, header, payload, push: true, ct: ct);
+
+            var transfer = await acceptTask;
+            transfer.Header.DataSize.ShouldBe(payload.Length, $"{compat}");
+            transfer.Header.Label.ShouldBe("file:report.bin", $"{compat}");
+            transfer.Payload.ShouldBe(payload, $"{compat}");
+            transfer.PeerName.ShouldBe($"sender-{compat}");
+        }
+    }
 }

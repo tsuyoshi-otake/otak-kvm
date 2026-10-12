@@ -7,6 +7,10 @@ namespace OtakKvm.Core;
 /// machines on a 2x2 layout; otak-kvm native allows larger grids and reduces
 /// to a 2x2 view when projecting for a legacy peer.
 /// </summary>
+/// <remarks>
+/// A machine holds at most one slot: with the same id in two slots its
+/// neighbours would depend on dictionary order (#12).
+/// </remarks>
 public sealed record MachineMatrix
 {
     public int Width { get; }
@@ -29,11 +33,17 @@ public sealed record MachineMatrix
 
         ArgumentNullException.ThrowIfNull(slots);
 
-        foreach (var ((x, y), _) in slots)
+        var placed = new HashSet<MachineId>();
+        foreach (var ((x, y), id) in slots)
         {
             if (x < 0 || x >= width || y < 0 || y >= height)
             {
                 throw new ArgumentException($"Slot ({x},{y}) is outside {width}x{height} matrix.", nameof(slots));
+            }
+
+            if (id != MachineId.None && !placed.Add(id))
+            {
+                throw new ArgumentException($"Machine {id} is in more than one slot.", nameof(slots));
             }
         }
 
@@ -102,36 +112,65 @@ public sealed record MachineMatrix
     }
 
     /// <summary>
-    /// Return the machine that sits adjacent to <paramref name="from"/> in
-    /// <paramref name="direction"/>, or <see cref="MachineId.None"/> if the
-    /// source isn't in the matrix, no neighbour exists, or the neighbour
-    /// cell is empty. Edge-of-matrix means "no neighbour" — callers decide
-    /// whether wrap-around is desired.
+    /// The first machine past <paramref name="from"/> in
+    /// <paramref name="direction"/> that <paramref name="isUsable"/> accepts,
+    /// passing over empty cells and machines it rejects (#11), or
+    /// <see cref="MachineId.None"/> when the walk reaches the matrix edge
+    /// first; the walk never wraps. It returns None as well when
+    /// <paramref name="from"/> is not in the matrix. A slot left by a
+    /// machine that is offline, or whose id changed, then no longer hides
+    /// the machines behind it. This is MWB's one-row
+    /// rule (skip empty and unknown slots) applied to each row and column;
+    /// on a 2x2 layout it is the plain adjacent cell.
     /// </summary>
-    public MachineId GetNeighbour(MachineId from, Direction direction)
+    /// <param name="skipped">The nearest machine passed over; <see cref="MachineId.None"/>
+    /// when the walk passed only empty cells, so a caller can tell an offline
+    /// neighbour from no neighbour.</param>
+    public MachineId FindNeighbour(
+        MachineId from, Direction direction, Func<MachineId, bool> isUsable, out MachineId skipped)
     {
+        ArgumentNullException.ThrowIfNull(isUsable);
+        skipped = MachineId.None;
         var slot = FindSlot(from);
         if (slot is null)
         {
             return MachineId.None;
         }
 
-        var (x, y) = slot.Value;
-        (int nx, int ny) = direction switch
+        (int dx, int dy) = direction switch
         {
-            Direction.Left => (x - 1, y),
-            Direction.Right => (x + 1, y),
-            Direction.Up => (x, y - 1),
-            Direction.Down => (x, y + 1),
-            _ => (-1, -1),
+            Direction.Left => (-1, 0),
+            Direction.Right => (1, 0),
+            Direction.Up => (0, -1),
+            Direction.Down => (0, 1),
+            _ => (0, 0),
         };
-
-        if (nx < 0 || nx >= Width || ny < 0 || ny >= Height)
+        if (dx == 0 && dy == 0)
         {
             return MachineId.None;
         }
 
-        return At(nx, ny);
+        var (x, y) = slot.Value;
+        for (x += dx, y += dy; x >= 0 && x < Width && y >= 0 && y < Height; x += dx, y += dy)
+        {
+            var id = At(x, y);
+            if (id == MachineId.None)
+            {
+                continue;
+            }
+
+            if (isUsable(id))
+            {
+                return id;
+            }
+
+            if (skipped == MachineId.None)
+            {
+                skipped = id;
+            }
+        }
+
+        return MachineId.None;
     }
 
     /// <summary>Index-based lookup. F1..F4 → slot 0..3 in reading order.</summary>

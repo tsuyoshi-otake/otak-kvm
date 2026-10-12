@@ -27,11 +27,23 @@ public readonly record struct LowLevelKeyboardEvent(
 /// be installed from a thread that is pumping messages (see
 /// <see cref="HookMessageThread"/>).
 /// </summary>
+/// <remarks>
+/// The callback never throws: an exception from the sink is recorded in the
+/// <see cref="HookHealth"/> and the key goes on to Windows (#36).
+/// </remarks>
 public sealed class LowLevelKeyboardHook : IDisposable
 {
+    private readonly HookHealth? _health;
     private NativeMethods.HookProc? _callback;
     private IntPtr _hook;
     private Func<LowLevelKeyboardEvent, bool>? _sink;
+
+    public LowLevelKeyboardHook()
+        : this(null)
+    {
+    }
+
+    internal LowLevelKeyboardHook(HookHealth? health) => _health = health;
 
     /// <summary>
     /// Install the hook. The sink returns <see langword="true"/> to
@@ -48,7 +60,7 @@ public sealed class LowLevelKeyboardHook : IDisposable
             throw new InvalidOperationException("Hook is already installed.");
         }
 
-        _sink = sink;
+        UseSink(sink);
         _callback = HookProc;
 
         var moduleHandle = NativeMethods.GetModuleHandleW(null);
@@ -59,6 +71,9 @@ public sealed class LowLevelKeyboardHook : IDisposable
                 "SetWindowsHookExW(WH_KEYBOARD_LL) failed");
         }
     }
+
+    /// <summary>Set the sink without asking Windows for the hook (tests call <see cref="Dispatch"/>).</summary>
+    internal void UseSink(Func<LowLevelKeyboardEvent, bool> sink) => _sink = sink;
 
     /// <summary>
     /// Back-compat overload for sinks that only observe keys. Never
@@ -72,20 +87,7 @@ public sealed class LowLevelKeyboardHook : IDisposable
 
     private IntPtr HookProc(int nCode, IntPtr wParam, IntPtr lParam)
     {
-        if (nCode != NativeMethods.HC_ACTION || _sink is null)
-        {
-            return NativeMethods.CallNextHookEx(_hook, nCode, wParam, lParam);
-        }
-
-        var data = Marshal.PtrToStructure<NativeMethods.KBDLLHOOKSTRUCT>(lParam);
-        var absorb = _sink(new LowLevelKeyboardEvent(
-            WindowMessage: wParam.ToInt32(),
-            VirtualKey: (ushort)data.VkCode,
-            ScanCode: (ushort)data.ScanCode,
-            Flags: data.Flags,
-            TimestampMs: data.Time));
-
-        if (absorb)
+        if (nCode == NativeMethods.HC_ACTION && Dispatch(wParam.ToInt32(), lParam))
         {
             // Non-zero return stops delivery to the target window + other
             // hooks. MWB uses the same trick (InputHook.cs:516-624).
@@ -93,6 +95,40 @@ public sealed class LowLevelKeyboardHook : IDisposable
         }
 
         return NativeMethods.CallNextHookEx(_hook, nCode, wParam, lParam);
+    }
+
+    /// <summary>
+    /// Run the sink for one <c>HC_ACTION</c> event. Returns
+    /// <see langword="true"/> to absorb the key. Never throws: a sink
+    /// exception is recorded as a fault and the key is passed on.
+    /// </summary>
+    internal bool Dispatch(int windowMessage, IntPtr lParam)
+    {
+        if (_sink is not { } sink)
+        {
+            return false;
+        }
+
+        var started = _health?.Enter() ?? 0;
+        try
+        {
+            var data = Marshal.PtrToStructure<NativeMethods.KBDLLHOOKSTRUCT>(lParam);
+            return sink(new LowLevelKeyboardEvent(
+                WindowMessage: windowMessage,
+                VirtualKey: (ushort)data.VkCode,
+                ScanCode: (ushort)data.ScanCode,
+                Flags: data.Flags,
+                TimestampMs: data.Time));
+        }
+        catch (Exception ex)
+        {
+            _health?.Fault(HookKind.Keyboard, ex);
+            return false;
+        }
+        finally
+        {
+            _health?.Exit(HookKind.Keyboard, started);
+        }
     }
 
     public void Dispose()

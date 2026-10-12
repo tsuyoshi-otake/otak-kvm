@@ -11,6 +11,44 @@ public class LegacyEventConverterTests
     private static readonly MachineId Target = new(0xBBBB2222);
 
     [Fact]
+    public void ToInputEvent_CopiesThePacketIdIntoSequence()
+    {
+        var source = new KeyEvent
+        {
+            Origin = Origin,
+            Target = Target,
+            TimestampUnixNs = Ts,
+            VirtualKey = 0x41,
+            ScanCode = 0x1E,
+            State = KeyState.Down,
+        };
+        var first = LegacyEventConverter.FromInputEvent(source, "HOST", 41)!.Value;
+        var second = LegacyEventConverter.FromInputEvent(source with { State = KeyState.Up }, "HOST", 42)!.Value;
+
+        LegacyEventConverter.ToInputEvent(first, Ts)!.Sequence.ShouldBe(41);
+        LegacyEventConverter.ToInputEvent(second, Ts)!.Sequence.ShouldBe(42);
+    }
+
+    [Fact]
+    public void FromInputEvent_AddressesThePacketToTheTarget_AndBroadcastsOnlyWithoutOne()
+    {
+        // #25: MWB peers read Des, so a targeted event must carry the owner's id.
+        var key = new KeyEvent
+        {
+            Origin = Origin,
+            Target = Target,
+            TimestampUnixNs = Ts,
+            VirtualKey = 0x41,
+            ScanCode = 0x1E,
+            State = KeyState.Down,
+        };
+
+        LegacyEventConverter.FromInputEvent(key, "HOST", 1)!.Value.Des.ShouldBe(Target.Value);
+        LegacyEventConverter.FromInputEvent(key with { Target = MachineId.None }, "HOST", 2)!.Value.Des
+            .ShouldBe(255u);   // MWB ID.ALL
+    }
+
+    [Fact]
     public void MouseMove_RoundTrips()
     {
         var source = new MouseMoveEvent

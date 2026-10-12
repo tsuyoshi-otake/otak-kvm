@@ -21,7 +21,6 @@ public enum HotkeyAction
     ToggleEasyMouse,
     ToggleAllPcMode,
     // Phase C additions:
-    ScreenCapture,
     SendCad,
 }
 
@@ -79,12 +78,6 @@ public sealed class HotkeyProcessor
         if (_mods.Ctrl && _mods.Alt && _mods.Shift && vk == 0x51 /* VK_Q */)
         {
             return HotkeyAction.ExitApp;
-        }
-
-        // Ctrl+Shift+S — screen capture (no Alt)
-        if (_mods.Ctrl && _mods.Shift && !_mods.Alt && vk == 0x53 /* VK_S */)
-        {
-            return HotkeyAction.ScreenCapture;
         }
 
         // Ctrl+Alt+Del — CAD send (intercepts the raw CAD for routing)

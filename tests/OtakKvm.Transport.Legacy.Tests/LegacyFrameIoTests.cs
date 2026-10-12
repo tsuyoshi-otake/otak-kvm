@@ -83,6 +83,48 @@ public class LegacyFrameIoTests
     }
 
     [Fact]
+    public async Task HeartbeatExL2_IsSmall_SoTheNextPacketStaysIntact()
+    {
+        // Observed with PowerToys: reading Heartbeat_ex_l2 as 64 bytes ate
+        // the head of the clipboard chunk that followed it.
+        var stream = new MemoryStream();
+        var writer = new LegacyFrameWriter(stream, Magic);
+        await writer.WriteAsync(new LegacyDATA { Type = LegacyPackageType.HeartbeatExL2, Id = 1 });
+        var chunk = new LegacyDATA { Type = LegacyPackageType.ClipboardText, Id = 2, Src = 0x4F425A4Fu };
+        chunk.WriteClipboardChunk([1, 2, 3]);
+        await writer.WriteAsync(chunk);
+        stream.Length.ShouldBe(LegacyDATA.SmallSize + LegacyDATA.BigSize);
+
+        stream.Position = 0;
+        var reader = new LegacyFrameReader(stream, Magic);
+        (await reader.ReadAsync()).Packet.Type.ShouldBe(LegacyPackageType.HeartbeatExL2);
+        var second = await reader.ReadAsync();
+        second.Outcome.ShouldBe(FrameReadOutcome.Valid);
+        second.Packet.Type.ShouldBe(LegacyPackageType.ClipboardText);
+        second.Packet.Src.ShouldBe(0x4F425A4Fu);
+    }
+
+    [Fact]
+    public async Task Reader_SkipsA64ByteSlotOnABadHead_LikeMwb()
+    {
+        // MWB treats a bad head as Invalid (0xFF, Matrix bit => big) and
+        // consumes 64 bytes; the reader must stay aligned with that.
+        var stream = new MemoryStream();
+        await new LegacyFrameWriter(stream, Magic ^ 0x11110000u)
+            .WriteAsync(new LegacyDATA { Type = LegacyPackageType.ClipboardText, Id = 1 });
+        await new LegacyFrameWriter(stream, Magic)
+            .WriteAsync(new LegacyDATA { Type = LegacyPackageType.Mouse, Id = 2 });
+
+        stream.Position = 0;
+        var reader = new LegacyFrameReader(stream, Magic);
+        (await reader.ReadAsync()).Outcome.ShouldBe(FrameReadOutcome.InvalidMagic);
+        var next = await reader.ReadAsync();
+        next.Outcome.ShouldBe(FrameReadOutcome.Valid);
+        next.Packet.Type.ShouldBe(LegacyPackageType.Mouse);
+        next.Packet.Id.ShouldBe(2);
+    }
+
+    [Fact]
     public async Task Reader_ReturnsEndOfStream_WhenEmpty()
     {
         var pipe = new MemoryStream();

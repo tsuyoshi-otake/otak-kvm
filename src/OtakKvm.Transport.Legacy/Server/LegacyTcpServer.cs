@@ -1,8 +1,10 @@
+using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
 using System.Threading.Channels;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
+using OtakKvm.Core.Diagnostics;
 using OtakKvm.Transport.Legacy.Crypto;
 using OtakKvm.Transport.Legacy.Session;
 using OtakKvm.Transport.Legacy.Wire;
@@ -15,25 +17,58 @@ namespace OtakKvm.Transport.Legacy.Server;
 /// established <see cref="LegacyPeer"/>s on the <see cref="AcceptedPeers"/>
 /// channel.
 /// </summary>
+/// <remarks>
+/// Each client's encryption scheme (Garage, PowerToys, PowerToys 0.101+)
+/// is detected from its first bytes, so one listener serves all of them;
+/// <see cref="LegacyPeerContext.Compat"/> only sets which scheme is tried
+/// first. <see cref="LegacyPeer.Compat"/> reports what was detected.
+///
+/// On the IPv6 wildcard the listener is dual-mode, so IPv4 and IPv6
+/// clients both reach it. Every inbound connection ends in exactly one of
+/// 1034 InboundAccepted or 1033 InboundRejected (with its reason), unless
+/// the server is stopping.
+/// </remarks>
 public sealed class LegacyTcpServer : IAsyncDisposable
 {
     public const int DefaultControlPort = 15101;
     public const int DefaultClipboardPort = 15100;
 
+    /// <summary>
+    /// How long a client that passed scheme detection may take to finish the
+    /// handshake. MWB answers within a few hundred milliseconds; a client
+    /// that stays silent is closed instead of holding a task and a socket
+    /// until the service stops.
+    /// </summary>
+    public static readonly TimeSpan DefaultHandshakeTimeout = TimeSpan.FromSeconds(10);
+
     private readonly LegacyPeerContext _context;
     private readonly TcpListener _listener;
+    private readonly TimeSpan? _detectTimeout;
+    private readonly TimeSpan _handshakeTimeout;
     private readonly Channel<LegacyPeer> _peers;
     private readonly CancellationTokenSource _cts = new();
     private readonly ILogger _logger;
     private Task? _acceptLoop;
 
-    public LegacyTcpServer(LegacyPeerContext context, IPEndPoint endpoint, ILogger? logger = null)
+    /// <param name="detectTimeout">How long an accepted client may take to
+    /// send enough bytes to identify its encryption scheme;
+    /// <see cref="MwbSecureStreams.DefaultDetectTimeout"/> when null.</param>
+    /// <param name="handshakeTimeout">How long a detected client may take to
+    /// finish the handshake; <see cref="DefaultHandshakeTimeout"/> when null.</param>
+    public LegacyTcpServer(
+        LegacyPeerContext context,
+        IPEndPoint endpoint,
+        ILogger? logger = null,
+        TimeSpan? detectTimeout = null,
+        TimeSpan? handshakeTimeout = null)
     {
         ArgumentNullException.ThrowIfNull(context);
         ArgumentNullException.ThrowIfNull(endpoint);
 
         _context = context;
-        _listener = new TcpListener(endpoint);
+        _detectTimeout = detectTimeout;
+        _handshakeTimeout = handshakeTimeout ?? DefaultHandshakeTimeout;
+        _listener = LegacyListener.Create(endpoint);
         _peers = Channel.CreateUnbounded<LegacyPeer>(new UnboundedChannelOptions
         {
             SingleReader = true,
@@ -84,57 +119,163 @@ public sealed class LegacyTcpServer : IAsyncDisposable
 
     private async Task HandleClientAsync(TcpClient tcp, CancellationToken ct)
     {
+        var startedAt = Stopwatch.GetTimestamp();
         tcp.NoDelay = true;
         tcp.SendTimeout = 500;
+        var remote = tcp.Client.RemoteEndPoint as IPEndPoint;
+        var endpoint = EndpointText.Format(remote);
 
         if (_context.InboundIpValidator is not null
-            && tcp.Client.RemoteEndPoint is System.Net.IPEndPoint remoteEp
-            && !_context.InboundIpValidator(remoteEp.Address))
+            && remote is not null
+            && !_context.InboundIpValidator(LegacyListener.ClientAddress(remote)))
         {
-            _logger.LogWarning(
-                "Rejecting inbound legacy client {Endpoint} — failed IP validation (same-subnet policy)",
-                remoteEp);
+            LogRejected(LogLevel.Warning, endpoint, "SubnetPolicy", startedAt);
             tcp.Dispose();
             return;
         }
 
-        var cipher = MwbCipher.FromSecurityCode(_context.SecurityCode, _context.Compat);
-        var magic = MwbMagicNumber.Compute(_context.SecurityCode, _context.Compat);
-        var network = tcp.GetStream();
-        var encStream = cipher.CreateEncryptingStream(network);
-        var decStream = cipher.CreateDecryptingStream(network);
-
+        MwbSecureStreams streams;
         try
         {
-            await MwbIvPriming.PrimeAsync(encStream, decStream, ct).ConfigureAwait(false);
-            var reader = new LegacyFrameReader(decStream, magic);
-            var writer = new LegacyFrameWriter(encStream, magic);
+            streams = await MwbSecureStreams.AcceptAsync(
+                tcp.GetStream(),
+                _context.SecurityCode,
+                _context.Compat,
+                LegacyHandshake.IsHandshakeFrameHead,
+                _detectTimeout,
+                ct).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (DetectionRejectReason(ex, ct) is { } reason)
+        {
+            // Wrong shared key, unsupported MWB version, silent or vanished
+            // client: an expected outcome for a listening port.
+            LogRejected(LogLevel.Information, endpoint, reason, startedAt);
+            tcp.Dispose();
+            return;
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            _logger.LogDebug("Legacy server stopped while detecting {Endpoint}", endpoint);
+            tcp.Dispose();
+            return;
+        }
+        catch (Exception ex)
+        {
+            LogRejected(LogLevel.Warning, endpoint, "Error", startedAt, ex);
+            tcp.Dispose();
+            return;
+        }
 
-            var result = await LegacyHandshake.PerformServerAsync(
-                reader, writer, _context.SelfId, _context.SelfMachineName, ct).ConfigureAwait(false);
-
+        LegacyPeer peer;
+        try
+        {
+            var result = await HandshakeWithinDeadlineAsync(streams, ct).ConfigureAwait(false);
             if (result.Outcome != HandshakeOutcome.Ok)
             {
-                _logger.LogInformation(
-                    "Inbound legacy handshake from {Endpoint} failed ({Outcome}): {Detail}",
-                    tcp.Client.RemoteEndPoint, result.Outcome, result.ErrorDetail);
-                await encStream.DisposeAsync().ConfigureAwait(false);
-                await decStream.DisposeAsync().ConfigureAwait(false);
-                cipher.Dispose();
+                if (ct.IsCancellationRequested)
+                {
+                    _logger.LogDebug("Legacy server stopped during the handshake with {Endpoint}", endpoint);
+                }
+                else
+                {
+                    // Cancelled without the service stopping means the deadline fired.
+                    var reason = result.Outcome == HandshakeOutcome.Cancelled
+                        ? "HandshakeTimeout"
+                        : result.Outcome.ToString();
+                    LogRejected(LogLevel.Information, endpoint, reason, startedAt);
+                }
+
+                await DisposeQuietlyAsync(streams).ConfigureAwait(false);
                 tcp.Dispose();
                 return;
             }
 
-            var peer = LegacyPeer.FromEstablishedConnection(
-                tcp, cipher, encStream, decStream, magic,
-                result.RemoteId, result.RemoteName ?? "mwb-peer", _context, _logger);
-            await _peers.Writer.WriteAsync(peer, ct).ConfigureAwait(false);
+            peer = LegacyPeer.FromEstablishedConnection(
+                tcp, streams, result.RemoteId, result.RemoteName ?? "mwb-peer", _context, _logger);
+        }
+        catch (Exception ex) when (ex is IOException or EndOfStreamException)
+        {
+            LogRejected(LogLevel.Information, endpoint, "ClosedDuringSetup", startedAt);
+            await DisposeQuietlyAsync(streams).ConfigureAwait(false);
+            tcp.Dispose();
+            return;
         }
         catch (Exception ex)
         {
-            _logger.LogWarning(ex, "Legacy server failed handling inbound client");
-            cipher.Dispose();
+            LogRejected(LogLevel.Warning, endpoint, "Error", startedAt, ex);
+            await DisposeQuietlyAsync(streams).ConfigureAwait(false);
             tcp.Dispose();
+            return;
+        }
+
+        _logger.LogInformation(
+            KvmLogEvents.InboundAccepted,
+            "Accepted inbound legacy client {Endpoint} as {PeerId} {Name} ({Compat}) after {ElapsedMs} ms",
+            endpoint, peer.Id, peer.DisplayName, streams.Compat, ElapsedMs(startedAt));
+
+        // From here the peer owns the socket and streams.
+        try
+        {
+            await _peers.Writer.WriteAsync(peer, ct).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is OperationCanceledException or ChannelClosedException)
+        {
+            _logger.LogDebug("Legacy server stopped before inbound peer {PeerId} was handed over", peer.Id);
+            await peer.DisposeAsync().ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>
+    /// The server handshake, bounded by <see cref="DefaultHandshakeTimeout"/>
+    /// (or the configured value). A deadline or a stop shows up as
+    /// <see cref="HandshakeOutcome.Cancelled"/>, whether it hit a read or a write.
+    /// </summary>
+    private async Task<HandshakeResult> HandshakeWithinDeadlineAsync(MwbSecureStreams streams, CancellationToken ct)
+    {
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        deadline.CancelAfter(_handshakeTimeout);
+        try
+        {
+            return await LegacyHandshake.PerformServerAsync(
+                new LegacyFrameReader(streams.DecryptStream, streams.Magic),
+                new LegacyFrameWriter(streams.EncryptStream, streams.Magic),
+                _context.SelfId, _context.SelfMachineName, deadline.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (deadline.IsCancellationRequested)
+        {
+            return new HandshakeResult(HandshakeOutcome.Cancelled, default, null, "cancelled");
+        }
+    }
+
+    private static string? DetectionRejectReason(Exception ex, CancellationToken ct) => ex switch
+    {
+        TimeoutException when !ct.IsCancellationRequested => "DetectTimeout",
+        InvalidDataException => "UnknownScheme",
+        EndOfStreamException or IOException => "ClosedDuringSetup",
+        _ => null,
+    };
+
+    private void LogRejected(LogLevel level, string? endpoint, string reason, long startedAt, Exception? exception = null) =>
+        _logger.Log(
+            level,
+            KvmLogEvents.InboundRejected,
+            exception,
+            "Rejected inbound legacy client {Endpoint}: {Reason} after {ElapsedMs} ms",
+            endpoint, reason, ElapsedMs(startedAt));
+
+    private static long ElapsedMs(long startedAt) =>
+        (long)Stopwatch.GetElapsedTime(startedAt).TotalMilliseconds;
+
+    // Failure paths only: the handshake outcome is already logged, and the
+    // final-block flush on a socket the client closed adds nothing.
+    private static async Task DisposeQuietlyAsync(MwbSecureStreams streams)
+    {
+        try
+        {
+            await streams.DisposeAsync().ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is IOException or ObjectDisposedException or System.Security.Cryptography.CryptographicException)
+        {
         }
     }
 

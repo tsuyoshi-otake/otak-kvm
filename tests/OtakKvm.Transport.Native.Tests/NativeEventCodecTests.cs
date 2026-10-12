@@ -75,6 +75,32 @@ public class NativeEventCodecTests
     }
 
     [Fact]
+    public async Task Sequence_RoundTrips_AndDefaultsToZeroWhenAbsent()
+    {
+        var numbered = new KeyEvent
+        {
+            Origin = new MachineId(1u),
+            Target = MachineId.None,
+            TimestampUnixNs = 1,
+            Sequence = 12345,
+            VirtualKey = 0x41, ScanCode = 30,
+            State = KeyState.Up,
+        };
+        using (var ms = new MemoryStream(NativeEventCodec.Encode(numbered)))
+        {
+            (await NativeEventCodec.DecodeAsync(ms))!.Sequence.ShouldBe(12345);
+        }
+
+        // A peer built before the field existed sends no "sequence".
+        var json = """{"type":"KeyEvent","body":{"origin":1,"target":0,"timestampUnixNs":1,"virtualKey":65,"scanCode":30,"state":"Up"}}"""u8.ToArray();
+        var framed = new byte[4 + json.Length];
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(framed, (uint)json.Length);
+        json.CopyTo(framed, 4);
+        using var old = new MemoryStream(framed);
+        (await NativeEventCodec.DecodeAsync(old))!.Sequence.ShouldBe(0);
+    }
+
+    [Fact]
     public async Task EmptyStream_ReturnsNull()
     {
         using var ms = new MemoryStream();

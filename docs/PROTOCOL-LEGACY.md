@@ -1,7 +1,7 @@
 # Mouse Without Borders (Legacy) Protocol
 
 > Status: v0.1 (2026-04-18) — derived from Microsoft Mouse Without Borders
-> source (`C:\Users\developer\tmp\mwb-src\src\modules\MouseWithoutBorders\App\`,
+> source (`%USERPROFILE%\tmp\mwb-src\src\modules\MouseWithoutBorders\App\`,
 > MIT, © Microsoft Corporation). This document is the **canonical reference**
 > for implementing `OtakKvm.Transport.Legacy`. Cite it, don't re-derive.
 
@@ -24,7 +24,7 @@ This document covers:
 - Minimum viable packet set for a first interop test
 
 Source line numbers refer to the shallow clone at
-`C:\Users\developer\tmp\mwb-src\src\modules\MouseWithoutBorders\App\`.
+`%USERPROFILE%\tmp\mwb-src\src\modules\MouseWithoutBorders\App\`.
 
 ---
 
@@ -396,8 +396,12 @@ Default `TcpPort = 15100`, so:
 | 15101 | Control & input | **Persistent** per peer pair. All encrypted steady-state packets (`Mouse`, `Keyboard`, `Heartbeat`, `Hello`, `Handshake`, `Clipboard` signaling) flow here. |
 | 15100 | Clipboard bulk  | **Ad hoc**. Opened by the receiver side after a `ClipboardAsk`, used to transfer the actual clipboard payload, then closed. Each transfer uses its own TCP connection. |
 
-> MWB lets the user change `TcpPort` via settings; otak-kvm should do the
-> same (set the base port, control port = base+1). Default 15100.
+> MWB lets the user change `TcpPort` via settings (PowerToys default 15100,
+> `MouseWithoutBordersProperties.TCPPort`). otak-kvm configures the two
+> listeners separately (`LegacyListenPort` 15101, `LegacyClipboardPort`
+> 15100). An outbound peer's port is its control port; a declared 15100
+> (MWB's base port as its settings page shows it) is dialled as 15101, and
+> 15100 is never tried as a control port (`LegacyCompatPlanner`, #3).
 
 ### 9.2 Socket configuration
 

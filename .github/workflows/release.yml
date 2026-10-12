@@ -1,70 +1,102 @@
 name: Release
 
+# Builds the per-machine MSI with build/installer/build-msi.ps1 (the same
+# script used for local releases) and, on a vX.Y.Z tag, attaches it to a
+# GitHub release whose notes are that version's section of docs/RELEASES.md.
+# Pull requests that touch the installer or this workflow, and manual runs,
+# only build the MSI so a broken release is caught before tagging (#39).
+#
+# Tool and action versions are pinned: WiX 5.0.2 with its 5.0.2 extensions
+# (7.x side by side breaks v5), actions by commit SHA.
+
 on:
   push:
     tags:
       - 'v*.*.*'
+  pull_request:
+    branches: [master, main]
+    paths:
+      - '.github/workflows/release.yml'
+      - 'build/installer/**'
+  workflow_dispatch:
 
 permissions:
   contents: write
 
 jobs:
-  pack-and-release:
-    name: Pack + upload (windows-latest)
+  msi:
+    name: Build MSI (windows-latest)
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
+      # actions/checkout v4.4.0
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
 
-      - name: Setup .NET 10 (RC1)
-        uses: actions/setup-dotnet@v4
+      # actions/setup-dotnet v4.3.1
+      - name: Setup .NET (global.json)
+        uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9
         with:
           global-json-file: global.json
 
-      - name: Extract version from tag
+      - name: Resolve version
         id: version
         shell: pwsh
         run: |
-          $tag = $env:GITHUB_REF_NAME
-          $version = $tag.TrimStart('v')
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            $version = $env:GITHUB_REF_NAME.TrimStart('v')
+          } else {
+            # Untagged builds get a version that can never collide with a release.
+            $version = "0.0.$($env:GITHUB_RUN_NUMBER)"
+          }
           "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
 
-      - name: Publish App
+      - name: Install WiX 5.0.2
+        shell: pwsh
+        env:
+          DOTNET_ROLL_FORWARD: Major
+        run: |
+          dotnet tool install wix --version 5.0.2 --tool-path .tools
+          if ($LASTEXITCODE -ne 0) { throw "wix install failed" }
+          .tools\wix.exe extension add -g WixToolset.Firewall.wixext/5.0.2
+          if ($LASTEXITCODE -ne 0) { throw "firewall extension failed" }
+          .tools\wix.exe extension add -g WixToolset.Util.wixext/5.0.2
+          if ($LASTEXITCODE -ne 0) { throw "util extension failed" }
+
+      - name: Build MSI
+        shell: pwsh
+        env:
+          DOTNET_ROLL_FORWARD: Major
         run: >
-          dotnet publish src/OtakKvm.App/OtakKvm.App.csproj
-          -c Release
-          -r win-x64
-          --self-contained false
-          -p:PublishSingleFile=false
-          -o publish/app
+          ./build/installer/build-msi.ps1
+          -Version ${{ steps.version.outputs.version }}
+          -Wix "$PWD\.tools\wix.exe"
 
-      - name: Publish Service
-        run: >
-          dotnet publish src/OtakKvm.Service/OtakKvm.Service.csproj
-          -c Release
-          -r win-x64
-          --self-contained false
-          -p:PublishSingleFile=false
-          -o publish/service
+      - name: Checksum
+        shell: pwsh
+        run: |
+          $msi = "build/installer/output/otak-kvm-${{ steps.version.outputs.version }}.msi"
+          $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $msi).Hash.ToLowerInvariant()
+          "$hash  otak-kvm-${{ steps.version.outputs.version }}.msi" | Out-File -Encoding ascii -LiteralPath "$msi.sha256"
+          Get-Content -LiteralPath "$msi.sha256"
 
-      - name: Install Velopack CLI (vpk)
-        run: dotnet tool install -g vpk
-
-      - name: Velopack pack
-        run: >
-          vpk pack
-          --packId otak-kvm
-          --packVersion ${{ steps.version.outputs.version }}
-          --packDir publish/app
-          --mainExe otak-kvm.exe
-          --outputDir publish/releases
-
-      - name: Upload to GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          files: |
-            publish/releases/*
-          body_path: docs/RELEASES.md
-          draft: false
-          prerelease: false
+      - name: Publish GitHub release
+        if: github.ref_type == 'tag'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $version = '${{ steps.version.outputs.version }}'
+          $lines = Get-Content -Encoding utf8 docs/RELEASES.md
+          $heading = "^## v$([regex]::Escape($version))(\s|$)"
+          $start = -1
+          for ($i = 0; $i -lt $lines.Count; $i++) {
+            if ($lines[$i] -match $heading) { $start = $i; break }
+          }
+          if ($start -lt 0) { throw "docs/RELEASES.md has no '## v$version' section" }
+          $end = $lines.Count
+          for ($i = $start + 1; $i -lt $lines.Count; $i++) {
+            if ($lines[$i].StartsWith('## ')) { $end = $i; break }
+          }
+          $lines[($start + 1)..($end - 1)] | Out-File -Encoding utf8 notes.md
+          $msi = "build/installer/output/otak-kvm-$version.msi"
+          gh release create "v$version" $msi "$msi.sha256" --title "otak-kvm v$version" --notes-file notes.md --verify-tag
+          if ($LASTEXITCODE -ne 0) { throw "gh release create failed" }
