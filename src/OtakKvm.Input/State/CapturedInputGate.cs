@@ -74,9 +74,29 @@ public sealed class CapturedInputGate : IDisposable
         return true;
     }
 
-    private void OnSwitched(MachineId from, MachineId to)
+    /// <summary>
+    /// Release every key and button still recorded as held, on whichever
+    /// machine saw the press, and forget them. Call when the hook can no
+    /// longer see their releases: after an input-desktop or session change
+    /// the key-ups made on the lock screen or a UAC prompt never reach it
+    /// (#38). Logs <see cref="KvmLogEvents.HeldInputReleased"/> once per
+    /// machine with <paramref name="reason"/>.
+    /// </summary>
+    public void ReleaseAll(string reason)
     {
-        var releases = _held.TakeReleases(from, NowUnixNs());
+        ArgumentException.ThrowIfNullOrEmpty(reason);
+        var releases = _held.TakeAllReleases(NowUnixNs());
+        foreach (var group in releases.GroupBy(r => r.Target))
+        {
+            Release([.. group], group.Key, reason);
+        }
+    }
+
+    private void OnSwitched(MachineId from, MachineId to) =>
+        Release(_held.TakeReleases(from, NowUnixNs()), from, "Switch");
+
+    private void Release(IReadOnlyList<InputEvent> releases, MachineId heldOn, string reason)
+    {
         if (releases.Count == 0)
         {
             return;
@@ -98,8 +118,8 @@ public sealed class CapturedInputGate : IDisposable
             KvmLogEvents.HeldInputReleased,
             "Released {Released} held keys or buttons on {Peer} ({Reason})",
             releases.Count,
-            from,
-            "Switch");
+            heldOn,
+            reason);
     }
 
     private long NowUnixNs() => _clock.GetUtcNow().ToUnixTimeMilliseconds() * 1_000_000L;

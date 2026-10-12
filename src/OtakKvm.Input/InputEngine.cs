@@ -2,6 +2,7 @@ using System.Threading.Channels;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using OtakKvm.Core;
+using OtakKvm.Core.Diagnostics;
 using OtakKvm.Input.Hooks;
 using OtakKvm.Input.Hotkeys;
 using OtakKvm.Input.Injection;
@@ -33,6 +34,7 @@ public sealed class InputEngine : IDisposable
     private HookMessageThread? _pump;
     private LowLevelMouseHook? _mouseHook;
     private LowLevelKeyboardHook? _keyboardHook;
+    private DesktopSwitchWatcher? _desktopSwitch;
     private MachineId _selfId = MachineId.None;
     private MachineSwitcher? _switcher;
     private OtakKvm.Input.State.CursorOwnership? _ownership;
@@ -163,6 +165,12 @@ public sealed class InputEngine : IDisposable
             _mouseHook.Install(OnMouseCapturedAbsorbing);
             _keyboardHook = new LowLevelKeyboardHook();
             _keyboardHook.Install(OnKeyboardCaptured);
+            _desktopSwitch = new DesktopSwitchWatcher();
+            if (!_desktopSwitch.Install(() => ResetInputState("DesktopSwitch")))
+            {
+                _logger.LogWarning(
+                    "Desktop switch notifications unavailable; key state is reset on session changes only");
+            }
         });
 
         _started = true;
@@ -178,6 +186,33 @@ public sealed class InputEngine : IDisposable
     /// (locked workstation, secure desktop); never throws for that.
     /// </summary>
     public bool Inject(InputEvent evt) => _injector.Inject(evt);
+
+    /// <summary>
+    /// Clear the hook's modifier state and release every key and button
+    /// still recorded as held (on this PC or on the peer that got the
+    /// press). Call when the input desktop or the session changed: the
+    /// low-level hooks see no input while the lock screen, a UAC prompt or
+    /// the Ctrl+Alt+Del screen has it, so key-ups made there never reach
+    /// them, and a stale Ctrl+Alt would turn the next F1 into a switch
+    /// hotkey (#38). Desktop switches are detected here
+    /// (<see cref="DesktopSwitchWatcher"/>); session changes come from the
+    /// host. Logs <see cref="KvmLogEvents.InputStateReset"/>.
+    /// </summary>
+    /// <remarks>Safe from any thread. A modifier pressed at the very moment
+    /// of the reset may be forgotten; it counts again on its next press.</remarks>
+    public void ResetInputState(string reason)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(reason);
+        var modifiers = _hotkeys.Modifiers;
+        var modifiersWereDown = modifiers.Ctrl || modifiers.Alt || modifiers.Shift;
+        modifiers.Reset();
+        _gate?.ReleaseAll(reason);
+        _logger.LogInformation(
+            KvmLogEvents.InputStateReset,
+            "Input state reset ({Reason}); stale modifiers cleared: {ModifiersWereDown}",
+            reason,
+            modifiersWereDown);
+    }
 
     private bool OnMouseCapturedAbsorbing(LowLevelMouseEvent raw)
     {
@@ -423,6 +458,7 @@ public sealed class InputEngine : IDisposable
         }
         _mouseHook?.Dispose();
         _keyboardHook?.Dispose();
+        _desktopSwitch?.Dispose();
         _pump?.Dispose();
         _captured.Writer.TryComplete();
     }

@@ -79,7 +79,20 @@ public sealed class HeldInputTracker
     /// the Ctrl pressed ahead of it). Each release keeps the press's key or
     /// button and is addressed to <paramref name="destination"/>.
     /// </summary>
-    public IReadOnlyList<InputEvent> TakeReleases(MachineId destination, long timestampUnixNs)
+    public IReadOnlyList<InputEvent> TakeReleases(MachineId destination, long timestampUnixNs) =>
+        Take(d => d == destination, timestampUnixNs);
+
+    /// <summary>
+    /// Forget every recorded press, wherever it went, and return the
+    /// matching releases, newest press first, each addressed to the
+    /// machine that saw its press. For when the presses can no longer be
+    /// trusted to see their releases (the input desktop or session
+    /// changed under the hook).
+    /// </summary>
+    public IReadOnlyList<InputEvent> TakeAllReleases(long timestampUnixNs) =>
+        Take(_ => true, timestampUnixNs);
+
+    private List<InputEvent> Take(Func<MachineId, bool> matches, long timestampUnixNs)
     {
         var releases = new List<InputEvent>();
         lock (_gate)
@@ -87,7 +100,7 @@ public sealed class HeldInputTracker
             for (var i = _held.Count - 1; i >= 0; i--)
             {
                 var held = _held[i];
-                if (held.Destination != destination)
+                if (!matches(held.Destination))
                 {
                     continue;
                 }

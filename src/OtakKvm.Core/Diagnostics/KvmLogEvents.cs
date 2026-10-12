@@ -152,6 +152,9 @@ public static class KvmLogEvents
     /// <summary>Information. Keys or mouse buttons still held were released so none stays down: on an ownership switch (Reason=Switch, Peer = the previous owner; releases are injected locally or sent to it) or when a peer that pressed them on this PC disconnected (Reason=PeerLost, Peer = that peer). Released (count - never which keys), Peer, Reason.</summary>
     public static readonly EventId HeldInputReleased = new(3040, nameof(HeldInputReleased));
 
+    /// <summary>Information. The input desktop or the session changed (lock, unlock, UAC prompt, Ctrl+Alt+Del screen, session connect / disconnect), so the hook's modifier state was cleared and keys or buttons still recorded as held were released (each batch logged as 3040 with the same Reason). Reason (DesktopSwitch or a SessionSwitchReason name), ModifiersWereDown (true when a stale Ctrl / Alt / Shift was cleared).</summary>
+    public static readonly EventId InputStateReset = new(3041, nameof(InputStateReset));
+
     // ---- 4xxx: matrix ------------------------------------------------------
 
     /// <summary>Debug for Ignored and AlreadyPresent, Information for placements, Warning for NoRoom. A peer was placed in (or found in) the matrix. PeerId, Name, Placement (PeerPlacementKind name), SlotX, SlotY (-1 when not placed), Replaced (previous occupant, 0x00000000 when none).</summary>

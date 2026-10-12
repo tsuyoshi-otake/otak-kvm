@@ -348,6 +348,7 @@ otak-kvm ホスト A が Native ピア B と Legacy ピア XP の両方に接続
 ### 7.1 プロセス構成
 
 - **`OtakKvm.Service`**: Windows Service として SYSTEM 権限で常駐。入力フックと注入、ネットワーク通信を担当。UAC プロンプト表示中も動作する必要があるため SYSTEM 必須。
+- 対象は物理コンソールのセッションだけ。セッションエージェントはコンソールセッションに追従し、リモート デスクトップ (RDP) のセッションの入力はキャプチャしない。セキュアデスクトップ (UAC / ロック画面) の入力にも追従しない (#38)
 - **`OtakKvm.App`**: ユーザセッションで動く WinUI 3 設定 UI。Service の状態表示、ペアリング、Matrix 編集、自動更新の UI。
 
 ### 7.2 IPC
@@ -411,6 +412,8 @@ otak-kvm ホスト A が Native ピア B と Legacy ピア XP の両方に接続
 - 送信する入力の宛先 (`Target`) は入力を持っているマシン (`CursorOwnership.ActiveMachine`)。全員宛て (`MachineId.None`) は ALL PC モードのときだけ。3 台以上でも、入力を持っていないピアには届かない (#25)
 - キーとマウスボタンは `CapturedInputGate` を通す。押したキーの解放は、押したときの宛先に送る。入力の持ち主が変わったら、前の持ち主でまだ押されているキーとボタンを離す（自マシンなら解放を注入、ピアならそのピア宛てに解放を送る）。3040 HeldInputReleased (Reason=Switch) に件数を記録する (#9)
 - フックの `ModifierState` は切り替えでリセットしない。物理キーはまだ押されており、Ctrl+Alt を押したまま F2 → F3 と続けるホットキーはこの状態を使う
+- 入力デスクトップやセッションが変わったら（ロック画面、UAC、Ctrl+Alt+Del 画面、ロック解除、セッションの接続と切断）、`InputEngine.ResetInputState` が `ModifierState` を消し、押されたままと記録しているキーとボタンをすべて離す (#38)。その間フックには入力が届かず、ロック画面で離したキーの解放を見逃す。そのままだと、残った Ctrl+Alt と次の F1 がホットキーになる。デスクトップの切り替えは `DesktopSwitchWatcher`（`SetWinEventHook(EVENT_SYSTEM_DESKTOPSWITCH)`、フックと同じスレッド）、セッションの変化は `SystemEvents.SessionSwitch` で検知する。3041 InputStateReset に理由を記録し、離した分は 3040 に同じ理由で記録する
+- `GetAsyncKeyState` で修飾キーを確かめる方式は採らない。ピアが入力を持っている間は修飾キーを OS に渡さないので、OS の状態は「離されている」になり、Ctrl+Alt を押したままの連続ホットキーが壊れる
 - MWB の `InputHook.cs` が完成度高いので初版はほぼそのまま移植 (MIT, 帰属表記必須)
 
 ### 10.2 注入 (受信側)

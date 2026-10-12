@@ -540,6 +540,13 @@ internal sealed class KvmWorker(
         Action<IPeer> releaseHeldInput = remoteInput.ReleaseHeldFrom;
         bridge.PeerDetached += releaseHeldInput;
 
+        // Lock, unlock and session changes hide key-ups from the hooks, so
+        // the captured key state is cleared on each one (#38). Desktop
+        // switches (UAC, Ctrl+Alt+Del screen) are caught by the engine.
+        void OnSessionSwitch(object? _, Microsoft.Win32.SessionSwitchEventArgs args) =>
+            engine.ResetInputState(args.Reason.ToString());
+        Microsoft.Win32.SystemEvents.SessionSwitch += OnSessionSwitch;
+
         OtakKvm.Input.Switching.ScreenSaverGuard? screenSaverGuard = null;
         if (opts.BlockScreenSaverOnOtherMachines)
         {
@@ -661,6 +668,7 @@ internal sealed class KvmWorker(
         router.DeliverLocal = null;
         bridge.PeerDetached -= sessionLoss.OnPeerDetached;
         bridge.PeerDetached -= releaseHeldInput;
+        Microsoft.Win32.SystemEvents.SessionSwitch -= OnSessionSwitch;
 
         if (reconnectors.Count > 0)
         {

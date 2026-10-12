@@ -24,6 +24,10 @@ technical design.
 - Windows 10 21H2 or later (x64 / ARM64)
 - .NET 10 SDK (RC1 or later) for building
 - Administrative privilege to install the Windows Service
+- The physical console session. Input is captured and injected in the
+  session at the console only; Remote Desktop sessions are not
+  supported, and input on the lock screen or a UAC prompt is not
+  followed (key state is reset when such a screen appears).
 - Optional, to receive Ctrl+Alt+Delete from another PC: the
   `SoftwareSASGeneration` policy ("Disable or enable software Secure
   Attention Sequence" under Computer Configuration > Administrative
