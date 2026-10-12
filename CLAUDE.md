@@ -121,6 +121,12 @@ control commands; input events never cross the pipe.
 15100 is privileged-looking on some Windows hosts (`WSAEACCES 10013`
 bind error); dev builds move clipboard to 15198 to avoid the collision.
 
+The MSI's firewall exception (Service exe only) and `install-service.ps1`
+cover the domain and private profiles, never public (#33): a machine on a
+network Windows calls public gets no inbound connections. Both MWB
+listeners admit connections through `Server/InboundThrottle.cs` before
+any key derivation.
+
 `appsettings.Development.json` is local-only (git-ignored, excluded from the
 MSI) because it may hold a security code; copy
 `docs/appsettings.Development.example.json` to start one. Settings set by

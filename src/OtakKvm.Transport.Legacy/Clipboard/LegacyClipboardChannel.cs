@@ -121,6 +121,9 @@ public sealed record LegacyClipboardLimits(
 /// (<see cref="KvmLogEvents.ClipboardTransferReceived"/>) and handed to the
 /// caller, whose failure is logged here too. None of them stops the
 /// listener.</para>
+/// <para>An <see cref="InboundThrottle"/> admits each connection before
+/// scheme detection, until its handshake succeeds, and keeps rejection
+/// lines to one per source and minute (#33).</para>
 /// </remarks>
 public sealed class LegacyClipboardChannelServer : IAsyncDisposable
 {
@@ -131,14 +134,18 @@ public sealed class LegacyClipboardChannelServer : IAsyncDisposable
     private readonly ILogger _logger;
     private readonly Func<IPAddress, bool>? _inboundIpValidator;
     private readonly LegacyClipboardLimits _limits;
+    private readonly InboundThrottle _throttle;
     private volatile bool _stopped;
 
+    /// <param name="throttle">Admission and rejection-log limits; one with
+    /// <see cref="InboundThrottleLimits.Default"/> when null.</param>
     public LegacyClipboardChannelServer(
         LegacyPeerLite context,
         IPEndPoint endpoint,
         ILogger? logger = null,
         Func<IPAddress, bool>? inboundIpValidator = null,
-        LegacyClipboardLimits? limits = null)
+        LegacyClipboardLimits? limits = null,
+        InboundThrottle? throttle = null)
     {
         ArgumentNullException.ThrowIfNull(endpoint);
         _context = context ?? throw new ArgumentNullException(nameof(context));
@@ -147,6 +154,7 @@ public sealed class LegacyClipboardChannelServer : IAsyncDisposable
         _listener = LegacyListener.Create(endpoint);
         _logger = logger ?? NullLogger.Instance;
         _inboundIpValidator = inboundIpValidator;
+        _throttle = throttle ?? new InboundThrottle();
     }
 
     public IPEndPoint LocalEndPoint => (IPEndPoint)_listener.LocalEndpoint;
@@ -234,18 +242,31 @@ public sealed class LegacyClipboardChannelServer : IAsyncDisposable
             {
                 var remote = tcp.Client.RemoteEndPoint as IPEndPoint;
                 endpoint = EndpointText.Format(remote);
+                var address = remote is null ? null : LegacyListener.ClientAddress(remote);
                 if (_inboundIpValidator is not null
-                    && remote is not null
-                    && !_inboundIpValidator(LegacyListener.ClientAddress(remote)))
+                    && address is not null
+                    && !_inboundIpValidator(address))
                 {
-                    LogRejected(endpoint, "SubnetPolicy", startedAt);
+                    LogRejected(address, endpoint, "SubnetPolicy", startedAt);
                     return;
                 }
 
-                var outcome = await ReceiveAsync(tcp, startedAt, ct).ConfigureAwait(false);
+                InboundAdmission? admission = null;
+                if (address is not null && !_throttle.TryAdmit(address, out admission, out var refusal))
+                {
+                    LogRejected(address, endpoint, refusal, startedAt);
+                    return;
+                }
+
+                ReceiveOutcome outcome;
+                using (admission)
+                {
+                    outcome = await ReceiveAsync(tcp, admission, startedAt, ct).ConfigureAwait(false);
+                }
+
                 if (outcome.Transfer is not { } transfer)
                 {
-                    LogRejected(endpoint, outcome.Reason!, startedAt, outcome.Error);
+                    LogRejected(address, endpoint, outcome.Reason!, startedAt, outcome.Error);
                     return;
                 }
 
@@ -272,7 +293,10 @@ public sealed class LegacyClipboardChannelServer : IAsyncDisposable
     private readonly record struct ReceiveOutcome(
         LegacyClipboardTransfer? Transfer, MwbCompat Compat, string? Reason, Exception? Error);
 
-    private async Task<ReceiveOutcome> ReceiveAsync(TcpClient tcp, long startedAt, CancellationToken ct)
+    // Ends the admission with Succeed once the peer's handshake arrived;
+    // the caller disposes it, which counts every earlier end as a failure.
+    private async Task<ReceiveOutcome> ReceiveAsync(
+        TcpClient tcp, InboundAdmission? admission, long startedAt, CancellationToken ct)
     {
         tcp.NoDelay = true;
         var transferEnds = startedAt + (long)(_limits.TransferTimeout.TotalSeconds * Stopwatch.Frequency);
@@ -295,6 +319,7 @@ public sealed class LegacyClipboardChannelServer : IAsyncDisposable
             var outgoing = LegacyClipboardHandshake.Build(_context.SelfId, _context.SelfName);
             var peer = await LegacyClipboardHandshake.ExchangeAsync(streams.EncryptStream, dec, outgoing, deadline.Token)
                 .ConfigureAwait(false);
+            admission?.Succeed();
 
             var headerBuf = new byte[LegacyClipboardHeader.WireSize];
             await ReadExactlyAsync(dec, headerBuf, deadline.Token).ConfigureAwait(false);
@@ -377,13 +402,24 @@ public sealed class LegacyClipboardChannelServer : IAsyncDisposable
 
     private static TimeSpan Shorter(TimeSpan a, TimeSpan b) => a < b ? a : b;
 
-    private void LogRejected(string? endpoint, string reason, long startedAt, Exception? exception = null) =>
+    // One line per source and RejectLogInterval; NotLogged counts the
+    // rejections of that source left out since its previous line.
+    private void LogRejected(
+        IPAddress? address, string? endpoint, string reason, long startedAt, Exception? exception = null)
+    {
+        var notLogged = 0;
+        if (address is not null && !_throttle.ShouldLogRejection(address, out notLogged))
+        {
+            return;
+        }
+
         _logger.Log(
             reason is "SubnetPolicy" or "TooLarge" or "Error" ? LogLevel.Warning : LogLevel.Information,
             KvmLogEvents.ClipboardTransferRejected,
             exception,
-            "Rejected clipboard connection {Endpoint}: {Reason} after {ElapsedMs} ms",
-            endpoint, reason, ElapsedMs(startedAt));
+            "Rejected clipboard connection {Endpoint}: {Reason} after {ElapsedMs} ms ({NotLogged} not logged before)",
+            endpoint, reason, ElapsedMs(startedAt), notLogged);
+    }
 
     private static long ElapsedMs(long startedAt) =>
         (long)Stopwatch.GetElapsedTime(startedAt).TotalMilliseconds;

@@ -6,6 +6,7 @@ using Microsoft.Extensions.Logging;
 using OtakKvm.Core;
 using OtakKvm.Transport.Legacy.Clipboard;
 using OtakKvm.Transport.Legacy.Crypto;
+using OtakKvm.Transport.Legacy.Server;
 
 namespace OtakKvm.Transport.Legacy.Tests;
 
@@ -368,10 +369,11 @@ internal sealed class RunningClipboardServer : IAsyncDisposable
         ILogger? log = null,
         Func<IPAddress, bool>? validator = null,
         LegacyClipboardLimits? limits = null,
-        Func<LegacyClipboardTransfer, Task>? onTransfer = null)
+        Func<LegacyClipboardTransfer, Task>? onTransfer = null,
+        InboundThrottle? throttle = null)
     {
         var server = new LegacyClipboardChannelServer(
-            context, new IPEndPoint(IPAddress.Loopback, 0), log, validator, limits);
+            context, new IPEndPoint(IPAddress.Loopback, 0), log, validator, limits, throttle);
         server.Start();
         return new RunningClipboardServer(server, onTransfer);
     }

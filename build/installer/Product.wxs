@@ -59,8 +59,11 @@
     <ComponentGroup Id="ServiceFiles" Directory="ServiceFolder">
       <Component Id="ServiceExe" Bitness="always64">
         <File Id="ServiceExeFile" Source="$(PayloadDir)\service\OtakKvm.Service.exe" KeyPath="yes">
-          <!-- Inbound for this program only: MWB TCP 15100/15101, QUIC UDP 15201, mDNS UDP 5353. -->
-          <fw:FirewallException Id="ServiceFirewall" Name="otak-kvm Service" Scope="any" />
+          <!-- Inbound for this program only: MWB TCP 15100/15101, QUIC UDP 15201, mDNS UDP 5353.
+               Domain and private networks only, never public ones (#33). Not limited to the
+               local subnet: IP mappings and SameSubnetOnly=false allow peers beyond it. -->
+          <fw:FirewallException Id="ServiceFirewallDomain" Name="otak-kvm Service (domain)" Scope="any" Profile="domain" />
+          <fw:FirewallException Id="ServiceFirewallPrivate" Name="otak-kvm Service (private)" Scope="any" Profile="private" />
         </File>
 
         <ServiceInstall Id="ServiceInstall"
