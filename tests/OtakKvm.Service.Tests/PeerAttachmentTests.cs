@@ -184,6 +184,7 @@ public sealed class PeerAttachmentTests
     [InlineData(PeerPlacementKind.PlacedEmpty, LogLevel.Information)]
     [InlineData(PeerPlacementKind.ReplacedSameName, LogLevel.Information)]
     [InlineData(PeerPlacementKind.ReplacedStale, LogLevel.Information)]
+    [InlineData(PeerPlacementKind.MovedToSameName, LogLevel.Information)]
     public void Placement_IsLoggedAtItsLevel(PeerPlacementKind kind, LogLevel level)
     {
         var attachment = new PeerAttachment((_, _) => { }, _ => new PeerPlacement(kind, 2, 1), _log);

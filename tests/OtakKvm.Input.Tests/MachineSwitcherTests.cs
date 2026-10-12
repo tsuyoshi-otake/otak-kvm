@@ -182,19 +182,20 @@ public sealed class MachineSwitcherTests
     [Fact]
     public void SessionDroppingBetweenCheckAndSwitch_EndsBackOnLocal()
     {
-        // Reachable at the gate, gone by the post-commit re-check: the
-        // PeerDetached handler already ran against the old owner, so the
-        // switcher itself must bring control home.
+        // Reachable for the edge walk and at the gate, gone by the
+        // post-commit re-check: the PeerDetached handler already ran
+        // against the old owner, so the switcher itself must bring control
+        // home.
         var ownership = new CursorOwnership(SelfId);
         var matrix = BuildMatrix();
         var checks = 0;
         var switcher = new MachineSwitcher(
-            ownership, () => matrix, _ => { }, _ => { }, isReachable: _ => ++checks == 1);
+            ownership, () => matrix, _ => { }, _ => { }, isReachable: _ => ++checks <= 2);
 
         switcher.OnEdgeHit(RightEdgeHit()).ShouldBeFalse();
 
         ownership.ActiveMachine.ShouldBe(SelfId);
-        checks.ShouldBe(2);
+        checks.ShouldBe(3);
     }
 
     [Fact]
@@ -236,6 +237,23 @@ public sealed class MachineSwitcherTests
     }
 
     [Fact]
+    public void OnRemoteEdgeHit_TowardSelf_ReturnsLocal_WhenReachabilityKnowsOnlyPeers()
+    {
+        // The service asks the router, which has sessions for peers only, so
+        // this machine is never "reachable"; the edge must still lead home.
+        var ownership = new CursorOwnership(SelfId);
+        var matrix = BuildMatrix();
+        var switcher = new MachineSwitcher(
+            ownership, () => matrix, _ => { }, _ => { },
+            isReachable: id => id != SelfId, screenProvider: () => Screen1080);
+        switcher.OnEdgeHit(RightEdgeHit()).ShouldBeTrue();
+
+        switcher.OnRemoteEdgeHit(MachineMatrix.Direction.Left, perpendicular: 65535 / 4).ShouldBeTrue();
+
+        ownership.ActiveMachine.ShouldBe(SelfId);
+    }
+
+    [Fact]
     public void OnRemoteEdgeHit_TowardAnotherLivePeer_SwitchesWithEntryOnOppositeEdge()
     {
         var ownership = new CursorOwnership(SelfId);
@@ -264,6 +282,53 @@ public sealed class MachineSwitcherTests
         switcher.OnRemoteEdgeHit(MachineMatrix.Direction.Right, 1234).ShouldBeFalse();
 
         ownership.ActiveMachine.ShouldBe(PeerRight);
+    }
+
+    [Fact]
+    public void OnEdgeHit_PassesOverAPeerWithoutASession_ToTheLivePeerBehindIt()
+    {
+        // #11: PeerRight is the slot of a PC that is offline (or came back
+        // under a new id); it must not hide PeerFarRight.
+        var ownership = new CursorOwnership(SelfId);
+        var matrix = BuildRow();
+        var sent = new List<MachineFocusEvent>();
+        var switcher = new MachineSwitcher(
+            ownership, () => matrix, sent.Add, _ => { }, isReachable: id => id != PeerRight);
+
+        switcher.OnEdgeHit(RightEdgeHit()).ShouldBeTrue();
+
+        ownership.ActiveMachine.ShouldBe(PeerFarRight);
+        sent.ShouldHaveSingleItem().Target.ShouldBe(PeerFarRight);
+    }
+
+    [Fact]
+    public void OnEdgeHit_PassesOverAnEmptySlot()
+    {
+        var ownership = new CursorOwnership(SelfId);
+        var matrix = BuildRow().WithoutSlot(1, 0);
+        var switcher = new MachineSwitcher(ownership, () => matrix, _ => { }, _ => { });
+
+        switcher.OnEdgeHit(RightEdgeHit()).ShouldBeTrue();
+
+        ownership.ActiveMachine.ShouldBe(PeerFarRight);
+    }
+
+    [Fact]
+    public void OnRemoteEdgeHit_PassesOverAPeerWithoutASession_BackToSelf()
+    {
+        var ownership = new CursorOwnership(SelfId);
+        var matrix = BuildRow();
+        var parked = new List<(int x, int y)>();
+        var switcher = new MachineSwitcher(
+            ownership, () => matrix, _ => { }, parked.Add,
+            isReachable: id => id != PeerRight, screenProvider: () => Screen1080);
+        switcher.OnEdgeHit(RightEdgeHit()).ShouldBeTrue();
+        parked.Clear();
+
+        switcher.OnRemoteEdgeHit(MachineMatrix.Direction.Left, perpendicular: 65535 / 2).ShouldBeTrue();
+
+        ownership.ActiveMachine.ShouldBe(SelfId);
+        parked.ShouldHaveSingleItem().x.ShouldBe(1919 - MachineSwitcher.LocalEntryInsetPx);
     }
 
     [Fact]

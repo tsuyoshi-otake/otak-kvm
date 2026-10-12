@@ -236,7 +236,7 @@ The Exception property, when listed, is the top-level `Exception` string.
 | Id | Name | Level | Meaning | Properties |
 |---|---|---|---|---|
 | 3001 | SwitchDecision | Information (Warning when reverted) | A switch finished. | Target, Previous, Trigger (Edge / RemoteEdge / Hotkey / Api / SessionLoss / Revert / Unspecified), Result (Committed / RevertedSessionDropped) |
-| 3002 | SwitchRefused | Information for NoLiveSession, Debug for the other reasons (first of a streak, then at most once per window) | A switch attempt did not happen. | Target (0x00000000 when the edge had no target), Trigger, Reason (NoLiveSession / EasyMouseBlocked / NoNeighbour / NoMatrixSlot), Suppressed |
+| 3002 | SwitchRefused | Information for NoLiveSession, Debug for the other reasons (first of a streak, then at most once per window) | A switch attempt did not happen. An edge walks past empty slots and machines without a session (no wrap) to the first live machine; NoLiveNeighbour means machines lay beyond the edge but none was connected. | Target (0x00000000 when the edge had no target; for NoLiveNeighbour the nearest machine passed over), Trigger, Reason (NoLiveSession / EasyMouseBlocked / NoNeighbour / NoLiveNeighbour / NoMatrixSlot), Suppressed |
 | 3003 | SwitchRefusalsSuppressed | Same level as the matching 3002 | Refusals counted but not logged before the streak ended (a switch committed, or the window elapsed). | Target, Reason, Suppressed |
 | 3004 | OwnershipChanged | Information | Cursor ownership changed. | From, To, Cause (the switch trigger) |
 | 3005 | SwitchNoChange | Trace (only when the level is enabled) | A switch to the already-active machine was a no-op. | Target, Trigger |
@@ -255,10 +255,11 @@ The Exception property, when listed, is the top-level `Exception` string.
 
 | Id | Name | Level | Meaning | Properties |
 |---|---|---|---|---|
-| 4001 | MatrixPlacement | Debug for Ignored and AlreadyPresent, Information for placements, Warning for NoRoom | A peer was placed in (or found in) the matrix. | PeerId, Name, Placement (placement kind name), SlotX, SlotY (-1 when not placed), Replaced (previous occupant, 0x00000000 when none) |
+| 4001 | MatrixPlacement | Debug for Ignored and AlreadyPresent, Information for placements, Warning for NoRoom | A peer was placed in (or found in) the matrix. | PeerId, Name, Placement (placement kind name), SlotX, SlotY (-1 when not placed), Replaced (previous occupant, 0x00000000 when none; for MovedToSameName the disconnected machine of the same name whose slot the peer took, leaving its own slot empty) |
 | 4002 | MatrixFailed | Warning | matrix.json could not be used. Read: it is unreadable or not a valid layout (bad JSON, two slots at one place, a machine in two slots, a slot outside the size); a copy was kept as Backup and the layout starts empty. Write: the previous file is unchanged; a save from the App reports WriteFailed, a placement keeps the slot in memory and the next placement writes again. Backup: the copy of an unreadable file failed (then Read follows with Backup empty). | Path, Operation (Read, Write, Backup), Backup (`matrix.json.<UTC yyyyMMdd-HHmmss>.bak`, Read only), Exception |
 | 4003 | MatrixPlacementFailed | Warning | Placing a session in the matrix threw. The session stays connected and routes input; placement runs again when it next connects. A file that cannot be written is 4002, not this. | PeerId, Name, Exception |
 | 4004 | MatrixSaved | Information for Saved, Merged and Stale, Warning for Invalid and WriteFailed | The App saved the layout. Merged: peers connected while the user edited and were kept (Kept) or did not fit (Dropped). Stale: the edit started from a layout this process does not know (a restart, more than 32 changes since, or an App without revisions); nothing was stored and the App reloads. | Outcome, Width, Height, SlotCount, BaseRevision (the revision the edit started from, 0 when unknown), Revision (stored, or current when nothing was stored), Kept, Dropped, Exception (Invalid) |
+| 4005 | MatrixGhostsRemoved | Information | Slots of machines without a name that had not been connected for the retention (7 days) were removed while a peer was placed. Named, connected and this machine's slots are never removed. The last-seen time is kept per slot in matrix.json (`LastSeen`, written at most once a day per machine). | Count, RetentionDays, Ids |
 
 ### 5xxx IPC
 
@@ -376,10 +377,11 @@ script for a full day.)
 |---|---|
 | Cursor stuck on a remote machine | 3004 timeline, then 1003 / 1021 / 1022 of that machine, then 3020 (did control return?) |
 | Edge crossing and hotkeys stop working while the service runs | 3052 (the hooks went silent and were reinstalled; 3053 when they work again), 3051 (callbacks ran long, the usual reason Windows removes a hook), 3050 (callbacks threw), 3054 (the hooks never started) |
-| Switching does nothing | 3002 Reason: NoLiveSession (session is down), EasyMouseBlocked, NoNeighbour (no machine on that edge), NoMatrixSlot |
+| Switching does nothing | 3002 Reason: NoLiveSession (session is down), EasyMouseBlocked, NoNeighbour (no machine on that edge), NoLiveNeighbour (machines beyond the edge, none connected; Target is the nearest), NoMatrixSlot |
 | Input arrives twice on a remote machine | 9004 and the two 1001 lines (Direction, Endpoint) |
 | A peer connects but never gets input | 1007 (the bridge rejected the session; Outcome Redial means the reconnector dials again), 4003 (no matrix slot was saved) |
 | A saved layout is not what the App showed, or the layout came back empty | 4004 Outcome (Merged: peers that connected during the edit were added; Stale / Invalid / WriteFailed: nothing was stored), 4002 Operation Read with Backup (the old file is kept there) or Write |
+| A machine moved or disappeared from the layout | 4001 Placement ReplacedSameName / MovedToSameName (a reconnect under a new id took the slot of its disconnected namesake; Replaced names it), 4005 (a nameless machine away for 7 days was removed) |
 | A peer cannot connect to this machine | 1033 Reason for its address (SubnetPolicy, UnknownScheme, HandshakeTimeout); no 1033 or 1034 at all means the connection never reached the listener (firewall, port, address) |
 | A peer keeps reconnecting | 1015 Error text, 1016 DelayMs, 1021 / 1022 for the previous session; during a long outage one 1035 every 10 minutes (set `MinimumLevel` to `Verbose` to see every round) |
 | A configured PC never connects (tray icon red) | 9001 `Links[]` of that Target: Phase, Error and Since say what fails and since when; then that host's 1015 lines for the exact text. A listener that did not start is a 1xxx / service Error line at start (the tray names the port) |

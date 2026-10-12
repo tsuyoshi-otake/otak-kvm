@@ -18,6 +18,7 @@
 | D6 | 死んだ ID へ切り替わると入力が吸い込まれ、持ち主が切断しても戻らない | 切替時の到達性確認が無く、切断時の所有権回収も無かった | C_OWN_1, C_OWN_2 |
 | D7 | （実機では未観測。TLA+ が発見）① 再接続で置き換わった古いセッションの切断通知で、正常な相手から操作が戻る（F3/G2）② 切替と切断の競合で、ローカルに戻ってもカーソルが消えたまま（F6） | D6 修正後の切断ハンドラーが ID だけを見ており、確認と戻しが別ステップだった。カーソルの表示・非表示が遷移ごとの呼び出しで、所有権の書き込みと原子的でなかった | C_OWN_4, C_OWN_5 |
 | D8 | （実機では未観測。監査 #12 で発見）① App の配置を保存すると、編集中に接続したピアの配置が消える ② matrix.json の書き込み途中で落ちると、次の起動で配置が空になり、壊れたファイルも上書きで失われる ③ 同じ ID を 2 マスに置けた | `saveMatrix` が App の配置を改訂番号なしでそのまま上書きしていた。ファイルを直接上書きし、読めないファイルを退避していなかった。`MachineMatrix` と `ReadMatrix` が重複を拒否していなかった | C_MAT_7〜C_MAT_11 |
+| D9 | （監査 #11、実機の matrix.json とログで確認）① 16 マス中 13 マスが名前なしの幽霊で埋まり、新しい相手が NoRoom になる ② 幽霊の方向へ端を押すと NoLiveSession で 30 秒ごとに拒否が出るだけで、先の生きた相手へ進めない ③ 同名の PC が 2 台あると、生きている方のスロットを奪うことがある | MWB はハンドシェイクごとに MachineId を変える。古いセッションが外れる前に新しいセッションが置かれると、同名の置き換えは生きたスロットを避けて空きを使い、古い ID が名前なしで残った。幽霊を消す仕組みが無かった。`GetNeighbour` は隣の 1 マスだけを見て生死を問わず、同名の探索は順序のない辞書を回していた | C_MAT_12〜C_MAT_14, C_EDGE_2 |
 
 ## 2. 契約一覧（Forward: 契約 → 実装 → テスト）
 
@@ -52,7 +53,11 @@
 | C_MAT_9 | S+L | 書き込みに失敗した保存はメモリも変えない（WriteFailed）。接続による配置は書き込みに失敗してもメモリに残してセッションを止めず、次の接続で書き直す。書き込み済みで変化が無ければ書き直さない | `MatrixStore.Save`（書いてから反映）, `EnsurePeer` の `_unsaved` | `MatrixStoreSaveTests.Save_WhenTheFileCannotBeWritten_ChangesNothing_SoSavingAgainWorks`, `Placement_WhenTheFileCannotBeWritten_StillPlaces_AndTheNextConnectWritesIt`, `UnchangedPlacement_AfterASuccessfulWrite_DoesNotWriteAgain`, `PeerAttachmentTests.Inbound_UnwritableMatrixFile_KeepsTheSession_AndTheSlotInMemory` |
 | C_MAT_10 | S | 1 台は 1 マスだけ。同じ位置の 2 重指定と同じ ID の 2 マスは、IPC でもファイルでも拒否し、一部だけ取り込まない | `MachineMatrix` コンストラクター, `IpcPayloadReader.ReadMatrix` | `MachineMatrixTests.Constructor_RejectsAMachineInTwoSlots`, `WithSlot_PlacingAMachineASecondTime_Throws_AndEmptyCellsMayRepeat`, `IpcPayloadReaderTests.ReadMatrix_TwoSlotsAtOnePlace_Throws_InsteadOfKeepingTheLast`, `ReadMatrix_OneMachineInTwoSlots_Throws`, `MatrixFileTests.Load_InvalidLayout_IsBackedUpInsteadOfHalfLoaded` |
 | C_MAT_11 | S+L | `saveMatrix` は必ず Saved / Merged / Stale / Invalid / WriteFailed のどれかを返し、4004 に記録する（Invalid・WriteFailed は Warning）。App は Saved で改訂番号を進め、Merged・Stale では読み込み直し、Invalid・WriteFailed・未知の結果では編集を残して理由を出す | `MatrixIpcHandler`, `MatrixSaveResult.ParsedOutcome`, `MatrixViewModel.SaveAsync` | `MatrixIpcHandlerTests.*`（7 メソッド・18 ケース）, `IpcPayloadReaderTests.SaveMatrix_OverTheWire_KeepsTheRevision`, `MatrixViewModelTests.Save_Saved_TheNextSaveStartsFromTheStoredRevision`, `Save_Merged_ShowsWhatTheServiceStored_IncludingAPcThatConnectedMeanwhile`, `Save_Stale_ReloadsTheLatestLayout_AndAsksToPlaceAgain`, `Save_Invalid_KeepsTheEditsAndShowsTheServicesReason`, `Save_NotStored_KeepsTheEditsAndSaysWhy`（2 ケース） |
+| C_MAT_12 | L | 同名の相手が新しい ID で 10 回再接続しても（古いセッションと重なる場合を含む）、自機以外のスロットは 1 つ。古いセッションが生きている間は空きに置いて「待ち」にし、名前のスロットが空いたら 1 回だけ移る（`MovedToSameName`、4001 Information）。App の保存で置かれた相手と、行列から外れた相手は待ちを解除する | `MatrixStore.EnsurePeer` 規則 3–5, `_waiting`, `Save`, `Apply` | `MatrixStoreGhostTests.TenReconnectsUnderNewIds_LeaveOneSlot`, `TenOverlappingReconnects_LeaveOneSlot`, `WaitingPeer_MovesOnlyOnce`, `Save_PlacingTheWaitingPeer_StopsItFromMoving`, `WaitingPeer_RemovedFromTheLayout_DoesNotMoveAfterItIsPlacedAgain`, `StaleSave_ThatNeverShowedTheWaitingPeer_LetsItMoveLater`, `SessionLossHandlerTests.OverlappingReconnect_WithTheRealStore_LeavesOneSlot`, `PeerAttachmentTests.Placement_IsLoggedAtItsLevel`（MovedToSameName） |
+| C_MAT_13 | S | 同名の置き換えは、読み順 (y, x) で最初の「接続していないマシン」のスロットを使う。接続中のスロットは奪わない | `MatrixStore.FindSameName` | `MatrixStoreGhostTests.SameName_TakesTheFirstDisconnectedSlotInReadingOrder`, `LiveSessionsSlot_IsNeverTakenBySameName` |
+| C_MAT_14 | S/L | 名前なし・未接続で、最後に見てから 7 日以上たったスロットは、接続時の配置で削除する（4005）。名前付き・接続中・自機のスロットは残す。`LastSeen` は matrix.json に残り、再起動しても数え直さない。`LastSeen` の無い古いファイルは読み込んだ時刻から数え、次の接続でファイルに書く。同じマシンの `LastSeen` は 1 日に 1 回までしか書き直さない。NoRoom ではファイルを書かない | `MatrixStore.RemoveGhosts`, `Touch`, `SeenFor`, コンストラクターの `_unsaved`, `MatrixFile.Load` / `TryWrite` の `LastSeen` | `MatrixStoreGhostTests.NamelessMachinesAwayForTheRetention_AreRemoved_OthersStay`, `NamedConnectedAndSelfSlots_StayHoweverOld`, `ConnectedNamelessMachine_IsSeenWhenAnotherPeerConnects`, `FileWithoutLastSeen_CountsFromLoad`, `LastSeen_SurvivesARestart`, `LastSeen_IsWrittenAtMostOncePerResolution`, `NoRoom_DoesNotRewriteTheFile`, `MatrixFileTests.Write_ThenLoad_KeepsLastSeen`, `FileWithoutLastSeen_LoadsWithNone` |
 | C_EDGE_1 | S+L | 端イベントは「外向きに動き、かつ境界上で止まった」ときだけ出す。内向き・境界沿いでは出さない | `RemotePointerAccumulator.Apply` | `RemotePointerAccumulatorTests.*` |
+| C_EDGE_2 | L/O | 端は空きマスとセッションの無いマシンを飛ばし、最初に使えるマシン（自機は常に使える）へ移る。折り返さない。使えるマシンが無ければ、飛ばした中で一番近いマシンを Target にして NoLiveNeighbour（Debug）で拒否し、飛ばしたものも無ければ NoNeighbour | `MachineMatrix.FindNeighbour`, `MachineSwitcher.IsUsableNeighbour` / `RefuseEdge` | `MachineMatrixNeighbourTests.FindNeighbour_*`（11 件）, `MachineSwitcherTests.OnEdgeHit_PassesOverAPeerWithoutASession_ToTheLivePeerBehindIt`, `OnEdgeHit_PassesOverAnEmptySlot`, `OnRemoteEdgeHit_PassesOverAPeerWithoutASession_BackToSelf`, `OnRemoteEdgeHit_TowardSelf_ReturnsLocal_WhenReachabilityKnowsOnlyPeers`, `MachineSwitcherDiagnosticsTests.ScreenEdgeWithOnlyOfflinePeersBeyond_IsRefusedAtDebug_NamingTheNearest`, `RemoteEdgeWithOnlyOfflinePeersBeyond_IsRefusedAtDebug_NamingTheNearest` |
 
 ## 3. 検出証拠（fail-before / ミューテーション）
 
@@ -166,6 +171,46 @@ M30・M30c の再試験は、どちらもアサーション失敗による検出
 | A6 | S | 読み込んだ改訂番号を覚えない | 3 件（`Save_Merged_ShowsWhatTheServiceStored_IncludingAPcThatConnectedMeanwhile` ほか） | C_MAT_11 |
 
 `Flush(true)` だけを外す欠陥は、テストでは観測できない（電源断を模擬しない）ため注入していない。X12 は一時ファイルとフラッシュをまとめて外したもの。
+
+#### #11 幽霊スロット（2026-10-12、作業ツリー上）
+
+- 作業ツリーに 1 件ずつ注入し、該当プロジェクトをビルドして関連テスト（Core `MachineMatrix*` 20 件、Input `MachineSwitcher*` 38 件、Service の matrix・切断・配置ログ 69 件）を流し、元に戻した。
+- 最初の実行では 28 件中 26 件が KILLED、2 件（S2・G14）が SURVIVED。どちらもテストの不足だったので、テストを 1 件ずつ足して同じ欠陥を入れ直し、2 件とも KILLED になった（下表は入れ直した後の結果）。コンパイルエラー 0。どれもアサーション失敗による検出。
+  - S2: 既存のテストはどれも到達判定が自機に true を返していた。本番の判定（`router.HasPeer`）は自機に false を返すので、自機を「使える」から外すと、リモートから自機へ戻れなくなる
+  - G14: 待ちの相手が行列から外れても待ちが残る欠陥。外れた後に普通の新しい相手として置かれ、別の同名セッションの待ち先が空いたときにだけ表に出る
+- 累計スコアには含めない（ツリーも選び方も違うため）。
+
+| ID | 種別 | 注入した欠陥 | 検出したテスト（代表） | 契約 |
+|---|---|---|---|---|
+| K1 | S | `FindNeighbour` が使えるかを問わない | 4 件（`FindNeighbour_PassesOverAMachineThatIsNotUsable_AndNamesIt` ほか） | C_EDGE_2 |
+| K2 | L | 空きマスで探索をやめる | `FindNeighbour_PassesOverEmptyCells_WithoutNamingThem` | C_EDGE_2 |
+| K3 | O | 飛ばした中で一番遠いマシンを名乗る | `FindNeighbour_NothingUsableBeyond_ReturnsNone_AndNamesTheNearestSkipped` | C_EDGE_2 |
+| K4 | S | 探索を出発点のマス自身から始める | 9 件（`FindNeighbour_AllUsable_SkipsNothing` ほか） | C_EDGE_2 |
+| K5 | S | 上方向を下向きに進む | `FindNeighbour_WalksColumns_TheSameWay` | C_EDGE_2 |
+| S1 | S | 行列にいるマシンをすべて使えるとする | 6 件（`OnEdgeHit_PassesOverAPeerWithoutASession_ToTheLivePeerBehindIt` ほか） | C_EDGE_2 |
+| S2 | L | 自機を使えるマシンに含めない | `OnRemoteEdgeHit_TowardSelf_ReturnsLocal_WhenReachabilityKnowsOnlyPeers`（追加） | C_EDGE_2 |
+| S3 | O | 飛ばしたマシンがあっても NoNeighbour で拒否する | `ScreenEdgeWithOnlyOfflinePeersBeyond_IsRefusedAtDebug_NamingTheNearest`, `RemoteEdgeWithOnlyOfflinePeersBeyond_IsRefusedAtDebug_NamingTheNearest` | C_EDGE_2 |
+| S4 | O | NoLiveNeighbour の Target を空にする | 同上 2 件 | C_EDGE_2 |
+| S5 | O | NoLiveNeighbour を Information で出す | 同上 2 件 | C_EDGE_2 |
+| G1 | S | ちょうど 7 日のスロットを残す（`<=`） | `NamelessMachinesAwayForTheRetention_AreRemoved_OthersStay` ほか 2 件 | C_MAT_14 |
+| G2 | S | 名前付きのスロットも消す | `NamedConnectedAndSelfSlots_StayHoweverOld` | C_MAT_14 |
+| G3 | S | 接続中のマシンを未接続として扱う | `ConnectedNamelessMachine_IsSeenWhenAnotherPeerConnects`, `NamedConnectedAndSelfSlots_StayHoweverOld` | C_MAT_14 |
+| G4 | L | 接続中のマシンの `LastSeen` を更新しない | `ConnectedNamelessMachine_IsSeenWhenAnotherPeerConnects` | C_MAT_14 |
+| G5 | S | ちょうど 1 日では `LastSeen` を書き直さない（`<=`） | `LastSeen_IsWrittenAtMostOncePerResolution` | C_MAT_14 |
+| G6 | S | 接続のたびに `LastSeen` を書き直す | `LastSeen_IsWrittenAtMostOncePerResolution`, `MatrixStoreSaveTests.UnchangedPlacement_AfterASuccessfulWrite_DoesNotWriteAgain` | C_MAT_14 |
+| G7 | L | `LastSeen` の無い古いファイルに時刻を書き足さない | `LastSeen_SurvivesARestart` | C_MAT_14 |
+| G8 | S | 同名のスロットを読み順の逆から探す | `SameName_TakesTheFirstDisconnectedSlotInReadingOrder` | C_MAT_13 |
+| G8b | S | 同名のスロットを辞書の順（順序なし）で探す | `SameName_TakesTheFirstDisconnectedSlotInReadingOrder` | C_MAT_13 |
+| G9 | S | 接続中の同名スロットも奪う | 7 件（`LiveSessionsSlot_IsNeverTakenBySameName` ほか） | C_MAT_13 |
+| G10 | L | 同名のスロットが全部生きていても待ちにしない | 4 件（`TenOverlappingReconnects_LeaveOneSlot`, `SessionLossHandlerTests.OverlappingReconnect_WithTheRealStore_LeavesOneSlot` ほか） | C_MAT_12 |
+| G11 | S | 移った後も待ちに残す | `WaitingPeer_MovesOnlyOnce` | C_MAT_12 |
+| G12 | S | App の保存で置かれても待ちを解除しない | `Save_PlacingTheWaitingPeer_StopsItFromMoving` | C_MAT_12 |
+| G13 | L | App の保存で待ちをすべて解除する | `StaleSave_ThatNeverShowedTheWaitingPeer_LetsItMoveLater` | C_MAT_12 |
+| G14 | S | 行列から外れた相手の待ちを解除しない | `WaitingPeer_RemovedFromTheLayout_DoesNotMoveAfterItIsPlacedAgain`（追加） | C_MAT_12 |
+| G15 | S | 移った相手の古い名前を残す | `TenOverlappingReconnects_LeaveOneSlot` | C_MAT_12 |
+| G16 | S | 自機のスロットも幽霊として消す | `FileWithoutLastSeen_CountsFromLoad`, `LastSeen_SurvivesARestart`, `NamedConnectedAndSelfSlots_StayHoweverOld` | C_MAT_14 |
+| F1 | L | ファイルの `LastSeen` を読まない | `MatrixFileTests.Write_ThenLoad_KeepsLastSeen` ほか 2 件 | C_MAT_14 |
+| F2 | L | `LastSeen` をファイルに書かない | `MatrixFileTests.Write_ThenLoad_KeepsLastSeen` ほか 3 件 | C_MAT_14 |
 
 #### 累計スコア
 
@@ -283,6 +328,7 @@ M3 は第 2 ラウンドの結果（KILLED）で 1 回だけ数える。第 1 �
 5. 相手側に居る状態で LAN ケーブルを抜き、数秒以内にこのマシンへ操作が戻ることを確認する。
 6. ケーブルを戻し、再接続のログ（[LOGGING.md](LOGGING.md)）が出て、再び端越えできることを確認する。
 7. 相手側に居る間はこのマシンのカーソルが消え、手順 4・5 のどちらで戻ってもカーソルが表示されることを確認する（`HideCursorWhenRemote` 既定 true）。
+8. （#11）相手の MWB を 10 回再起動（または切断・再接続）し、App の配置画面で相手のスロットが 1 つのままであることを確認する。既存の幽霊スロットは、更新後 7 日たってから最初の接続で消え、4005 が出る。それまでの間も、幽霊の方向へ端を押すと先の生きた相手へ進むか、3002 Reason NoLiveNeighbour（Debug）が出ることを確認する。
 
 ## 7. 残存リスク（未対応・未検証）
 
@@ -303,4 +349,8 @@ M3 は第 2 ラウンドの結果（KILLED）で 1 回だけ数える。第 1 �
 | `saveMatrix` の大きさ | 幅・高さに上限が無い。極端に大きな配置を送ると、空きマスの探索（`TryFindEmpty`）とファイルが大きくなる。呼べるのはパイプに接続できる INTERACTIVE ユーザーだけ | 未対応 |
 | matrix.json の `.bak` | 読めないファイルの写しは時刻付きで残し、自動では消さない。壊れたファイルが繰り返し見つかると増える（1 個は数 KB） | 未対応 |
 | App と Service の版の食い違い | `saveMatrix` の返り値は #12 で bool から結果レコードに変わった。同じ MSI で配るため通常は一致するが、古い App と新しい Service を組み合わせると App は保存結果を読めない | 設計上の前提（同梱） |
+| #11 同名の別 PC | MWB の相手は名前でしか見分けない（ID は接続ごとに変わる）。同じ名前の PC が 2 台あると、片方が切断中のときにもう片方がそのスロットへ移り、2 台の位置が入れ替わることがある。生きているスロットは奪わない | 設計上の制約 |
+| #11 名前なしのマシンの削除 | 名前の無いマシンは 7 日接続しないとスロットを失う（名前を送らない相手を含む）。削除は接続時の配置でだけ走り、起動時や定期的には走らない。App で 7 日経過前の配置を保存すると、その時点の幽霊が戻り、そこから 7 日数え直す | 仕様（7 日は定数） |
+| #11 待ちの状態 | 同名のスロットが空くのを待つ状態はメモリだけに持つ。Service を再起動すると忘れ、その相手は置かれた空きマスに残る | 未対応（影響は配置の位置だけ） |
+| #11 端の移動の変化 | 端は空きマスと切断中のマシンを飛ばすようになった。間を空けて並べた配置では、以前は止まっていた端が先のマシンへ進む。切断中の名前付きマシンに向けた端の拒否は Information の NoLiveSession から Debug の NoLiveNeighbour に変わった | 仕様変更（実機未確認） |
 | 切断ハンドラーの例外 | `BridgeService` はハンドラーの例外をログ（`PeerDetachedHandlerFailed`）に記録して握りつぶす。`ReturnLocalIfUnreachable` が例外を投げた場合、所有権は死んだ ID に残る（モデルは例外を仮定していない） | 未検証（ログで検出可能） |

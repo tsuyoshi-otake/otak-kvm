@@ -62,6 +62,9 @@ public sealed class MachineSwitcher
         EasyMouseBlocked,
         NoNeighbour,
         NoMatrixSlot,
+
+        /// <summary>The edge has machines beyond it, but none with a live session (#11).</summary>
+        NoLiveNeighbour,
     }
 
     /// <summary>
@@ -181,8 +184,9 @@ public sealed class MachineSwitcher
     public bool HideCursorWhenRemote { get; set; }
 
     /// <summary>
-    /// Handle an edge-hit. If the matrix has a neighbour in the given
-    /// direction AND it is not us, switch focus.
+    /// Handle an edge-hit: switch to the first machine with a live session
+    /// in the given direction, passing over empty slots and peers without
+    /// one (<see cref="MachineMatrix.FindNeighbour"/>, #11).
     /// </summary>
     public bool OnEdgeHit(EdgeHitInfo hit)
     {
@@ -193,10 +197,10 @@ public sealed class MachineSwitcher
         }
 
         var matrix = _matrixProvider();
-        var neighbour = matrix.GetNeighbour(_ownership.Self, hit.Direction);
+        var neighbour = matrix.FindNeighbour(_ownership.Self, hit.Direction, IsUsableNeighbour, out var skipped);
         if (neighbour == MachineId.None || neighbour == _ownership.Self)
         {
-            Refuse(MachineId.None, SwitchTrigger.Edge, SwitchRefusalReason.NoNeighbour);
+            RefuseEdge(skipped, SwitchTrigger.Edge);
             return false;
         }
 
@@ -206,10 +210,11 @@ public sealed class MachineSwitcher
     /// <summary>
     /// Handle a push past the edge of the <i>remote</i> screen that
     /// currently owns input (detected by the input engine's remote-pointer
-    /// tracking). The matrix neighbour of the active machine in that
-    /// direction decides: self → control comes home and the local cursor
-    /// lands on the matching edge; another reachable peer → switch to it;
-    /// nothing / unreachable → stay.
+    /// tracking). The first usable machine past the active one in that
+    /// direction decides (<see cref="MachineMatrix.FindNeighbour"/>; empty
+    /// slots and peers without a session are passed over, #11): self →
+    /// control comes home and the local cursor lands on the matching edge;
+    /// another reachable peer → switch to it; nothing → stay.
     /// </summary>
     /// <param name="perpendicular">
     /// Normalized remote cursor coordinate along the edge (Y for left/right,
@@ -239,10 +244,10 @@ public sealed class MachineSwitcher
             return false;
         }
 
-        var neighbour = _matrixProvider().GetNeighbour(active, direction);
+        var neighbour = _matrixProvider().FindNeighbour(active, direction, IsUsableNeighbour, out var skipped);
         if (neighbour == MachineId.None)
         {
-            Refuse(MachineId.None, SwitchTrigger.RemoteEdge, SwitchRefusalReason.NoNeighbour);
+            RefuseEdge(skipped, SwitchTrigger.RemoteEdge);
             return false;
         }
 
@@ -362,6 +367,24 @@ public sealed class MachineSwitcher
     private bool IsRemote(MachineId id) => id != _ownership.Self && id != MachineId.None;
 
     private bool IsReachable(MachineId id) => _isReachable is null || _isReachable(id);
+
+    // An edge leads to this machine or to a peer with a live session; the
+    // switch itself checks the peer again under the gate.
+    private bool IsUsableNeighbour(MachineId id) => id == _ownership.Self || IsReachable(id);
+
+    // Nothing usable past the edge: name the nearest offline machine when
+    // there was one, so a refusal shows why the cursor stayed.
+    private void RefuseEdge(MachineId skipped, SwitchTrigger trigger)
+    {
+        if (skipped == MachineId.None)
+        {
+            Refuse(MachineId.None, trigger, SwitchRefusalReason.NoNeighbour);
+        }
+        else
+        {
+            Refuse(skipped, trigger, SwitchRefusalReason.NoLiveNeighbour);
+        }
+    }
 
     private bool SwitchTo(MachineId target, (int nx, int ny)? entry, SwitchTrigger trigger)
     {
@@ -487,8 +510,10 @@ public sealed class MachineSwitcher
             "{Suppressed} further refusal(s) of switch to {Target} not logged: {Reason}",
             suppressed, target, reason);
 
-    // A missing session is a fault worth seeing at the default level; the other
-    // refusals are normal operation (cursor resting on an edge, Easy Mouse off).
+    // A missing session the user asked for (hotkey, API, a peer that dropped
+    // while chosen) is a fault worth seeing at the default level; the other
+    // refusals are normal operation (cursor resting on an edge, Easy Mouse off,
+    // an offline PC beyond an edge, #11).
     private static LogLevel RefusalLevel(SwitchRefusalReason reason) =>
         reason == SwitchRefusalReason.NoLiveSession ? LogLevel.Information : LogLevel.Debug;
 

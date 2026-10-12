@@ -80,7 +80,7 @@ public sealed class MachineSwitcherAtomicityTests
         var checks = 0;
         var switcher = new MachineSwitcher(
             ownership, () => matrix, _ => { }, _ => { },
-            isReachable: _ => ++checks == 1,
+            isReachable: _ => ++checks <= 2,
             screenProvider: () => Screen1080, setCursorHidden: applied.Add)
         {
             HideCursorWhenRemote = true,

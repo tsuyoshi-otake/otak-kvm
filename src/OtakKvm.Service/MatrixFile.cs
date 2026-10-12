@@ -82,6 +82,7 @@ internal sealed class MatrixFile
 
             var slots = ImmutableDictionary.CreateBuilder<(int, int), MachineId>();
             var names = ImmutableDictionary.CreateBuilder<MachineId, string>();
+            var seen = ImmutableDictionary.CreateBuilder<MachineId, DateTimeOffset>();
             foreach (var s in dto.Slots ?? [])
             {
                 if (slots.ContainsKey((s.X, s.Y)))
@@ -95,10 +96,16 @@ internal sealed class MatrixFile
                 {
                     names[id] = s.Name;
                 }
+
+                if (s.LastSeen is { } lastSeen)
+                {
+                    seen[id] = lastSeen;
+                }
             }
 
             // Throws for a slot out of bounds or a machine in two slots.
-            return new StoredMatrix(new MachineMatrix(dto.Width, dto.Height, slots.ToImmutable()), names.ToImmutable());
+            return new StoredMatrix(
+                new MachineMatrix(dto.Width, dto.Height, slots.ToImmutable()), names.ToImmutable(), seen.ToImmutable());
         }
         catch (Exception ex)
         {
@@ -115,11 +122,15 @@ internal sealed class MatrixFile
     }
 
     /// <summary>
-    /// Replace the file with <paramref name="matrix"/> and the names of the
-    /// machines in it. <see langword="false"/> (and 4002 logged) when it
-    /// could not be written; the previous file is then unchanged.
+    /// Replace the file with <paramref name="matrix"/> and the names and
+    /// last-seen times of the machines in it. <see langword="false"/> (and
+    /// 4002 logged) when it could not be written; the previous file is then
+    /// unchanged.
     /// </summary>
-    public bool TryWrite(MachineMatrix matrix, IReadOnlyDictionary<MachineId, string> names)
+    public bool TryWrite(
+        MachineMatrix matrix,
+        IReadOnlyDictionary<MachineId, string> names,
+        IReadOnlyDictionary<MachineId, DateTimeOffset>? lastSeen = null)
     {
         ArgumentNullException.ThrowIfNull(matrix);
         ArgumentNullException.ThrowIfNull(names);
@@ -134,7 +145,8 @@ internal sealed class MatrixFile
                         kvp.Key.X,
                         kvp.Key.Y,
                         kvp.Value.Value,
-                        names.TryGetValue(kvp.Value, out var name) ? name : null))]);
+                        names.TryGetValue(kvp.Value, out var name) ? name : null,
+                        lastSeen is not null && lastSeen.TryGetValue(kvp.Value, out var seen) ? seen : null))]);
             var bytes = JsonSerializer.SerializeToUtf8Bytes(dto, SerializerOptions);
             using (var stream = _openTemp(TempPath))
             {
@@ -199,10 +211,14 @@ internal sealed class MatrixFile
 
     private sealed record MatrixDto(int Width, int Height, IReadOnlyList<SlotDto>? Slots);
 
-    // Name is optional so matrix.json files written before names were
-    // persisted still load.
-    private sealed record SlotDto(int X, int Y, uint MachineId, string? Name = null);
+    // Name and LastSeen are optional so matrix.json files written before
+    // they were persisted still load.
+    private sealed record SlotDto(int X, int Y, uint MachineId, string? Name = null, DateTimeOffset? LastSeen = null);
 }
 
 /// <summary>A layout read back from matrix.json.</summary>
-internal sealed record StoredMatrix(MachineMatrix Matrix, ImmutableDictionary<MachineId, string> Names);
+/// <param name="LastSeen">When each machine was last seen connected; machines from older files have no entry.</param>
+internal sealed record StoredMatrix(
+    MachineMatrix Matrix,
+    ImmutableDictionary<MachineId, string> Names,
+    ImmutableDictionary<MachineId, DateTimeOffset> LastSeen);

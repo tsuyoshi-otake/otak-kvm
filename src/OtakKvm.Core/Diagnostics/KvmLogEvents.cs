@@ -161,7 +161,7 @@ public static class KvmLogEvents
     /// <summary>Information (Warning when reverted). A switch finished. Target, Previous, Trigger (Edge | RemoteEdge | Hotkey | Api | SessionLoss | Revert | Unspecified), Result (Committed | RevertedSessionDropped).</summary>
     public static readonly EventId SwitchDecision = new(3001, nameof(SwitchDecision));
 
-    /// <summary>Information for NoLiveSession, Debug for the other reasons (first of a streak, then at most once per window). A switch attempt did not happen. Target, Trigger, Reason (NoLiveSession | EasyMouseBlocked | NoNeighbour | NoMatrixSlot), Suppressed (refusals since the last report).</summary>
+    /// <summary>Information for NoLiveSession, Debug for the other reasons (first of a streak, then at most once per window). A switch attempt did not happen. Target, Trigger, Reason (NoLiveSession | EasyMouseBlocked | NoNeighbour | NoMatrixSlot | NoLiveNeighbour: an edge with machines beyond it but none connected; Target is the nearest), Suppressed (refusals since the last report).</summary>
     public static readonly EventId SwitchRefused = new(3002, nameof(SwitchRefused));
 
     /// <summary>Same level as the matching <see cref="SwitchRefused"/>. Refusals counted but not logged before the streak ended (a switch committed, or the window elapsed). Target, Reason, Suppressed.</summary>
@@ -205,7 +205,7 @@ public static class KvmLogEvents
 
     // ---- 4xxx: matrix ------------------------------------------------------
 
-    /// <summary>Debug for Ignored and AlreadyPresent, Information for placements, Warning for NoRoom. A peer was placed in (or found in) the matrix. PeerId, Name, Placement (PeerPlacementKind name), SlotX, SlotY (-1 when not placed), Replaced (previous occupant, 0x00000000 when none).</summary>
+    /// <summary>Debug for Ignored and AlreadyPresent, Information for placements, Warning for NoRoom. A peer was placed in (or found in) the matrix. PeerId, Name, Placement (PeerPlacementKind name), SlotX, SlotY (-1 when not placed), Replaced (previous occupant, 0x00000000 when none; for MovedToSameName the disconnected session whose slot it took).</summary>
     public static readonly EventId MatrixPlacement = new(4001, nameof(MatrixPlacement));
 
     /// <summary>Warning. matrix.json could not be used. Operation Read: unreadable or not a valid layout; a copy was kept as Backup (null when the copy failed too) and the layout starts empty. Operation Write: the previous file is unchanged (the layout in memory still applies; the next placement writes again). Operation Backup: the copy of an unreadable file failed. Path, Operation (Read | Write | Backup), Backup, Exception.</summary>
@@ -216,6 +216,9 @@ public static class KvmLogEvents
 
     /// <summary>Information for Saved, Merged and Stale, Warning for Invalid and WriteFailed. The App saved the layout (saveMatrix). Outcome (MatrixSaveOutcome name), BaseRevision (the revision the edit started from), Revision (stored, or current when nothing was stored), SlotCount (slots sent), Kept (peers placed since BaseRevision that were added), Dropped (such peers that did not fit), Exception for Invalid.</summary>
     public static readonly EventId MatrixSaved = new(4004, nameof(MatrixSaved));
+
+    /// <summary>Information. Nameless machines that were not connected for the retention period (7 days) were taken out of the matrix when a peer connected (#11). Count, RetentionDays, Ids (comma-separated).</summary>
+    public static readonly EventId MatrixGhostsRemoved = new(4005, nameof(MatrixGhostsRemoved));
 
     // ---- 5xxx: IPC ---------------------------------------------------------
 

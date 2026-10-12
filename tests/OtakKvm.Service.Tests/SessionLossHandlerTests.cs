@@ -116,6 +116,38 @@ public sealed class SessionLossHandlerTests
         entry.Prop<string>("Name").ShouldBe("laptop");
     }
 
+    [Fact]
+    public void OverlappingReconnect_WithTheRealStore_LeavesOneSlot()
+    {
+        // #11 end to end: the new session is placed while the old one still
+        // holds the name's slot, then the old one detaches (router removal
+        // first) and the handler places the new one again.
+        var root = Path.Combine(Path.GetTempPath(), "otak-kvm-tests-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        try
+        {
+            var store = new MatrixStore(Path.Combine(root, "matrix.json"));
+            var old = new StubPeer(PeerA, "laptop");
+            var successor = new StubPeer(PeerB, "laptop");
+            var live = new List<IPeer> { old };
+            void Place(IPeer p) => store.EnsurePeer(Self, p.Id, p.DisplayName, id => live.Exists(l => l.Id == id));
+            Place(old);
+            live.Add(successor);
+            Place(successor);
+            store.Current.Slots.Count.ShouldBe(3);
+
+            live.Remove(old);
+            new SessionLossHandler(_ => false, () => live, Place).OnPeerDetached(old);
+
+            store.Current.Slots.Count.ShouldBe(2);
+            store.Current.At(1, 0).ShouldBe(PeerB);
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
     // Matrix Self(0,0) | owner(1,0); the owner's session is live and owns input.
     private static (CursorOwnership Ownership, MachineSwitcher Switcher, List<IPeer> Live) SwitcherOwnedBy(
         MachineId owner, out IPeer session)

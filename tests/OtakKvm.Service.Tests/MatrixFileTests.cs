@@ -62,6 +62,27 @@ public sealed class MatrixFileTests : IDisposable
     }
 
     [Fact]
+    public void Write_ThenLoad_KeepsLastSeen()
+    {
+        var seen = new Dictionary<MachineId, DateTimeOffset> { [Self] = Now, [PeerB] = Now.AddDays(-3) };
+
+        NewFile().TryWrite(TwoMachines(), new Dictionary<MachineId, string>(), seen).ShouldBeTrue();
+
+        NewFile().Load().ShouldNotBeNull().LastSeen.ShouldBe(seen);
+    }
+
+    [Fact]
+    public void FileWithoutLastSeen_LoadsWithNone()
+    {
+        NewFile().TryWrite(TwoMachines(), new Dictionary<MachineId, string> { [PeerB] = "pc-b" }).ShouldBeTrue();
+
+        var stored = NewFile().Load().ShouldNotBeNull();
+
+        stored.LastSeen.ShouldBeEmpty();
+        stored.Names[PeerB].ShouldBe("pc-b");
+    }
+
+    [Fact]
     public void Write_FailingHalfway_KeepsThePreviousFile_RemovesTheTemp_AndLogsWrite()
     {
         NewFile().TryWrite(TwoMachines(), ImmutableDictionary<MachineId, string>.Empty).ShouldBeTrue();

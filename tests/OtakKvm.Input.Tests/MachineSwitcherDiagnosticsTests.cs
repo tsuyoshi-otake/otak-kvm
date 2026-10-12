@@ -34,12 +34,13 @@ public sealed class MachineSwitcherDiagnosticsTests
         DiagnosticLogCapture<MachineSwitcher> Log,
         DiagnosticManualClock Clock);
 
-    private static Rig NewRig(Func<MachineId, bool>? isReachable = null, LogLevel level = LogLevel.Trace)
+    private static Rig NewRig(
+        Func<MachineId, bool>? isReachable = null, LogLevel level = LogLevel.Trace, MachineMatrix? matrix = null)
     {
         var ownership = new CursorOwnership(SelfId);
         var log = new DiagnosticLogCapture<MachineSwitcher>(level);
         var clock = new DiagnosticManualClock();
-        var matrix = Matrix();
+        matrix ??= Matrix();
         var switcher = new MachineSwitcher(
             ownership,
             () => matrix,
@@ -163,6 +164,44 @@ public sealed class MachineSwitcherDiagnosticsTests
         refusal.Prop<object>("Reason").ToString().ShouldBe("NoNeighbour");
         refusal.Prop<SwitchTrigger>("Trigger").ShouldBe(SwitchTrigger.Edge);
         rig.Switcher.RefusedAttempts.ShouldBe(3);
+    }
+
+    [Fact]
+    public void ScreenEdgeWithOnlyOfflinePeersBeyond_IsRefusedAtDebug_NamingTheNearest()
+    {
+        // #11: a PC beyond an edge that is asleep is normal operation, not a
+        // fault; the line still says which machine the cursor would reach.
+        var rig = NewRig(isReachable: _ => false);
+
+        for (var i = 0; i < 3; i++)
+        {
+            rig.Switcher.OnEdgeHit(Hit(MachineMatrix.Direction.Right)).ShouldBeFalse();
+        }
+
+        var refusal = rig.Log.WithId(KvmLogEvents.SwitchRefused.Id).ShouldHaveSingleItem();
+        refusal.Level.ShouldBe(LogLevel.Debug);
+        refusal.Prop<object>("Reason").ToString().ShouldBe("NoLiveNeighbour");
+        refusal.Prop<MachineId>("Target").ShouldBe(PeerRight);
+        refusal.Prop<SwitchTrigger>("Trigger").ShouldBe(SwitchTrigger.Edge);
+        rig.Switcher.RefusedAttempts.ShouldBe(3);
+        rig.Ownership.ActiveMachine.ShouldBe(SelfId);
+    }
+
+    [Fact]
+    public void RemoteEdgeWithOnlyOfflinePeersBeyond_IsRefusedAtDebug_NamingTheNearest()
+    {
+        var peerFar = new MachineId(0x44444444u);
+        var rig = NewRig(isReachable: id => id != peerFar, matrix: Matrix().WithSlot(2, 0, peerFar));
+        rig.Switcher.OnEdgeHit(Hit(MachineMatrix.Direction.Right)).ShouldBeTrue();
+
+        rig.Switcher.OnRemoteEdgeHit(MachineMatrix.Direction.Right, 100).ShouldBeFalse();
+
+        var refusal = rig.Log.WithId(KvmLogEvents.SwitchRefused.Id).ShouldHaveSingleItem();
+        refusal.Level.ShouldBe(LogLevel.Debug);
+        refusal.Prop<object>("Reason").ToString().ShouldBe("NoLiveNeighbour");
+        refusal.Prop<MachineId>("Target").ShouldBe(peerFar);
+        refusal.Prop<SwitchTrigger>("Trigger").ShouldBe(SwitchTrigger.RemoteEdge);
+        rig.Ownership.ActiveMachine.ShouldBe(PeerRight);
     }
 
     [Fact]
