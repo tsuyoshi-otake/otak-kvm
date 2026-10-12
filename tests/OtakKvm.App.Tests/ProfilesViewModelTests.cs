@@ -50,7 +50,9 @@ public class ProfilesViewModelTests
 
         vm.EditingProfileName.ShouldBe("work");
         vm.EditSelfNameOverride.ShouldBe("office-pc");
-        vm.EditSecurityCode.ShouldBe(GoodCode);
+        vm.EditSecurityCode.ShouldBeEmpty("the Service never sends a stored code back");
+        vm.EditSecurityCodeStored.ShouldBeTrue();
+        vm.SecurityCodePlaceholder.ShouldNotBeNullOrWhiteSpace();
         vm.Profiles.Select(p => p.Name).ShouldBe(["work", "home"], ignoreOrder: true);
         vm.Profiles.Single(p => p.Name == "work").IsActive.ShouldBeTrue();
         vm.Profiles.Single(p => p.Name == "work").IsEditing.ShouldBeTrue();
@@ -172,7 +174,9 @@ public class ProfilesViewModelTests
         svc.LastSavedBody.ShouldNotBeNull();
         svc.LastSavedBody.SelfNameOverride.ShouldBe("kitchen");
         svc.LastSavedBody.CaptureInput.ShouldBeTrue();
-        svc.LastSavedBody.LegacySecurityCode.ShouldBe(GoodCode);
+        svc.LastSavedBody.LegacySecurityCode.ShouldBeNull();
+        svc.LastSavedBody.LegacySecurityCodeSet.ShouldBeTrue("an untouched box keeps the stored code");
+        svc.StoredCode("work").ShouldBe(GoodCode);
         vm.NeedsRestart.ShouldBeTrue();
         vm.IsDirty.ShouldBeFalse();
         vm.StatusSeverity.ShouldBe("Success");
@@ -411,18 +415,87 @@ public class ProfilesViewModelTests
     }
 
     [Fact]
-    public async Task Save_WithAnEmptySecurityCode_IsAllowed_AndSendsNone()
+    public async Task Save_AfterForgettingTheStoredCode_ClearsIt()
     {
         await using var svc = TwoProfiles();
         using var _pipe = ServiceConnection.UsePipe(svc.PipeName);
         using var _prompt = UserPrompt.Use(_ => Task.FromResult(false));
         var vm = await LoadedAsync();
-        vm.EditSecurityCode = string.Empty;
 
+        vm.ForgetStoredSecurityCodeCommand.Execute(null);
+        vm.IsDirty.ShouldBeTrue();
         await vm.SaveCommand.ExecuteAsync(null);
 
         svc.Count("saveProfile").ShouldBe(1);
-        svc.LastSavedBody!.LegacySecurityCode.ShouldBeNull("an empty code means the MWB listener is off");
+        svc.LastSavedBody!.LegacySecurityCode.ShouldBeNull();
+        svc.LastSavedBody.LegacySecurityCodeSet.ShouldBeFalse("an empty code means the MWB listener is off");
+        svc.StoredCode("work").ShouldBeNull();
+    }
+
+    [Fact]
+    public async Task Save_WithANewCode_ReplacesTheStoredOne()
+    {
+        await using var svc = TwoProfiles();
+        using var _pipe = ServiceConnection.UsePipe(svc.PipeName);
+        using var _prompt = UserPrompt.Use(_ => Task.FromResult(false));
+        var vm = await LoadedAsync();
+        vm.EditSecurityCode = "another-code-0123456789";
+
+        await vm.SaveCommand.ExecuteAsync(null);
+
+        svc.LastSavedBody!.LegacySecurityCode.ShouldBe("another-code-0123456789");
+        svc.StoredCode("work").ShouldBe("another-code-0123456789");
+    }
+
+    [Fact]
+    public async Task PeerRow_WithAStoredCode_KeepsIt_UntilItsHostOrPortChanges()
+    {
+        await using var svc = TwoProfiles();
+        svc.Profiles["work"] = Body(code: null) with
+        {
+            OutboundLegacyPeers = [new ProfileOutboundPeer("Peer-A.example", 15101, null, "peer-code-0123456789", null)],
+        };
+        using var _pipe = ServiceConnection.UsePipe(svc.PipeName);
+        using var _prompt = UserPrompt.Use(_ => Task.FromResult(false));
+        var vm = await LoadedAsync();
+
+        var row = vm.EditPeers.ShouldHaveSingleItem();
+        row.SecurityCode.ShouldBeEmpty();
+        row.HasStoredCode.ShouldBeTrue();
+        row.Host = "peer-a.example";   // case only: the same DNS name
+        await vm.SaveCommand.ExecuteAsync(null);
+
+        svc.LastSavedBody!.OutboundLegacyPeers.ShouldHaveSingleItem().SecurityCodeSet.ShouldBeTrue();
+        svc.Profiles["work"].OutboundLegacyPeers.Single().SecurityCode.ShouldBe("peer-code-0123456789");
+
+        vm.EditPeers.Single().PortText = "16101";
+        var savesBefore = svc.Count("saveProfile");
+        await vm.SaveCommand.ExecuteAsync(null);
+
+        svc.Count("saveProfile").ShouldBe(savesBefore, "a moved peer without any code would be skipped by the Service");
+        vm.PeersError.ShouldContain("保存済み");
+    }
+
+    [Fact]
+    public async Task LockedSettings_FromTheService_AreShown()
+    {
+        await using var svc = TwoProfiles();
+        svc.LockedSettings = ["LegacyListenPort", "SameSubnetOnly"];
+        using var _pipe = ServiceConnection.UsePipe(svc.PipeName);
+        using var _prompt = UserPrompt.Use(_ => Task.FromResult(false));
+
+        var vm = await LoadedAsync();
+
+        vm.HasLockedSettings.ShouldBeTrue();
+        vm.LockedSettingsNotice.ShouldContain("LegacyListenPort");
+        vm.LockedSettingsNotice.ShouldContain("SameSubnetOnly");
+    }
+
+    [Fact]
+    public void DescribeLockedSettings_NoneIsEmpty()
+    {
+        ProfilesViewModel.DescribeLockedSettings(null).ShouldBeEmpty();
+        ProfilesViewModel.DescribeLockedSettings([]).ShouldBeEmpty();
     }
 
     [Fact]
@@ -459,7 +532,7 @@ public class ProfilesViewModelTests
         using var _pipe = ServiceConnection.UsePipe(svc.PipeName);
         using var _prompt = UserPrompt.Use(_ => Task.FromResult(false));
         var vm = await LoadedAsync();
-        vm.EditSecurityCode = string.Empty;
+        vm.ForgetStoredSecurityCodeCommand.Execute(null);
         vm.AddPeerRowCommand.Execute(null);
         vm.EditPeers[0].Host = "192.168.0.20";
 
@@ -703,6 +776,12 @@ public class ProfilesViewModelTests
 
         public ProfileBody? LastSavedBody { get; private set; }
 
+        /// <summary>What <c>getState</c> reports as fixed by environment / command line.</summary>
+        public IReadOnlyList<string>? LockedSettings { get; set; }
+
+        /// <summary>The shared code the fake holds for <paramref name="name"/> (never sent to the App).</summary>
+        public string? StoredCode(string name) => Profiles[name].LegacySecurityCode;
+
         /// <summary>Runs when <c>restartService</c> is called; null = the fake just keeps answering.</summary>
         public Action? OnRestart { get; set; }
 
@@ -766,13 +845,42 @@ public class ProfilesViewModelTests
                     ? n.GetString()
                     : null;
 
+        /// <summary>As the Service: codes become "is set" flags.</summary>
+        private static ProfileBody Redact(ProfileBody stored) => stored with
+        {
+            LegacySecurityCode = null,
+            LegacySecurityCodeSet = !string.IsNullOrEmpty(stored.LegacySecurityCode),
+            OutboundLegacyPeers = [.. stored.OutboundLegacyPeers.Select(e => e with
+            {
+                SecurityCode = null,
+                SecurityCodeSet = !string.IsNullOrEmpty(e.SecurityCode),
+            })],
+        };
+
+        /// <summary>As the Service: a null code with its flag set keeps the stored one.</summary>
+        private static ProfileBody Merge(ProfileBody sent, ProfileBody? stored) => sent with
+        {
+            LegacySecurityCode = sent.LegacySecurityCode
+                ?? (sent.LegacySecurityCodeSet ? stored?.LegacySecurityCode : null),
+            LegacySecurityCodeSet = false,
+            OutboundLegacyPeers = [.. sent.OutboundLegacyPeers.Select(e => e with
+            {
+                SecurityCode = e.SecurityCode ?? (e.SecurityCodeSet
+                    ? stored?.OutboundLegacyPeers.FirstOrDefault(o =>
+                        string.Equals(o.Host, e.Host, StringComparison.OrdinalIgnoreCase) && o.Port == e.Port)?.SecurityCode
+                    : null),
+                SecurityCodeSet = false,
+            })],
+        };
+
         private void Register(NdjsonRpcServer server)
         {
             server.RegisterMethod<string>("ping", (_, _) => Task.FromResult("pong"));
 
             server.RegisterMethod<ServiceStatusSnapshot>("getState", (_, _) =>
                 Task.FromResult(Track("getState", () =>
-                    new ServiceStatusSnapshot(1, "TEST-PC", null, null, null, false, [], ActiveProfile: Active))));
+                    new ServiceStatusSnapshot(1, "TEST-PC", null, null, null, false, [], ActiveProfile: Active,
+                        LockedSettings: LockedSettings))));
 
             server.RegisterMethod<IReadOnlyList<ProfileSummary>>("listProfiles", (_, _) =>
                 Task.FromResult(Track<IReadOnlyList<ProfileSummary>>("listProfiles", () =>
@@ -780,14 +888,15 @@ public class ProfilesViewModelTests
                         kv.Key, kv.Key == Active, kv.Value.OutboundLegacyPeers.Count, kv.Value.LegacyCompat))])));
 
             server.RegisterMethod<ProfileBody?>("getProfile", (p, _) =>
-                Task.FromResult(Track("getProfile", () => Profiles.GetValueOrDefault(NameOf(p) ?? string.Empty))));
+                Task.FromResult(Track("getProfile", () =>
+                    Profiles.GetValueOrDefault(NameOf(p) ?? string.Empty) is { } stored ? Redact(stored) : null)));
 
             server.RegisterMethod<bool>("saveProfile", (p, _) =>
                 Task.FromResult(Track("saveProfile", () =>
                 {
                     var name = NameOf(p)!;
                     var body = p!.Value.GetProperty("body").Deserialize<ProfileBody>(Web)!;
-                    Profiles[name] = body;
+                    Profiles[name] = Merge(body, Profiles.GetValueOrDefault(name));
                     LastSavedName = name;
                     LastSavedBody = body;
                     return true;

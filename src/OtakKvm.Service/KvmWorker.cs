@@ -39,7 +39,8 @@ internal sealed class KvmWorker(
     PacketRouter router,
     IOtakKvmClock clock,
     ProfileStore profiles,
-    MatrixStore matrixStore) : BackgroundService
+    MatrixStore matrixStore,
+    ConfigurationLocks locks) : BackgroundService
 {
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -108,12 +109,16 @@ internal sealed class KvmWorker(
 
         LegacyTcpServer? legacyServer = null;
 
-        if (!string.IsNullOrWhiteSpace(opts.LegacySecurityCode))
+        // The MWB listeners need the shared code and refuse a weak one even
+        // when it reached the options without the App (appsettings, env, an
+        // edited profile file).
+        var sharedCodeUsable = SecurityCodeRules.IsAcceptable(opts.LegacySecurityCode);
+        if (sharedCodeUsable)
         {
             try
             {
                 var legacyCtx = new LegacyPeerContext(
-                    router.SelfId, selfName, opts.LegacySecurityCode, clock,
+                    router.SelfId, selfName, opts.LegacySecurityCode!, clock,
                     opts.LegacyCompat, SendKeepAlive: true,
                     InboundIpValidator: inboundValidator);
                 legacyServer = new LegacyTcpServer(
@@ -129,14 +134,20 @@ internal sealed class KvmWorker(
                 legacyServer = null;
             }
         }
-        else
+        else if (SecurityCodeRules.IsUnset(opts.LegacySecurityCode))
         {
             logger.LogInformation(
-                "OtakKvm:LegacySecurityCode not set — legacy MWB listener disabled.");
+                "No shared MWB key is configured; the MWB listeners stay off.");
+        }
+        else
+        {
+            logger.LogWarning(
+                "The configured shared MWB key is shorter than {MinLength} characters or is not printable ASCII; the MWB listeners stay off.",
+                SecurityCodeRules.MinLength);
         }
 
         OtakKvm.Transport.Legacy.Clipboard.LegacyClipboardChannelServer? clipboardServer = null;
-        if (!string.IsNullOrWhiteSpace(opts.LegacySecurityCode))
+        if (sharedCodeUsable)
         {
             try
             {
@@ -265,7 +276,8 @@ internal sealed class KvmWorker(
                 Peers: peers,
                 LegacyCompat: localOpts.LegacyCompat.ToString(),
                 LegacySecurityCodeConfigured: !string.IsNullOrWhiteSpace(localOpts.LegacySecurityCode),
-                ActiveProfile: profiles.ReadActiveName()));
+                ActiveProfile: profiles.ReadActiveName(),
+                LockedSettings: locks.Keys));
         });
 
         // ---- Profile management ----
@@ -305,7 +317,9 @@ internal sealed class KvmWorker(
 
             var name = p.Value.GetProperty("name").GetString() ?? string.Empty;
             var body = p.Value.GetProperty("body");
-            var opts = IpcPayloadReader.ReadProfileOptions(body);
+            // Codes the App left as "keep" come from the stored profile; a
+            // weak code throws and the App shows the message.
+            var opts = IpcPayloadReader.ReadProfileOptions(body, profiles.Load(name));
             profiles.Save(name, opts);
             logger.LogInformation("Profile '{Name}' saved ({PeerCount} outbound peers)",
                 name, opts.OutboundLegacyPeers.Count);
@@ -398,41 +412,8 @@ internal sealed class KvmWorker(
                 new MachineId(id));
             return Task.FromResult(true);
         });
-        ipcServer.RegisterMethod<bool>("uploadFile", async (p, innerCt) =>
-        {
-            if (p is null || string.IsNullOrWhiteSpace(opts.LegacySecurityCode))
-            {
-                return false;
-            }
-
-            var host = p.Value.GetProperty("host").GetString()
-                ?? throw new ArgumentException("host");
-            var port = p.Value.TryGetProperty("port", out var portProp)
-                ? portProp.GetInt32()
-                : opts.LegacyClipboardPort;
-            var path = p.Value.GetProperty("path").GetString()
-                ?? throw new ArgumentException("path");
-
-            var bytes = await File.ReadAllBytesAsync(path, innerCt).ConfigureAwait(false);
-            var name = Path.GetFileName(path);
-            var header = new OtakKvm.Transport.Legacy.Clipboard.LegacyClipboardHeader(
-                bytes.Length, $"file:{name}");
-
-            var address = await ResolveHostAsync(host).ConfigureAwait(false);
-            var uploadCompat = LegacyCompatPlanner.ForUpload(
-                router.Peers.OfType<LegacyPeer>().Select(lp => (lp.RemoteEndpoint, lp.Compat)),
-                address,
-                opts.LegacyCompat);
-            var ctx = new OtakKvm.Transport.Legacy.Clipboard.LegacyPeerLite(
-                router.SelfId, selfName, opts.LegacySecurityCode!, uploadCompat);
-            var client = new OtakKvm.Transport.Legacy.Clipboard.LegacyClipboardChannelClient(ctx, logger);
-
-            var endpoint = new IPEndPoint(address, port);
-            await client.SendAsync(endpoint, header, bytes, push: false, innerCt).ConfigureAwait(false);
-            logger.LogInformation(
-                "Uploaded {Bytes} bytes to {Endpoint} as '{Name}'", bytes.Length, endpoint, name);
-            return true;
-        });
+        var uploads = new FileUploadHandler(opts, () => router.Peers, router.SelfId, selfName, logger);
+        ipcServer.RegisterMethod<bool>("uploadFile", uploads.HandleAsync);
 
         ipcServer.Start();
         logger.LogInformation("IPC server listening on pipe \\\\.\\pipe\\{Pipe}",
@@ -449,14 +430,22 @@ internal sealed class KvmWorker(
                     continue;
                 }
 
-                var peerCode = !string.IsNullOrWhiteSpace(entry.SecurityCode)
+                var peerCode = !SecurityCodeRules.IsUnset(entry.SecurityCode)
                     ? entry.SecurityCode
                     : opts.LegacySecurityCode;
-                if (string.IsNullOrWhiteSpace(peerCode))
+                if (SecurityCodeRules.IsUnset(peerCode))
                 {
                     logger.LogWarning(
-                        "Skipping outbound legacy peer {Host}:{Port} — no SecurityCode set (per-peer or top-level)",
+                        "Skipping outbound legacy peer {Host}:{Port}: no MWB key for it (per-peer or shared)",
                         entry.Host, entry.Port);
+                    continue;
+                }
+
+                if (!SecurityCodeRules.IsAcceptable(peerCode))
+                {
+                    logger.LogWarning(
+                        "Skipping outbound legacy peer {Host}:{Port}: its MWB key is shorter than {MinLength} characters or is not printable ASCII",
+                        entry.Host, entry.Port, SecurityCodeRules.MinLength);
                     continue;
                 }
 
@@ -697,18 +686,6 @@ internal sealed class KvmWorker(
         }
 
         nativeCert?.Dispose();
-    }
-
-    private static async Task<IPAddress> ResolveHostAsync(string host)
-    {
-        if (IPAddress.TryParse(host, out var ip))
-        {
-            return ip;
-        }
-
-        var addresses = await System.Net.Dns.GetHostAddressesAsync(host).ConfigureAwait(false);
-        return addresses.FirstOrDefault(a => a.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork)
-            ?? addresses.First();
     }
 
     private async Task RunClipboardAcceptLoopAsync(

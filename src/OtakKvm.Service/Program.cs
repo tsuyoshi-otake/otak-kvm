@@ -1,3 +1,4 @@
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Hosting.WindowsServices;
@@ -93,34 +94,40 @@ static async Task RunKvmAsync(string[] args, AgentCommandLine? agent)
     var builder = Host.CreateApplicationBuilder(args);
     await UseDiagnosticsLoggingAsync(builder);
 
-    // Layer the active named profile (if any) on top of appsettings.json.
-    // Profile values override appsettings, so later-added layers win.
+    // appsettings < active profile < environment < command line; see
+    // ServiceConfiguration for why the overrides come back after the profile.
+    void AddOverrides(IConfigurationBuilder config) =>
+        config.AddEnvironmentVariables().AddCommandLine(args);
+
     var profileStore = new ProfileStore();
-    var activeProfile = profileStore.ReadActiveName();
-    if (activeProfile is not null)
+    var layer = ServiceConfiguration.AddActiveProfile(builder.Configuration, profileStore, AddOverrides);
+    switch (layer.State)
     {
-        var profilePath = Path.Combine(
-            profileStore.ProfilesDirectory, activeProfile + ".json");
-        if (File.Exists(profilePath))
-        {
-            // Profile files are plain OtakKvmOptions → nest them under the
-            // section name so the existing binder picks them up.
-            var wrapped = WrapProfileAsSectionedJson(profilePath);
-            builder.Configuration.AddJsonStream(
-                new MemoryStream(System.Text.Encoding.UTF8.GetBytes(wrapped)));
-            Log.Information("Loaded active profile '{Profile}' from {Path}",
-                activeProfile, profilePath);
-        }
-        else
-        {
-            Log.Warning("Active profile '{Profile}' marker set, but file is missing at {Path}",
-                activeProfile, profilePath);
-        }
+        case ProfileLayerState.Loaded:
+            Log.Information("Loaded active profile '{Profile}' from {Directory}", layer.Name, profileStore.ProfilesDirectory);
+            break;
+        case ProfileLayerState.Missing:
+            Log.Warning("Active profile '{Profile}' marker set, but its file is missing in {Directory}",
+                layer.Name, profileStore.ProfilesDirectory);
+            break;
+        case ProfileLayerState.Unreadable:
+            Log.Warning(layer.Error, "Active profile '{Profile}' could not be read; starting without it", layer.Name);
+            break;
+        case ProfileLayerState.NoneActive:
+            break;
+    }
+
+    var locks = ServiceConfiguration.FindLocks(AddOverrides);
+    if (locks.Keys.Count > 0)
+    {
+        Log.Information("Settings fixed by environment or command line (a profile cannot change them): {Keys}",
+            string.Join(", ", locks.Keys));
     }
 
     builder.Services.Configure<OtakKvmOptions>(
         builder.Configuration.GetSection(OtakKvmOptions.SectionName));
     builder.Services.AddSingleton(profileStore);
+    builder.Services.AddSingleton(locks);
     builder.Services.AddSingleton<MatrixStore>();
     builder.Services.AddSingleton<IOtakKvmClock, SystemClock>();
     builder.Services.AddSingleton<PacketRouter>();
@@ -151,12 +158,4 @@ static async Task UseDiagnosticsLoggingAsync(HostApplicationBuilder builder)
 
     builder.Logging.ClearProviders();
     builder.Services.AddSerilog();
-}
-
-static string WrapProfileAsSectionedJson(string profilePath)
-{
-    // Read the profile bytes and wrap them as `{ "OtakKvm": <body> }`
-    // without re-parsing so we keep any authoring-only formatting.
-    var body = File.ReadAllText(profilePath).Trim();
-    return "{\"" + OtakKvmOptions.SectionName + "\":" + body + "}";
 }

@@ -76,7 +76,9 @@ public sealed class IpcPayloadReaderTests
             client => client.SaveProfileAsync("home", sent));
         var back = IpcPayloadReader.ToProfileBody(opts);
 
-        back.LegacySecurityCode.ShouldBe(sent.LegacySecurityCode);
+        // The code itself never comes back; only that one is stored.
+        back.LegacySecurityCode.ShouldBeNull();
+        back.LegacySecurityCodeSet.ShouldBeTrue();
         back.LegacyCompat.ShouldBe(sent.LegacyCompat);
         back.LegacyListenPort.ShouldBe(sent.LegacyListenPort);
         back.NativeListenPort.ShouldBe(sent.NativeListenPort);
@@ -125,6 +127,115 @@ public sealed class IpcPayloadReaderTests
         opts.AdvertiseMdns.ShouldBeTrue();
         opts.CaptureInput.ShouldBeFalse();
         opts.OutboundLegacyPeers.ShouldBeEmpty();
+    }
+
+    [Fact]
+    public void ToProfileBody_NeverReturnsCodes()
+    {
+        var stored = new OtakKvmOptions
+        {
+            LegacySecurityCode = TestSecurityCode,
+            OutboundLegacyPeers =
+            [
+                new LegacyOutboundPeer { Host = "192.0.2.50", SecurityCode = "peer-code-0123456789" },
+                new LegacyOutboundPeer { Host = "192.0.2.51" },
+            ],
+        };
+
+        var body = IpcPayloadReader.ToProfileBody(stored);
+
+        body.LegacySecurityCode.ShouldBeNull();
+        body.LegacySecurityCodeSet.ShouldBeTrue();
+        body.OutboundLegacyPeers.Select(p => p.SecurityCode).ShouldAllBe(c => c == null);
+        body.OutboundLegacyPeers.Select(p => p.SecurityCodeSet).ShouldBe([true, false]);
+        JsonSerializer.Serialize(body).ShouldNotContain("0123456789");
+    }
+
+    [Theory]
+    [InlineData("short-code")]
+    [InlineData("                    ")]
+    [InlineData("code-with-tab\t0123456789")]
+    public void ReadProfileOptions_UnacceptableSharedCode_IsRefusedWithoutEchoingIt(string code)
+    {
+        using var doc = JsonDocument.Parse(JsonSerializer.Serialize(new { legacySecurityCode = code }));
+
+        var ex = Should.Throw<ArgumentException>(() => IpcPayloadReader.ReadProfileOptions(doc.RootElement));
+
+        ex.Message.ShouldContain(SecurityCodeRules.MinLength.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        if (code.Trim().Length > 0)
+        {
+            ex.Message.ShouldNotContain(code);
+        }
+    }
+
+    [Fact]
+    public void ReadProfileOptions_UnacceptablePeerCode_IsRefused()
+    {
+        using var doc = JsonDocument.Parse("""
+            {"outboundLegacyPeers":[{"host":"192.0.2.60","port":15101,"securityCode":"short"}]}
+            """);
+
+        Should.Throw<ArgumentException>(() => IpcPayloadReader.ReadProfileOptions(doc.RootElement));
+    }
+
+    [Fact]
+    public void ReadProfileOptions_NullCodesWithSetFlags_KeepTheStoredCodes()
+    {
+        var existing = new OtakKvmOptions
+        {
+            LegacySecurityCode = TestSecurityCode,
+            OutboundLegacyPeers =
+            [
+                new LegacyOutboundPeer { Host = "Peer-A.example", Port = 15101, SecurityCode = "peer-a-code-0123456789" },
+            ],
+        };
+        using var doc = JsonDocument.Parse("""
+            {"legacySecurityCode":null,"legacySecurityCodeSet":true,
+             "outboundLegacyPeers":[{"host":"peer-a.example","port":15101,"securityCode":null,"securityCodeSet":true}]}
+            """);
+
+        var opts = IpcPayloadReader.ReadProfileOptions(doc.RootElement, existing);
+
+        opts.LegacySecurityCode.ShouldBe(TestSecurityCode);
+        // Host is matched case-insensitively, as DNS names are.
+        opts.OutboundLegacyPeers.ShouldHaveSingleItem().SecurityCode.ShouldBe("peer-a-code-0123456789");
+    }
+
+    [Fact]
+    public void ReadProfileOptions_SetFlagFalse_ClearsTheStoredCode()
+    {
+        var existing = new OtakKvmOptions { LegacySecurityCode = TestSecurityCode };
+        using var doc = JsonDocument.Parse("""{"legacySecurityCode":null,"legacySecurityCodeSet":false}""");
+
+        IpcPayloadReader.ReadProfileOptions(doc.RootElement, existing).LegacySecurityCode.ShouldBeNull();
+    }
+
+    [Fact]
+    public void ReadProfileOptions_PeerMovedToAnotherPort_DoesNotInheritTheStoredCode()
+    {
+        var existing = new OtakKvmOptions
+        {
+            OutboundLegacyPeers =
+            [
+                new LegacyOutboundPeer { Host = "192.0.2.70", Port = 15101, SecurityCode = "peer-code-0123456789" },
+            ],
+        };
+        using var doc = JsonDocument.Parse("""
+            {"outboundLegacyPeers":[{"host":"192.0.2.70","port":16101,"securityCode":null,"securityCodeSet":true}]}
+            """);
+
+        var opts = IpcPayloadReader.ReadProfileOptions(doc.RootElement, existing);
+
+        opts.OutboundLegacyPeers.ShouldHaveSingleItem().SecurityCode.ShouldBeNull();
+    }
+
+    [Fact]
+    public void ReadProfileOptions_NewCode_ReplacesTheStoredOne()
+    {
+        var existing = new OtakKvmOptions { LegacySecurityCode = TestSecurityCode };
+        using var doc = JsonDocument.Parse("""{"legacySecurityCode":"another-code-0123456789","legacySecurityCodeSet":true}""");
+
+        IpcPayloadReader.ReadProfileOptions(doc.RootElement, existing).LegacySecurityCode.ShouldBe("another-code-0123456789");
     }
 
     [Fact]

@@ -15,7 +15,8 @@ public sealed record ServiceStatusSnapshot(
     IReadOnlyList<PeerSnapshot> Peers,
     string LegacyCompat = "Garage",
     bool LegacySecurityCodeConfigured = false,
-    string? ActiveProfile = null);
+    string? ActiveProfile = null,
+    IReadOnlyList<string>? LockedSettings = null);
 
 /// <summary>
 /// One entry returned by <c>listProfiles</c>.
@@ -27,11 +28,18 @@ public sealed record ProfileSummary(
     string LegacyCompat);
 
 /// <summary>
-/// Full profile body as stored on disk. Mirrors the Service's
-/// <c>OtakKvmOptions</c> (with <c>LegacyOutboundPeer</c> entries nested),
-/// so it can round-trip through IPC without pulling the Service DLL into
-/// the App process.
+/// The profile settings the App edits, so they can round-trip through IPC
+/// without pulling the Service DLL into the App process.
 /// </summary>
+/// <remarks>
+/// Security codes travel one way only. <c>getProfile</c> never returns them:
+/// <see cref="LegacySecurityCode"/> is null and
+/// <see cref="LegacySecurityCodeSet"/> says whether one is stored. In
+/// <c>saveProfile</c> a non-empty code replaces the stored one, while a null
+/// code with <see cref="LegacySecurityCodeSet"/> true keeps it and with false
+/// clears it. <see cref="ProfileOutboundPeer.SecurityCode"/> works the same,
+/// matched to the stored peer by host and port.
+/// </remarks>
 public sealed record ProfileBody(
     string? LegacySecurityCode,
     string LegacyCompat,
@@ -41,14 +49,17 @@ public sealed record ProfileBody(
     bool AdvertiseMdns,
     string? SelfNameOverride,
     IReadOnlyList<ProfileOutboundPeer> OutboundLegacyPeers,
-    IReadOnlyDictionary<string, string>? IpMappings = null);
+    IReadOnlyDictionary<string, string>? IpMappings = null,
+    bool LegacySecurityCodeSet = false);
 
+/// <summary>One outbound MWB peer of a <see cref="ProfileBody"/>; see its remarks for the code rules.</summary>
 public sealed record ProfileOutboundPeer(
     string Host,
     int Port,
     string? Compat,
     string? SecurityCode,
-    string? DisplayName);
+    string? DisplayName,
+    bool SecurityCodeSet = false);
 
 /// <summary>
 /// Snapshot of one attached peer.

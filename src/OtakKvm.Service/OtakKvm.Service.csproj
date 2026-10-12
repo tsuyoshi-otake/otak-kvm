@@ -29,4 +29,8 @@
     <PackageReference Include="Serilog.Sinks.Console" />
   </ItemGroup>
 
+  <ItemGroup>
+    <InternalsVisibleTo Include="OtakKvm.Service.Tests" />
+  </ItemGroup>
+
 </Project>

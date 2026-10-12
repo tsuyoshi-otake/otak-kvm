@@ -35,12 +35,10 @@ public sealed partial class ProfilesViewModel : ObservableObject, IAutoRefreshab
     internal const string FallbackProfileName = "default";
 
     /// <summary>
-    /// Minimum MWB security-code length. Mirrors the Service rule
-    /// (<c>MwbKeyDerivation.MinimumCodeLength</c>, "16+ printable ASCII
-    /// characters" in <c>OtakKvmOptions</c>); the App does not reference the
-    /// Legacy transport, so the number is repeated here on purpose.
+    /// Minimum MWB security-code length: the rule the Service enforces too
+    /// (<see cref="SecurityCodeRules"/>).
     /// </summary>
-    internal const int MinSecurityCodeLength = 16;
+    internal const int MinSecurityCodeLength = SecurityCodeRules.MinLength;
 
     private const int MaxProfileNameLength = 32;   // ProfileStore.ValidateName
 
@@ -48,6 +46,7 @@ public sealed partial class ProfilesViewModel : ObservableObject, IAutoRefreshab
     [
         nameof(EditLegacyCompat),
         nameof(EditSecurityCode),
+        nameof(EditSecurityCodeStored),
         nameof(EditSelfNameOverride),
         nameof(EditLegacyListenPort),
         nameof(EditNativeListenPort),
@@ -106,6 +105,15 @@ public sealed partial class ProfilesViewModel : ObservableObject, IAutoRefreshab
     // ---- Edit fields ----
     [ObservableProperty] private string _editLegacyCompat = "Garage";
     [ObservableProperty] private string _editSecurityCode = string.Empty;
+
+    /// <summary>
+    /// The Service holds a shared code for this profile. It never sends the
+    /// code back (getProfile returns only "is set"), so the box stays empty
+    /// and an empty box on save means "keep it".
+    /// </summary>
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(SecurityCodePlaceholder))]
+    private bool _editSecurityCodeStored;
     [ObservableProperty] private string _editSelfNameOverride = string.Empty;
     [ObservableProperty] private int _editLegacyListenPort = 15101;
     [ObservableProperty] private int _editNativeListenPort = 15201;
@@ -189,6 +197,7 @@ public sealed partial class ProfilesViewModel : ObservableObject, IAutoRefreshab
         var state = await client.GetStateAsync();
         var summaries = await client.ListProfilesAsync();
         SelfName = state.SelfName;
+        LockedSettingsNotice = DescribeLockedSettings(state.LockedSettings);
         _activeProfileName = string.IsNullOrWhiteSpace(state.ActiveProfile) ? null : state.ActiveProfile;
         ApplyProfileList(summaries);
         return summaries;
@@ -278,6 +287,7 @@ public sealed partial class ProfilesViewModel : ObservableObject, IAutoRefreshab
 
             EditLegacyCompat = body?.LegacyCompat ?? "Garage";
             EditSecurityCode = body?.LegacySecurityCode ?? string.Empty;
+            EditSecurityCodeStored = body?.LegacySecurityCodeSet ?? false;
             EditSelfNameOverride = body?.SelfNameOverride ?? string.Empty;
             EditLegacyListenPort = body?.LegacyListenPort ?? 15101;
             EditNativeListenPort = body?.NativeListenPort ?? 15201;
@@ -289,7 +299,7 @@ public sealed partial class ProfilesViewModel : ObservableObject, IAutoRefreshab
             {
                 foreach (var p in body.OutboundLegacyPeers)
                 {
-                    EditPeers.Add(new OutboundPeerRow
+                    EditPeers.Add(new OutboundPeerRow(p.SecurityCodeSet ? (p.Host, p.Port) : null)
                     {
                         Host = p.Host,
                         PortText = p.Port.ToString(CultureInfo.InvariantCulture),
@@ -514,6 +524,29 @@ public sealed partial class ProfilesViewModel : ObservableObject, IAutoRefreshab
     // Commands: editing
     // ------------------------------------------------------------------
 
+    /// <summary>
+    /// Settings the administrator fixed with environment variables or the
+    /// command line; empty when none. A profile value for them is ignored.
+    /// </summary>
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HasLockedSettings))]
+    private string _lockedSettingsNotice = string.Empty;
+
+    public bool HasLockedSettings => LockedSettingsNotice.Length > 0;
+
+    internal static string DescribeLockedSettings(IReadOnlyList<string>? keys) =>
+        keys is { Count: > 0 }
+            ? $"次の設定は環境変数またはコマンドラインで固定されているため、プロファイルの値は使われません: {string.Join(", ", keys)}"
+            : string.Empty;
+
+    /// <summary>Placeholder of the shared code box: says a stored code is kept.</summary>
+    public string SecurityCodePlaceholder =>
+        EditSecurityCodeStored ? "設定済み（変更するときだけ入力）" : string.Empty;
+
+    /// <summary>Drop the stored shared code on the next save.</summary>
+    [RelayCommand]
+    private void ForgetStoredSecurityCode() => EditSecurityCodeStored = false;
+
     [RelayCommand]
     private void AddPeerRow() => EditPeers.Add(new OutboundPeerRow());
 
@@ -665,7 +698,7 @@ public sealed partial class ProfilesViewModel : ObservableObject, IAutoRefreshab
 
         PortsError = string.Join("\n", ports);
 
-        var hasSharedCode = !string.IsNullOrWhiteSpace(EditSecurityCode);
+        var hasSharedCode = !string.IsNullOrWhiteSpace(EditSecurityCode) || EditSecurityCodeStored;
         var peers = new List<string>();
         for (var i = 0; i < EditPeers.Count; i++)
         {
@@ -690,9 +723,11 @@ public sealed partial class ProfilesViewModel : ObservableObject, IAutoRefreshab
             {
                 peers.Add($"{label}: {rowCodeProblem}");
             }
-            else if (string.IsNullOrEmpty(row.SecurityCode) && !hasSharedCode)
+            else if (string.IsNullOrEmpty(row.SecurityCode) && !row.KeepsStoredCode && !hasSharedCode)
             {
-                peers.Add($"{label}: セキュリティコードがありません。共通のセキュリティコードか、この行のコードを入力してください。");
+                peers.Add(row.HasStoredCode
+                    ? $"{label}: ホストかポートを変えたので、保存済みのセキュリティコードは使えません。もう一度入力してください。"
+                    : $"{label}: セキュリティコードがありません。共通のセキュリティコードか、この行のコードを入力してください。");
             }
         }
 
@@ -798,6 +833,7 @@ public sealed partial class ProfilesViewModel : ObservableObject, IAutoRefreshab
 
         return new ProfileBody(
             LegacySecurityCode: string.IsNullOrEmpty(EditSecurityCode) ? null : EditSecurityCode,
+            LegacySecurityCodeSet: EditSecurityCodeStored,
             LegacyCompat: EditLegacyCompat,
             LegacyListenPort: EditLegacyListenPort,
             NativeListenPort: EditNativeListenPort,
@@ -812,7 +848,8 @@ public sealed partial class ProfilesViewModel : ObservableObject, IAutoRefreshab
                     Port: port,
                     Compat: string.IsNullOrEmpty(r.Compat) ? null : r.Compat,
                     SecurityCode: string.IsNullOrEmpty(r.SecurityCode) ? null : r.SecurityCode,
-                    DisplayName: string.IsNullOrWhiteSpace(r.DisplayName) ? null : r.DisplayName.Trim());
+                    DisplayName: string.IsNullOrWhiteSpace(r.DisplayName) ? null : r.DisplayName.Trim(),
+                    SecurityCodeSet: r.KeepsStoredCode);
             })],
             IpMappings: mappings.Count > 0 ? mappings : null);
     }
@@ -825,6 +862,7 @@ public sealed partial class ProfilesViewModel : ObservableObject, IAutoRefreshab
 
         Add(EditLegacyCompat);
         Add(EditSecurityCode);
+        Add(EditSecurityCodeStored ? "S" : "-");
         Add(EditSelfNameOverride);
         Add(EditLegacyListenPort.ToString(CultureInfo.InvariantCulture));
         Add(EditNativeListenPort.ToString(CultureInfo.InvariantCulture));
@@ -993,13 +1031,32 @@ public sealed partial class ProfileListItem(string name) : ObservableObject
 }
 
 /// <summary>One outbound MWB peer. The port is kept as text so a half-typed value is reported, not silently dropped.</summary>
-public sealed partial class OutboundPeerRow : ObservableObject
+public sealed partial class OutboundPeerRow((string Host, int Port)? storedCodeFor = null) : ObservableObject
 {
+    /// <summary>
+    /// Host and port the Service stored a per-peer code for, or null. The
+    /// Service finds a kept code by host and port, so the code is kept only
+    /// while the row still names them.
+    /// </summary>
+    private readonly (string Host, int Port)? _storedCodeFor = storedCodeFor;
+
     [ObservableProperty] private string _host = string.Empty;
     [ObservableProperty] private string _portText = "15101";
     [ObservableProperty] private string _compat = string.Empty;
     [ObservableProperty] private string _securityCode = string.Empty;
     [ObservableProperty] private string _displayName = string.Empty;
+
+    /// <summary>The Service holds a per-peer code for this row as it was loaded.</summary>
+    public bool HasStoredCode => _storedCodeFor is not null;
+
+    /// <summary>Placeholder of the row's code box.</summary>
+    public string CodePlaceholder => HasStoredCode ? "設定済み" : "空欄なら共通";
+
+    /// <summary>An empty code box keeps the stored code: the row still names the same host and port.</summary>
+    internal bool KeepsStoredCode =>
+        _storedCodeFor is { } stored
+        && string.Equals(Host.Trim(), stored.Host, StringComparison.OrdinalIgnoreCase)
+        && TryGetPort(out var port) && port == stored.Port;
 
     /// <summary>The port when <see cref="PortText"/> is a whole number in 1..65535.</summary>
     internal bool TryGetPort(out int port) =>

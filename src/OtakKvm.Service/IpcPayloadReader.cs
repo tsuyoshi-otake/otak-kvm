@@ -29,11 +29,26 @@ public static class IpcPayloadReader
     /// A missing member keeps the option's default; a missing or empty
     /// outbound-peer host skips that peer.
     /// </summary>
-    public static OtakKvmOptions ReadProfileOptions(JsonElement body)
+    /// <param name="body">The request body.</param>
+    /// <param name="existing">
+    /// The profile currently stored under that name, if any. A code sent as
+    /// null with its <c>*Set</c> flag true is taken from here (the App never
+    /// sees stored codes, see <see cref="ProfileBody"/>).
+    /// </param>
+    /// <exception cref="ArgumentException">
+    /// A code breaks <see cref="SecurityCodeRules"/>. The message never
+    /// contains the code.
+    /// </exception>
+    public static OtakKvmOptions ReadProfileOptions(JsonElement body, OtakKvmOptions? existing = null)
     {
         var opts = new OtakKvmOptions
         {
-            LegacySecurityCode = StrOrNull(body, nameof(ProfileBody.LegacySecurityCode)),
+            LegacySecurityCode = ReadCode(
+                body,
+                nameof(ProfileBody.LegacySecurityCode),
+                nameof(ProfileBody.LegacySecurityCodeSet),
+                () => existing?.LegacySecurityCode,
+                "the shared security code"),
             LegacyCompat = CompatOrDefault(StrOrNull(body, nameof(ProfileBody.LegacyCompat))),
             LegacyListenPort = IntOr(body, nameof(ProfileBody.LegacyListenPort), DefaultLegacyPort),
             NativeListenPort = IntOr(body, nameof(ProfileBody.NativeListenPort), DefaultNativePort),
@@ -67,14 +82,22 @@ public static class IpcPayloadReader
                     continue;
                 }
 
+                var port = IntOr(entry, nameof(ProfileOutboundPeer.Port), DefaultLegacyPort);
                 opts.OutboundLegacyPeers.Add(new LegacyOutboundPeer
                 {
                     Host = host,
-                    Port = IntOr(entry, nameof(ProfileOutboundPeer.Port), DefaultLegacyPort),
+                    Port = port,
                     Compat = StrOrNull(entry, nameof(ProfileOutboundPeer.Compat)) is { } c
                         ? CompatOrDefault(c)
                         : null,
-                    SecurityCode = StrOrNull(entry, nameof(ProfileOutboundPeer.SecurityCode)),
+                    SecurityCode = ReadCode(
+                        entry,
+                        nameof(ProfileOutboundPeer.SecurityCode),
+                        nameof(ProfileOutboundPeer.SecurityCodeSet),
+                        () => existing?.OutboundLegacyPeers.FirstOrDefault(p =>
+                            string.Equals(p.Host, host, StringComparison.OrdinalIgnoreCase) && p.Port == port)
+                            ?.SecurityCode,
+                        $"the security code of outbound peer {host}:{port}"),
                     DisplayName = StrOrNull(entry, nameof(ProfileOutboundPeer.DisplayName)),
                 });
             }
@@ -83,10 +106,15 @@ public static class IpcPayloadReader
         return opts;
     }
 
-    /// <summary>Options → the body <c>getProfile</c> returns.</summary>
+    /// <summary>
+    /// Options → the body <c>getProfile</c> returns. Codes are replaced by
+    /// "is set" flags: the pipe is open to the logged-on user, and the codes
+    /// are secrets of the machine, not of that user.
+    /// </summary>
     public static ProfileBody ToProfileBody(OtakKvmOptions opts) =>
         new(
-            LegacySecurityCode: opts.LegacySecurityCode,
+            LegacySecurityCode: null,
+            LegacySecurityCodeSet: !SecurityCodeRules.IsUnset(opts.LegacySecurityCode),
             LegacyCompat: opts.LegacyCompat.ToString(),
             LegacyListenPort: opts.LegacyListenPort,
             NativeListenPort: opts.NativeListenPort,
@@ -98,8 +126,9 @@ public static class IpcPayloadReader
                     Host: e.Host,
                     Port: e.Port,
                     Compat: e.Compat?.ToString(),
-                    SecurityCode: e.SecurityCode,
-                    DisplayName: e.DisplayName))],
+                    SecurityCode: null,
+                    DisplayName: e.DisplayName,
+                    SecurityCodeSet: !SecurityCodeRules.IsUnset(e.SecurityCode)))],
             IpMappings: opts.IpMappings);
 
     /// <summary>
@@ -126,6 +155,29 @@ public static class IpcPayloadReader
         }
 
         return new MachineMatrix(width, height, builder.ToImmutable());
+    }
+
+    /// <summary>
+    /// A code member: a sent code is validated and used; none sent keeps the
+    /// stored one when the <paramref name="setFlag"/> member is true and
+    /// clears it otherwise.
+    /// </summary>
+    private static string? ReadCode(
+        JsonElement obj, string codeMember, string setFlag, Func<string?> stored, string what)
+    {
+        var sent = StrOrNull(obj, codeMember);
+        if (!SecurityCodeRules.IsUnset(sent))
+        {
+            if (!SecurityCodeRules.IsAcceptable(sent))
+            {
+                throw new ArgumentException(
+                    $"Refused {what}: it must be at least {SecurityCodeRules.MinLength} printable ASCII characters.");
+            }
+
+            return sent;
+        }
+
+        return BoolOr(obj, setFlag, false) ? stored() : null;
     }
 
     private static bool TryGetMember(JsonElement obj, string name, out JsonElement value)

@@ -109,6 +109,16 @@
                     Text="設定を読み込んでいます…" />
             </StackPanel>
 
+            <!-- Settings fixed outside the App (environment / command line) -->
+            <ui:InfoBar
+                Margin="0,0,0,12"
+                IsClosable="False"
+                IsOpen="True"
+                Severity="Informational"
+                Title="固定された設定があります"
+                Message="{Binding LockedSettingsNotice}"
+                Visibility="{Binding HasLockedSettings, Converter={StaticResource BooleanToVisibilityConverter}}" />
+
             <!-- Restart required: cleared only by a successful restart from here -->
             <StackPanel
                 Margin="0,0,0,12"
@@ -358,11 +368,22 @@
                                           Text="MWB と共有する合言葉です。半角で 16 文字以上。空欄にすると、MWB 互換の受信は無効になります。" />
                         </StackPanel>
                     </ui:CardControl.Header>
-                    <ui:PasswordBox
-                        MinWidth="220"
-                        AutomationProperties.Name="セキュリティコード"
-                        Password="{Binding EditSecurityCode, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
-                        RevealButtonEnabled="True" />
+                    <StackPanel Orientation="Horizontal">
+                        <ui:PasswordBox
+                            MinWidth="220"
+                            AutomationProperties.Name="セキュリティコード"
+                            PlaceholderText="{Binding SecurityCodePlaceholder}"
+                            Password="{Binding EditSecurityCode, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                            RevealButtonEnabled="True" />
+                        <ui:Button
+                            Margin="8,0,0,0"
+                            Appearance="Secondary"
+                            Content="保存済みのコードを消す"
+                            AutomationProperties.Name="保存済みのセキュリティコードを消す"
+                            ToolTip="保存すると、このプロファイルのセキュリティコードが消え、MWB 互換の受信は無効になります。"
+                            Command="{Binding ForgetStoredSecurityCodeCommand}"
+                            Visibility="{Binding EditSecurityCodeStored, Converter={StaticResource BooleanToVisibilityConverter}}" />
+                    </StackPanel>
                 </ui:CardControl>
                 <TextBlock Style="{StaticResource ErrorText}" Text="{Binding SecurityCodeError}" />
 
@@ -506,6 +527,7 @@
                                                   SelectedValue="{Binding Compat, Mode=TwoWay}" />
                                         <ui:PasswordBox Grid.Column="3" Margin="4,0,0,0"
                                                         AutomationProperties.Name="セキュリティコード（空欄なら共通のコード）"
+                                                        PlaceholderText="{Binding CodePlaceholder}"
                                                         Password="{Binding SecurityCode, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
                                                         RevealButtonEnabled="True" />
                                         <ui:TextBox Grid.Column="4" Margin="4,0,0,0"
