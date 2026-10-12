@@ -118,7 +118,10 @@ otak-kvm の内部で流れる共通イベント型。Native / Legacy どちら�
 public abstract record InputEvent(
     MachineId Origin,       // 発生元マシン (ループ防止)
     MachineId Target,       // 宛先マシン (FlowFrom ルールで導出)
-    long TimestampUnixNs);  // 発信側の単調増加タイムスタンプ
+    long TimestampUnixNs)   // 発信側の単調増加タイムスタンプ (ミリ秒精度)
+{
+    long Sequence { get; init; }  // 同じミリ秒のイベントを区別する番号 (0 = なし)
+}
 
 public sealed record MouseMoveEvent(
     MachineId Origin, MachineId Target, long TimestampUnixNs,
@@ -330,6 +333,8 @@ otak-kvm ホスト A が Native ピア B と Legacy ピア XP の両方に接続
 - `InputEvent.Origin` フィールドでルーティングテーブルを管理
 - ブリッジは `evt.Origin` がブリッジ自身のマシン ID でない限り、受信したイベントを他のピア全員に flood しない
 - 具体的には `PacketRouter` が「このイベントは XP から来て既に B に送った」という履歴 (TTL 付き短命キャッシュ) を持つ
+- キャッシュのキーは (`Origin`, `TimestampUnixNs`, `Sequence`)。タイムスタンプはミリ秒精度なので、同じミリ秒の押下と解放を区別するために `Sequence` を含める。ローカル発のイベントはルーターが連番を振り、Legacy から受けたイベントは MWB の `DATA.Id` を使う。期限は受信した時刻（ローカルの単調時計）で判定する
+- 自分が発信元のイベント (`Origin == SelfId`) が戻ってきたら、キャッシュを見ずに捨てる。ローカル発のイベントはキャッシュで判定しない
 
 **座標投影**:
 - otak-kvm Native メッシュは 4x4 グリッド上でマシン配置

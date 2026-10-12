@@ -71,6 +71,94 @@ public class PacketRouterTests
         b.Sent.Count.ShouldBe(1);
     }
 
+    [Fact]
+    public async Task DispatchRemote_SameOriginAndMillisecond_DifferentSequence_AreBothRouted()
+    {
+        using var router = new PacketRouter();
+        router.SelfId = new MachineId(1);
+        var a = new FakePeer(new MachineId(2));
+        var b = new FakePeer(new MachineId(3));
+        router.AddPeer(a);
+        router.AddPeer(b);
+        var delivered = 0;
+        router.DeliverLocal = (_, _) => delivered++;
+
+        // A key press and its release inside one millisecond.
+        await router.DispatchRemoteAsync(a, MakeKey(a.Id, 5_000_000, KeyState.Down, sequence: 1), CancellationToken.None);
+        await router.DispatchRemoteAsync(a, MakeKey(a.Id, 5_000_000, KeyState.Up, sequence: 2), CancellationToken.None);
+
+        delivered.ShouldBe(2);
+        b.Sent.Count.ShouldBe(2);
+        router.GetCounters().EchoDropped.ShouldBe(0);
+    }
+
+    [Fact]
+    public async Task DispatchRemote_OwnEventComingBack_IsDroppedByOrigin()
+    {
+        using var router = new PacketRouter();
+        router.SelfId = new MachineId(1);
+        var a = new FakePeer(new MachineId(2));
+        var b = new FakePeer(new MachineId(3));
+        router.AddPeer(a);
+        router.AddPeer(b);
+        var delivered = 0;
+        router.DeliverLocal = (_, _) => delivered++;
+
+        // A bridge on the far side relayed our broadcast back to us; MWB
+        // renumbers it, so only the origin identifies it.
+        var echo = MakeKey(router.SelfId, 6_000_000, KeyState.Down, sequence: 900);
+        await router.DispatchRemoteAsync(a, echo, CancellationToken.None);
+
+        delivered.ShouldBe(0);
+        b.Sent.ShouldBeEmpty();
+        router.GetCounters().EchoDropped.ShouldBe(1);
+    }
+
+    [Fact]
+    public async Task DispatchLocal_IsNeverDroppedAsEcho_AndIsNumbered()
+    {
+        using var router = new PacketRouter();
+        router.SelfId = new MachineId(1);
+        var a = new FakePeer(new MachineId(2));
+        router.AddPeer(a);
+
+        // The hook stamps milliseconds, so two local events can be equal.
+        var down = MakeKey(router.SelfId, 7_000_000, KeyState.Down, sequence: 0);
+        var up = MakeKey(router.SelfId, 7_000_000, KeyState.Up, sequence: 0);
+        await router.DispatchLocalAsync(down, CancellationToken.None);
+        await router.DispatchLocalAsync(up, CancellationToken.None);
+        await router.DispatchLocalAsync(down, CancellationToken.None);
+
+        a.Sent.Count.ShouldBe(3);
+        a.Sent.Select(e => e.Sequence).ShouldBeUnique();
+        a.Sent.ShouldAllBe(e => e.Sequence > 0);
+        router.GetCounters().EchoDropped.ShouldBe(0);
+    }
+
+    [Fact]
+    public async Task DispatchLocal_KeepsASequenceTheCallerAlreadySet()
+    {
+        using var router = new PacketRouter();
+        router.SelfId = new MachineId(1);
+        var a = new FakePeer(new MachineId(2));
+        router.AddPeer(a);
+
+        await router.DispatchLocalAsync(MakeKey(router.SelfId, 1, KeyState.Down, sequence: 77), CancellationToken.None);
+
+        a.Sent.ShouldHaveSingleItem().Sequence.ShouldBe(77);
+    }
+
+    private static KeyEvent MakeKey(MachineId origin, long ts, KeyState state, long sequence) => new()
+    {
+        Origin = origin,
+        Target = MachineId.None,
+        TimestampUnixNs = ts,
+        Sequence = sequence,
+        VirtualKey = 0x41,
+        ScanCode = 0x1E,
+        State = state,
+    };
+
     private static MouseMoveEvent MakeMove(MachineId origin, MachineId target, long ts) => new()
     {
         Origin = origin,

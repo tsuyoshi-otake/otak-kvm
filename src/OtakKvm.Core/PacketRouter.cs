@@ -40,6 +40,7 @@ public sealed class PacketRouter : IDisposable
     private long _deliveredLocal;
     private long _deliveryFailures;
     private long _sendFailures;
+    private long _localSequence;
 
     public PacketRouter(
         ILogger<PacketRouter>? logger = null,
@@ -124,15 +125,17 @@ public sealed class PacketRouter : IDisposable
 
     /// <summary>
     /// Route an event originating locally (from the input hook) to every
-    /// relevant peer.
+    /// relevant peer. A local event is never an echo, so it is not checked
+    /// against the loop guard; it is numbered (<see cref="InputEvent.Sequence"/>)
+    /// when the caller left it at 0, so peers can tell apart two events from
+    /// the same millisecond.
     /// </summary>
     public async ValueTask DispatchLocalAsync(InputEvent evt, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(evt);
-        if (_seen.ShouldDrop(evt))
+        if (evt.Sequence == 0)
         {
-            RecordDrop(RoutingDropReason.EchoGuard, evt);
-            return;
+            evt = evt with { Sequence = Interlocked.Increment(ref _localSequence) };
         }
 
         Interlocked.Increment(ref _routedLocal);
@@ -155,14 +158,16 @@ public sealed class PacketRouter : IDisposable
 
     /// <summary>
     /// Route an event that arrived from a remote peer. If we are a bridge,
-    /// forward it to the other peers (except the one it arrived from). The
-    /// origin cache prevents A→B→A ping-pong.
+    /// forward it to the other peers (except the one it arrived from). Our
+    /// own events coming back are dropped by origin; the origin cache, keyed
+    /// on (origin, timestamp, sequence), drops an event that reaches us a
+    /// second time through another bridge (A→B→A ping-pong).
     /// </summary>
     public async ValueTask DispatchRemoteAsync(IPeer source, InputEvent evt, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(source);
         ArgumentNullException.ThrowIfNull(evt);
-        if (_seen.ShouldDrop(evt))
+        if ((SelfId != MachineId.None && evt.Origin == SelfId) || _seen.ShouldDrop(evt))
         {
             RecordDrop(RoutingDropReason.EchoGuard, evt);
             return;
@@ -329,30 +334,36 @@ public sealed class PacketRouter : IDisposable
         UnknownTarget,
     }
 
+    /// <summary>
+    /// Remote events seen in the last window, keyed on (origin, timestamp,
+    /// sequence). Entries expire by the local time they were first seen, not
+    /// by the sender's timestamp, so a peer whose clock is off neither stays
+    /// in the cache forever nor slips past it.
+    /// </summary>
     private sealed class OriginCache : IDisposable
     {
-        private readonly ConcurrentDictionary<(MachineId Origin, long Ts), byte> _entries = new();
-        private readonly TimeSpan _window;
+        private readonly ConcurrentDictionary<(MachineId Origin, long Ts, long Sequence), long> _entries = new();
+        private readonly long _windowMs;
         private readonly Timer _sweeper;
 
         public OriginCache(TimeSpan window)
         {
-            _window = window;
+            _windowMs = (long)window.TotalMilliseconds;
             _sweeper = new Timer(_ => Sweep(), null, window, window);
         }
 
         public bool ShouldDrop(InputEvent evt)
         {
-            var key = (evt.Origin, evt.TimestampUnixNs);
-            return !_entries.TryAdd(key, 0);
+            var key = (evt.Origin, evt.TimestampUnixNs, evt.Sequence);
+            return !_entries.TryAdd(key, Environment.TickCount64);
         }
 
         private void Sweep()
         {
-            var cutoff = DateTimeOffset.UtcNow.Subtract(_window).ToUnixTimeMilliseconds() * 1_000_000;
-            foreach (var (key, _) in _entries)
+            var cutoff = Environment.TickCount64 - _windowMs;
+            foreach (var (key, seenAt) in _entries)
             {
-                if (key.Ts < cutoff)
+                if (seenAt < cutoff)
                 {
                     _entries.TryRemove(key, out _);
                 }

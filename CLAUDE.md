@@ -64,8 +64,11 @@ boundary — the Bridge layer would break.
 events between a Native peer and a Legacy peer (e.g. Win11 talks QUIC to
 another Win11 box while speaking MWB TCP to a Windows XP machine running
 MWB 1.x). Routing lives in `OtakKvm.Core/PacketRouter.cs`, which uses an
-origin-id + timestamp TTL cache (`OriginCache`, default 2s) to prevent
-A→B→A echo when a host is bridging. When you add a new event type, make
+origin-id + timestamp + sequence TTL cache (`OriginCache`, default 2s) and
+drops remote events whose origin is this host, to prevent A→B→A echo when a
+host is bridging. Timestamps only have millisecond resolution, so the
+router numbers local events (`InputEvent.Sequence`) and the Legacy transport
+copies MWB's `DATA.Id`; local events are never checked against the cache. When you add a new event type, make
 sure both transports can round-trip it and that the router dispatches it
 correctly in all three cases: local-originated broadcast, local-originated
 targeted, and remote-originated forwarding.

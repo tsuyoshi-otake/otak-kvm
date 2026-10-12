@@ -11,6 +11,25 @@ public class LegacyEventConverterTests
     private static readonly MachineId Target = new(0xBBBB2222);
 
     [Fact]
+    public void ToInputEvent_CopiesThePacketIdIntoSequence()
+    {
+        var source = new KeyEvent
+        {
+            Origin = Origin,
+            Target = Target,
+            TimestampUnixNs = Ts,
+            VirtualKey = 0x41,
+            ScanCode = 0x1E,
+            State = KeyState.Down,
+        };
+        var first = LegacyEventConverter.FromInputEvent(source, "HOST", 41)!.Value;
+        var second = LegacyEventConverter.FromInputEvent(source with { State = KeyState.Up }, "HOST", 42)!.Value;
+
+        LegacyEventConverter.ToInputEvent(first, Ts)!.Sequence.ShouldBe(41);
+        LegacyEventConverter.ToInputEvent(second, Ts)!.Sequence.ShouldBe(42);
+    }
+
+    [Fact]
     public void MouseMove_RoundTrips()
     {
         var source = new MouseMoveEvent
