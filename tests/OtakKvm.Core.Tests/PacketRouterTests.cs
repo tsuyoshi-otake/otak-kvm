@@ -184,6 +184,46 @@ public class PacketRouterTests
     }
 
     [Fact]
+    public void ReplacePeer_SwapsTheInstance_WithoutTheIdEverBeingUnregistered()
+    {
+        using var router = new PacketRouter();
+        var old = new FakePeer(new MachineId(0x10u));
+        var standby = new FakePeer(new MachineId(0x10u));
+        router.AddPeer(old);
+
+        router.ReplacePeer(old, standby).ShouldBeTrue();
+
+        router.HasPeer(old.Id).ShouldBeTrue();
+        router.Peers.ShouldHaveSingleItem().ShouldBeSameAs(standby);
+        router.RemovePeer(old).ShouldBeFalse();
+    }
+
+    [Fact]
+    public void ReplacePeer_LeavesAnotherInstance_InPlace()
+    {
+        using var router = new PacketRouter();
+        var registered = new FakePeer(new MachineId(0x10u));
+        var stale = new FakePeer(new MachineId(0x10u));
+        router.AddPeer(registered);
+
+        router.ReplacePeer(stale, new FakePeer(new MachineId(0x10u))).ShouldBeFalse();
+
+        router.Peers.ShouldHaveSingleItem().ShouldBeSameAs(registered);
+    }
+
+    [Fact]
+    public void ReplacePeer_RefusesADifferentId()
+    {
+        using var router = new PacketRouter();
+        var old = new FakePeer(new MachineId(0x10u));
+        router.AddPeer(old);
+
+        Should.Throw<ArgumentException>(() => router.ReplacePeer(old, new FakePeer(new MachineId(0x11u))));
+
+        router.Peers.ShouldHaveSingleItem().ShouldBeSameAs(old);
+    }
+
+    [Fact]
     public async Task DispatchRemote_AddressedToSelf_IsDeliveredLocallyAndNotForwarded()
     {
         using var router = new PacketRouter();

@@ -178,7 +178,7 @@ if ($Since) {
 
 # Everything below this set is skipped by a cheap substring test, without parsing JSON.
 $relevantIds = [System.Collections.Generic.HashSet[int]]::new([int[]](
-        1001, 1003, 1005, 1007, 1010, 1013, 1014, 1015, 1016, 1017, 1018, 1021, 1022, 1028, 1029, 1030, 1031, 1032, 1033, 1034, 1035,
+        1001, 1003, 1005, 1007, 1008, 1009, 1010, 1013, 1014, 1015, 1016, 1017, 1018, 1021, 1022, 1028, 1029, 1030, 1031, 1032, 1033, 1034, 1035,
         2002, 2003, 2004, 2005, 2013, 2014, 3001, 3002, 3003, 3004, 3010, 3020, 3050, 3051, 3052, 3053, 3054, 4001, 4002, 4003, 5003, 9001, 9002, 9003, 9004, 9007))
 $levelCounts = [ordered]@{ Verbose = 0; Debug = 0; Information = 0; Warning = 0; Error = 0; Fatal = 0 }
 $events = [System.Collections.Generic.List[DiagEvent]]::new()
@@ -420,7 +420,13 @@ if ($null -ne $self) {
         $peerId = $e.P['PeerId']
         $reason = $e.P['Reason']
         if ($null -eq $owner -or $owner -eq $self -or $peerId -ne $owner) { continue }
-        if ($reason -eq 'Replaced' -or $reason -eq 'Shutdown') { continue }
+        if ($reason -in 'Replaced', 'Shutdown', 'StandbyLost', 'StandbyReplaced') { continue }
+        # A standby promoted right after (1009) keeps the machine attached.
+        $promoted = $false
+        for ($j = $i + 1; $j -lt $ordered.Count -and $ordered[$j].T -le $e.T.AddSeconds(1); $j++) {
+            if ($ordered[$j].Id -eq 1009 -and $ordered[$j].P['PeerId'] -eq $peerId) { $promoted = $true; break }
+        }
+        if ($promoted) { continue }
 
         $deadline = $e.T.AddSeconds($OwnerDropWindowSeconds)
         if ($logEnd -lt $deadline) { continue } # the log ends inside the window: undecidable
@@ -501,6 +507,7 @@ foreach ($r in $refusals.Values) {
 }
 
 # DuplicateLiveSessions: from the health snapshot (9004) and from replaying attach/detach (1001/1003).
+# A standby session (1008) shares its machine's id; its 1003 (StandbyLost / StandbyReplaced) leaves the machine attached.
 $dups = [ordered]@{}
 function Get-DupRecord([string]$name) {
     $key = $name.ToLowerInvariant()
@@ -533,7 +540,7 @@ foreach ($e in (Select-ById @(1001, 1003))) {
             $open[$key] = [pscustomobject]@{ Start = $e.T; Sessions = @($twins.Text) + @($live[$peerId].Text) }
         }
     }
-    elseif ($live.ContainsKey($peerId)) {
+    elseif ($live.ContainsKey($peerId) -and [string]$e.P['Reason'] -notin 'StandbyLost', 'StandbyReplaced') {
         $gone = $live[$peerId]
         $live.Remove($peerId)
         $key = $gone.Name.ToLowerInvariant()
@@ -608,7 +615,7 @@ else {
 # ---- sessions per peer
 Write-Section 'Sessions by peer (attach / detach / reconnect, with reasons)'
 $byPeer = [ordered]@{}
-foreach ($e in (Select-ById @(1001, 1003, 1005, 1007, 1013, 1014, 1021, 1022, 1032, 2013, 2014, 3020, 4003))) {
+foreach ($e in (Select-ById @(1001, 1003, 1005, 1007, 1008, 1009, 1013, 1014, 1021, 1022, 1032, 2013, 2014, 3020, 4003))) {
     $k = $e.P['PeerId']
     if (-not $k) { continue }
     if (-not $byPeer.Contains($k)) { $byPeer[$k] = [System.Collections.Generic.List[object]]::new() }
@@ -630,11 +637,17 @@ foreach ($k in $byPeer.Keys) {
                 $text = 'attached        {0} {1} {2}{3}' -f $e.P['Kind'], $e.P['Direction'], ($e.P['Endpoint'] ?? 'unknown endpoint'), $(if ($e.P['DisposeOnDetach']) { ' (bridge-owned)' } else { '' })
             }
             1003 {
+                if ($e.P['Reason'] -in 'StandbyLost', 'StandbyReplaced') { $text = 'standby left    reason={0}' -f $e.P['Reason']; break }
                 $lived = if ($attachedAt) { ', session lived ' + (Format-Span ($e.T - $attachedAt)) } else { '' }
                 $attachedAt = $null
                 $text = 'DETACHED        reason={0}{1}' -f $e.P['Reason'], $lived
             }
             1005 { $text = 'detach handler failed'; $key = '1005' }
+            1008 { $text = 'standby         {0} {1} {2}' -f $e.P['Kind'], $e.P['Direction'], ($e.P['Endpoint'] ?? 'unknown endpoint') }
+            1009 {
+                $attachedAt = $e.T
+                $text = 'standby PROMOTED {0} {1} ({2})' -f $e.P['Direction'], ($e.P['Endpoint'] ?? 'unknown endpoint'), $e.P['Reason']
+            }
             1007 { $text = 'BRIDGE REJECTED  {0} {1}, session closed ({2})' -f $e.P['Kind'], $e.P['Direction'], $e.P['Outcome'] }
             1013 { $text = 'reconnect OK     host={0} after {1} failed round(s)' -f $e.P['Host'], ([int]$e.P['Attempt'] - 1) }
             1014 { $text = 'reconnector saw the session drop ({0})' -f ($e.P['DetectedBy'] ?? 'unknown') }

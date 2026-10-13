@@ -148,21 +148,284 @@ public class BridgeServiceTests
     }
 
     [Fact]
-    public async Task AttachPeer_LiveSessionWithSameId_IsNotReplaced()
+    public async Task AttachPeer_SecondLiveSessionWithSameId_BecomesTheStandby()
     {
-        // Only a Lost session may be replaced; a second live session under
-        // the same id is refused and the first keeps routing (C_BR_3).
+        // MWB keeps two connections to each peer, the one it dialled and the
+        // one it accepted (#46). A live session is never replaced: the second
+        // one waits as the standby and the first keeps routing (C_BR_3).
         using var router = new PacketRouter();
         await using var bridge = new BridgeService(router);
 
         var live = new FakePeer(new MachineId(0x7u), "X", PeerKind.Legacy);
         bridge.AttachPeer(live);
 
-        var duplicate = new FakePeer(new MachineId(0x7u), "X", PeerKind.Legacy);
-        Should.Throw<InvalidOperationException>(() => bridge.AttachPeer(duplicate));
+        var standby = new FakePeer(new MachineId(0x7u), "X", PeerKind.Legacy);
+        bridge.AttachPeer(standby, disposeOnDetach: true);
 
         router.Peers.ShouldHaveSingleItem().ShouldBeSameAs(live);
         live.Disposed.IsCompleted.ShouldBeFalse();
+        standby.Disposed.IsCompleted.ShouldBeFalse();
+        Should.Throw<InvalidOperationException>(() => bridge.AttachPeer(standby));
+    }
+
+    [Fact]
+    public async Task AttachPeer_ThirdLiveSessionWithSameId_IsRefused()
+    {
+        using var router = new PacketRouter();
+        await using var bridge = new BridgeService(router);
+        var primary = new FakePeer(new MachineId(0x7u), "X", PeerKind.Legacy);
+        bridge.AttachPeer(primary);
+        bridge.AttachPeer(new FakePeer(new MachineId(0x7u), "X", PeerKind.Legacy));
+
+        var third = new FakePeer(new MachineId(0x7u), "X", PeerKind.Legacy);
+        Should.Throw<InvalidOperationException>(() => bridge.AttachPeer(third));
+
+        router.Peers.ShouldHaveSingleItem().ShouldBeSameAs(primary);
+        third.Disposed.IsCompleted.ShouldBeFalse();
+    }
+
+    [Fact]
+    public async Task TheSameEventOnBothSessions_IsDeliveredOnce()
+    {
+        // MWB writes every packet, with one Id, to both connections; the
+        // Legacy timestamp is the receive time, so the router's loop guard
+        // does not see the second copy as a repeat.
+        using var router = new PacketRouter();
+        var delivered = DeliveriesOf(router);
+        await using var bridge = new BridgeService(router);
+        var primary = new FakePeer(new MachineId(0x7u), "X", PeerKind.Legacy);
+        var standby = new FakePeer(new MachineId(0x7u), "X", PeerKind.Legacy);
+        bridge.AttachPeer(primary);
+        bridge.AttachPeer(standby);
+
+        primary.PushIncoming(Key(sequence: 100, receivedAt: 1));
+        standby.PushIncoming(Key(sequence: 100, receivedAt: 2));
+        standby.PushIncoming(Key(sequence: 101, receivedAt: 3));
+        primary.PushIncoming(Key(sequence: 101, receivedAt: 4));
+
+        await WaitUntilAsync(() => delivered.Count >= 2);
+        await Task.Delay(250);
+        delivered.Select(d => d.Event.Sequence).Order().ShouldBe([100L, 101L]);
+    }
+
+    [Fact]
+    public async Task AnEventOnlyTheStandbyCarries_IsDelivered_AsComingFromThePrimary()
+    {
+        // Another otak-kvm sends on one of the two connections only, and it
+        // may not be the one this host made primary. Held keys are tracked
+        // per session, so both sessions' input is attributed to the primary.
+        using var router = new PacketRouter();
+        var delivered = DeliveriesOf(router);
+        await using var bridge = new BridgeService(router);
+        var primary = new FakePeer(new MachineId(0x7u), "X", PeerKind.Legacy);
+        var standby = new FakePeer(new MachineId(0x7u), "X", PeerKind.Legacy);
+        bridge.AttachPeer(primary);
+        bridge.AttachPeer(standby);
+
+        standby.PushIncoming(Key(sequence: 5, receivedAt: 1));
+
+        await WaitUntilAsync(() => delivered.Count == 1);
+        var (source, evt) = delivered.ShouldHaveSingleItem();
+        source.ShouldBeSameAs(primary);
+        evt.Sequence.ShouldBe(5);
+    }
+
+    [Fact]
+    public async Task PrimaryLoss_PromotesTheStandby_BeforePeerDetached()
+    {
+        // PeerDetached handlers hand input back to this machine when no
+        // session with the id is left; the standby must already be routable.
+        using var router = new PacketRouter();
+        var delivered = DeliveriesOf(router);
+        await using var bridge = new BridgeService(router);
+        var primary = new FakePeer(new MachineId(0x7u), "X", PeerKind.Legacy);
+        var standby = new FakePeer(new MachineId(0x7u), "X", PeerKind.Legacy);
+        bridge.AttachPeer(primary);
+        bridge.AttachPeer(standby);
+        var seenByHandler = new TaskCompletionSource<(IPeer Detached, IPeer? Registered)>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        bridge.PeerDetached += p => seenByHandler.TrySetResult((p, router.Peers.SingleOrDefault()));
+
+        primary.Drop();
+
+        var (detached, registered) = await seenByHandler.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        detached.ShouldBeSameAs(primary);
+        registered.ShouldBeSameAs(standby);
+        router.HasPeer(new MachineId(0x7u)).ShouldBeTrue();
+
+        standby.PushIncoming(Key(sequence: 9, receivedAt: 1));
+        await WaitUntilAsync(() => delivered.Count == 1);
+        delivered.ShouldHaveSingleItem().Source.ShouldBeSameAs(standby);
+    }
+
+    [Fact]
+    public async Task PeerDetached_ForAPromotedPrimary_WaitsForTheDeliveryInProgress()
+    {
+        // A key the standby delivered as coming from the old primary must be
+        // recorded before the old primary's held keys are released, or it
+        // stays down.
+        using var router = new PacketRouter();
+        using var inSink = new ManualResetEventSlim();
+        using var releaseSink = new ManualResetEventSlim();
+        var order = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        router.DeliverLocal = (source, _) =>
+        {
+            inSink.Set();
+            releaseSink.Wait(TimeSpan.FromSeconds(5));
+            order.Enqueue("delivered");
+        };
+        await using var bridge = new BridgeService(router);
+        var detached = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        bridge.PeerDetached += _ =>
+        {
+            order.Enqueue("detached");
+            detached.TrySetResult();
+        };
+        var primary = new FakePeer(new MachineId(0x7u), "X", PeerKind.Legacy);
+        var standby = new FakePeer(new MachineId(0x7u), "X", PeerKind.Legacy);
+        bridge.AttachPeer(primary);
+        bridge.AttachPeer(standby);
+
+        standby.PushIncoming(Key(sequence: 1, receivedAt: 1));
+        inSink.Wait(TimeSpan.FromSeconds(5)).ShouldBeTrue();
+        primary.Drop();
+        await Task.Delay(250);
+        detached.Task.IsCompleted.ShouldBeFalse();
+
+        releaseSink.Set();
+        await detached.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        order.ShouldBe(["delivered", "detached"]);
+    }
+
+    [Fact]
+    public async Task StandbyLoss_KeepsThePrimary_AndRaisesNoPeerDetached()
+    {
+        using var router = new PacketRouter();
+        await using var bridge = new BridgeService(router);
+        var detachedCount = 0;
+        bridge.PeerDetached += _ => Interlocked.Increment(ref detachedCount);
+        var primary = new FakePeer(new MachineId(0x7u), "X", PeerKind.Legacy);
+        var standby = new FakePeer(new MachineId(0x7u), "X", PeerKind.Legacy);
+        bridge.AttachPeer(primary);
+        bridge.AttachPeer(standby, disposeOnDetach: true);
+
+        standby.Drop();
+
+        await standby.Disposed.WaitAsync(TimeSpan.FromSeconds(5));
+        await Task.Delay(100);
+        router.Peers.ShouldHaveSingleItem().ShouldBeSameAs(primary);
+        Volatile.Read(ref detachedCount).ShouldBe(0);
+
+        // A new second session can take the free standby place.
+        bridge.AttachPeer(new FakePeer(new MachineId(0x7u), "X", PeerKind.Legacy));
+    }
+
+    [Fact]
+    public async Task ANewSession_ReplacesALostPrimary_ByPromotingTheLiveStandby()
+    {
+        using var router = new PacketRouter();
+        await using var bridge = new BridgeService(router);
+        var primary = new FakePeer(new MachineId(0x7u), "X", PeerKind.Legacy);
+        var standby = new FakePeer(new MachineId(0x7u), "X", PeerKind.Legacy);
+        bridge.AttachPeer(primary);
+        bridge.AttachPeer(standby);
+        primary.MarkLost();
+
+        var fresh = new FakePeer(new MachineId(0x7u), "X", PeerKind.Legacy);
+        bridge.AttachPeer(fresh);
+
+        router.Peers.ShouldHaveSingleItem().ShouldBeSameAs(standby);
+        primary.Drop();
+        await Task.Delay(250);
+        router.Peers.ShouldHaveSingleItem().ShouldBeSameAs(standby);
+
+        // fresh is the standby now: losing standby promotes it.
+        var detached = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        bridge.PeerDetached += _ => detached.TrySetResult();
+        standby.Drop();
+        await detached.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        router.Peers.ShouldHaveSingleItem().ShouldBeSameAs(fresh);
+    }
+
+    [Fact]
+    public async Task ANewSession_ReplacesALostStandby()
+    {
+        using var router = new PacketRouter();
+        await using var bridge = new BridgeService(router);
+        var primary = new FakePeer(new MachineId(0x7u), "X", PeerKind.Legacy);
+        var standby = new FakePeer(new MachineId(0x7u), "X", PeerKind.Legacy);
+        bridge.AttachPeer(primary);
+        bridge.AttachPeer(standby, disposeOnDetach: true);
+        standby.MarkLost();
+
+        var fresh = new FakePeer(new MachineId(0x7u), "X", PeerKind.Legacy);
+        bridge.AttachPeer(fresh);
+
+        await standby.Disposed.WaitAsync(TimeSpan.FromSeconds(5));
+        router.Peers.ShouldHaveSingleItem().ShouldBeSameAs(primary);
+        var detached = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        bridge.PeerDetached += _ => detached.TrySetResult();
+        primary.Drop();
+        await detached.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        router.Peers.ShouldHaveSingleItem().ShouldBeSameAs(fresh);
+    }
+
+    [Fact]
+    public async Task Shutdown_DisposesAnOwnedStandby()
+    {
+        using var router = new PacketRouter();
+        var bridge = new BridgeService(router);
+        bridge.AttachPeer(new FakePeer(new MachineId(0x7u), "X", PeerKind.Legacy));
+        var standby = new FakePeer(new MachineId(0x7u), "X", PeerKind.Legacy);
+        bridge.AttachPeer(standby, disposeOnDetach: true);
+
+        await bridge.DisposeAsync();
+
+        await standby.Disposed.WaitAsync(TimeSpan.FromSeconds(5));
+    }
+
+    [Fact]
+    public async Task ASingleSession_DeliversRepeatedSequences()
+    {
+        // Only sessions that overlap are checked for copies: one Native
+        // session may carry an origin that restarted its numbering.
+        using var router = new PacketRouter();
+        var delivered = DeliveriesOf(router);
+        await using var bridge = new BridgeService(router);
+        var only = new FakePeer(new MachineId(0x7u), "X", PeerKind.Native);
+        bridge.AttachPeer(only);
+
+        only.PushIncoming(Key(sequence: 3, receivedAt: 1));
+        only.PushIncoming(Key(sequence: 3, receivedAt: 2));
+
+        await WaitUntilAsync(() => delivered.Count == 2);
+    }
+
+    private static KeyEvent Key(long sequence, long receivedAt) => new()
+    {
+        Origin = new MachineId(0x7u),
+        Target = MachineId.None,
+        TimestampUnixNs = receivedAt * 1_000_000L,
+        Sequence = sequence,
+        VirtualKey = 0x41,
+        ScanCode = 0x1E,
+        State = KeyState.Down,
+    };
+
+    private static System.Collections.Concurrent.ConcurrentQueue<(IPeer Source, InputEvent Event)> DeliveriesOf(PacketRouter router)
+    {
+        var delivered = new System.Collections.Concurrent.ConcurrentQueue<(IPeer Source, InputEvent Event)>();
+        router.DeliverLocal = (source, evt) => delivered.Enqueue((source, evt));
+        return delivered;
+    }
+
+    private static async Task WaitUntilAsync(Func<bool> condition)
+    {
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        while (!condition())
+        {
+            await Task.Delay(10, cts.Token);
+        }
     }
 
     [Fact]

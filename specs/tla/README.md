@@ -396,6 +396,13 @@ test; it does not mean I ran that test or that the code matches the model.
   enabled** and holds only in the outbound-only configs. Whether `OutUp` should hold in that
   case is a specification question (the peer is reachable through the inbound session). **Still
   open; I did not choose an answer.**
+  - Code since then: a refused session is closed (#7, 1007), so an outbound loser no longer
+    stays unrouted. Since #46 the bridge keeps a second live session with the same id as the
+    **standby** of the first instead of refusing it, and promotes it when the primary is lost
+    (`BridgeService.AttachPeer` / `OnPumpCompleted` → `PacketRouter.ReplacePeer`); only a third
+    live session is refused. **The model is not updated**: it still allows one session per id,
+    so it neither represents the standby nor checks the promotion (see G9). The F4 counterexample
+    describes the old code.
 - **F5 [model, code]. "Never a Disposed session in the router" is false.** `RcTeardown`
   disposes the peer (`LegacyReconnector.cs:326`) while the bridge still holds it, because the
   bridge only unregisters when the pump completes. A Lost or Disposed session can be resident
@@ -433,8 +440,11 @@ Atomicity:
   independently show this**: the model's handler is one atomic step by assumption
   (section 6.1), and `redundant-SwitchGateLock` passes without the gate. The old split
   check-then-act handler (`ActiveMachine` read, then `ReturnLocal`) is not representable.
-- **G3. Replace is atomic in the model.** In the code `RemovePeer` (`BridgeService.cs:101`)
-  and `AddPeer` (`:105`) are separate router operations inside the membership lock, and
+- **G3. Replace is atomic in the model.** Since #46 the bridge replaces a Lost session and
+  promotes a standby with `PacketRouter.ReplacePeer`, one compare-and-swap of the instance, so
+  `HasPeer` never sees the id unregistered on those paths (`PacketRouterTests.ReplacePeer_*`). The
+  text below describes the code before #46. In that code `RemovePeer` (`BridgeService.cs:101`)
+  and `AddPeer` (`:105`) were separate router operations inside the membership lock, and
   `HasPeer` takes no lock (`PacketRouter.cs:123`). A concurrent gate, re-check or handler check
   can see the id momentarily unregistered and refuse, revert or return a switch spuriously.
   Safe direction, a UX bounce. Not modelled. This is the remaining route to a spurious return
@@ -484,6 +494,14 @@ Concurrency:
   file write. Not modelled.
 
 Missing transitions and components:
+
+- **G9. Standby sessions (#46).** The bridge holds up to two live sessions per id: a primary in
+  the router and a standby whose events it delivers as the primary's, dropping the second copy of
+  an event once both have carried events (`RecentEventKeys`), and serialising one machine's
+  deliveries (`DispatchGate`). Losing the primary promotes the standby; `PeerDetached` for the old
+  primary is raised after the delivery in progress, and losing the standby raises none. None of
+  this is in the model: `Attach` admits one session per id. Covered by `BridgeServiceTests` and
+  `BridgeDiagnosticsTests` only.
 
 - Explicit `DetachPeerAsync` (`BridgeService.cs:130-150`) and `DisposeAsync` (`:224-259`).
   `DisposeAsync` removes peers from the router without raising `PeerDetached`.

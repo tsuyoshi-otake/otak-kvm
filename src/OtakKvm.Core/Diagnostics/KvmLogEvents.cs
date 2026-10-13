@@ -28,7 +28,7 @@ public static class KvmLogEvents
     /// <summary>Information. Peer registered with the bridge. PeerId, Kind, Name, Direction (Inbound | Outbound | Unknown), Endpoint (address:port, or null when unknown), DisposeOnDetach (true when the bridge owns the session).</summary>
     public static readonly EventId PeerAttached = new(1001, nameof(PeerAttached));
 
-    /// <summary>Information. Peer left the bridge. PeerId, Reason (PumpCompleted | Explicit | Replaced | Shutdown).</summary>
+    /// <summary>Information. Peer session left the bridge. PeerId, Reason (PumpCompleted: connection lost | Explicit | Replaced: a newer session attached while it was Lost | Shutdown | StandbyLost: the standby session's connection was lost | StandbyReplaced: a newer session took the place of a Lost standby). The two Standby reasons raise no PeerDetached event: the primary session keeps the machine routed.</summary>
     public static readonly EventId PeerDetached = new(1003, nameof(PeerDetached));
 
     /// <summary>Debug. Disposing a detached peer threw. PeerId, Exception.</summary>
@@ -40,8 +40,14 @@ public static class KvmLogEvents
     /// <summary>Debug. A peer's incoming channel completed with an error. PeerId, Exception.</summary>
     public static readonly EventId PumpEndedWithError = new(1006, nameof(PumpEndedWithError));
 
-    /// <summary>Warning. The bridge rejected a new session (a live session with the same id is still attached), so it was closed instead of staying connected but unrouted. Kind, Direction, PeerId, Name, Outcome (Disposed: an inbound session was disposed | Redial: an outbound session went back to its reconnector, which closes it and dials again after its backoff), Error, Exception.</summary>
+    /// <summary>Warning. The bridge rejected a new session (a live primary and a live standby session with the same id are already attached), so it was closed instead of staying connected but unrouted. Kind, Direction, PeerId, Name, Outcome (Disposed: an inbound session was disposed | Redial: an outbound session went back to its reconnector, which closes it and dials again after its backoff), Error, Exception.</summary>
     public static readonly EventId PeerAttachFailed = new(1007, nameof(PeerAttachFailed));
+
+    /// <summary>Information. A second live session with the id of an attached peer was attached as its standby (#46): MWB keeps two connections to each machine, the one it dialled and the one it accepted, and writes every packet to both. The standby's events are delivered once, as coming from the primary session; it takes over when the primary is lost (1009). PeerId, Kind, Name, Direction, Endpoint, DisposeOnDetach (as 1001).</summary>
+    public static readonly EventId PeerStandby = new(1008, nameof(PeerStandby));
+
+    /// <summary>Information. The standby session of a peer became its primary session, without the machine leaving the router. PeerId, Direction, Endpoint (of the promoted session), Reason (PumpCompleted: the primary's connection was lost | Replaced: a newer session attached while the primary was Lost).</summary>
+    public static readonly EventId PeerPromoted = new(1009, nameof(PeerPromoted));
 
     // 1010, 1013-1019 and 1035 are logged by both reconnectors: LegacyReconnector
     // (Host = the configured name) and NativeReconnector (#29; Host = the

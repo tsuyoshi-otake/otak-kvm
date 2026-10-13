@@ -130,8 +130,11 @@ public static class LegacyHandshake
         uint expected3 = ~n3;
         uint expected4 = ~n4;
 
-        MachineId peerId = default;
-        string? peerName = null;
+        // MWB fills its Handshake with random bytes (MainTCPRoutine:
+        // RandomNumberGenerator.GetBytes), so the Src of a Handshake is only
+        // a fallback for a peer whose Ack carries no id (#46).
+        uint handshakeSrc = 0;
+        string? handshakeName = null;
 
         var errors = 0;
         while (errors < PreTrustErrorLimit)
@@ -173,20 +176,22 @@ public static class LegacyHandshake
                         "peer Handshake carried this host's own machine id or nonces");
                 }
 
-                if (peerId.Value == 0 && frame.Packet.Src != 0)
+                if (handshakeSrc == 0 && frame.Packet.Src != 0)
                 {
-                    peerId = new MachineId(frame.Packet.Src);
-                    peerName = frame.Packet.ReadMachineName();
+                    handshakeSrc = frame.Packet.Src;
+                    handshakeName = frame.Packet.ReadMachineName();
                 }
 
-                // MWB's MainTCPRoutine sets Src = ID.NONE (0) on the ACK
-                // response (SocketStuff.cs:1375). Match it exactly —
-                // deviating here has caused MWB to RST the connection.
+                // MWB's MainTCPRoutine sets Src = ID.NONE on its Ack, but
+                // TcpSend replaces ID.NONE with Common.MachineID before
+                // sending, so the Ack carries the sender's real id. MWB keeps
+                // that Src as the socket's machine id and sends targeted
+                // packets only to sockets with the target's id (#46).
                 var ack = new LegacyDATA
                 {
                     Type = LegacyPackageType.HandshakeAck,
                     Id = 0,
-                    Src = 0,
+                    Src = selfId.Value,
                     Des = frame.Packet.Src,
                     Machine1 = ~frame.Packet.Machine1,
                     Machine2 = ~frame.Packet.Machine2,
@@ -217,11 +222,11 @@ public static class LegacyHandshake
                     "HandshakeAck nonces did not match bit-inverted originals; wrong security code?");
             }
 
-            if (peerId.Value == 0)
-            {
-                peerId = new MachineId(frame.Packet.Src);
-                peerName ??= frame.Packet.ReadMachineName();
-            }
+            // otak-kvm up to 0.1.7 answered with Src 0 and real ids in its
+            // Handshake; MWB is the other way round.
+            var peerId = new MachineId(frame.Packet.Src != 0 ? frame.Packet.Src : handshakeSrc);
+            var ackName = frame.Packet.ReadMachineName();
+            var peerName = ackName.Length > 0 ? ackName : handshakeName;
 
             if (peerId.Value != 0 && peerId == selfId)
             {

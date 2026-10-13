@@ -83,9 +83,11 @@ public sealed record HealthSnapshot(
 
     /// <summary>
     /// Names claimed by more than one live (not Lost) session, compared
-    /// case-insensitively. MWB peers get a fresh id per handshake, so an
-    /// inbound and an outbound session of the same machine can coexist under
-    /// different ids and would then both receive broadcast input. Sessions
+    /// case-insensitively: sessions of one machine under different ids, which
+    /// would both receive broadcast input. Before #46 an MWB peer's id came
+    /// from the random Src of its Handshake, so its inbound and outbound
+    /// sessions got different ids; two sessions under one id are a primary
+    /// and its standby, and only the primary is in the router. Sessions
     /// without a name are never grouped.
     /// </summary>
     public IReadOnlyList<DuplicateSessionGroup> FindDuplicateSessions() =>

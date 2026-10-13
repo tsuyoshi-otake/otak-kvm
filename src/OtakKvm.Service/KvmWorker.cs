@@ -69,10 +69,11 @@ internal sealed class KvmWorker(
         // and listener (#14). The listeners and reconnectors below write it.
         var connectionStatus = new ConnectionStatusRegistry(logger: logger);
 
-        // Placement rules live in MatrixStore.EnsurePeer; MWB peers get a
-        // fresh MachineId every handshake, so the store matches them by
-        // display name and recycles slots of dead, nameless ids instead of
-        // piling up ghosts.
+        // Placement rules live in MatrixStore.EnsurePeer. A peer can come
+        // back under another MachineId (a renamed host, or an MWB peer seen
+        // by a version before #46, which took the random id of its
+        // Handshake), so the store matches by display name and recycles
+        // slots of dead, nameless ids instead of piling up ghosts.
         var attachment = new PeerAttachment(
             (peer, disposeOnDetach) => bridge.AttachPeer(peer, disposeOnDetach),
             peer => matrixStore.EnsurePeer(router.SelfId, peer.Id, peer.DisplayName, router.HasPeer),

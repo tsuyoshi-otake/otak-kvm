@@ -8,8 +8,9 @@ namespace OtakKvm.Service;
 /// How a new session joins the bridge and the matrix, and what a failure of
 /// either step does (#7). Both directions end the same way:
 /// <list type="bullet">
-/// <item>The bridge rejects the session (a live session with the same id is
-/// still attached): the session is closed, never left connected but
+/// <item>The bridge rejects the session (a live primary and a live standby
+/// session with the same id are already attached; a second session becomes
+/// the standby, #46): the session is closed, never left connected but
 /// unrouted. An inbound one has no other owner and is disposed here; an
 /// outbound one goes back to its reconnector, which disposes it and redials
 /// after its backoff.</item>

@@ -135,6 +135,36 @@ public sealed class PacketRouter : IDisposable
         return removed;
     }
 
+    /// <summary>
+    /// Register <paramref name="replacement"/> in place of
+    /// <paramref name="current"/> in one step, so <see cref="HasPeer"/> never
+    /// reports the id as gone in between (the bridge promoting a standby
+    /// session, #46). The peer's rate-limited log state is kept: it is the
+    /// same machine.
+    /// </summary>
+    /// <returns>False, and nothing changes, when <paramref name="current"/>
+    /// is not the instance registered under its id.</returns>
+    /// <exception cref="ArgumentException">The two peers have different ids.</exception>
+    public bool ReplacePeer(IPeer current, IPeer replacement)
+    {
+        ArgumentNullException.ThrowIfNull(current);
+        ArgumentNullException.ThrowIfNull(replacement);
+        if (current.Id != replacement.Id)
+        {
+            throw new ArgumentException(
+                $"Peer {replacement.Id} cannot replace peer {current.Id}.", nameof(replacement));
+        }
+
+        if (!_peers.TryUpdate(current.Id, replacement, current))
+        {
+            return false;
+        }
+
+        _logger.LogInformation(
+            KvmLogEvents.PeerRegistered, "Peer registered: {PeerId} ({Kind})", replacement.Id, replacement.Kind);
+        return true;
+    }
+
     /// <summary>True while a session for <paramref name="id"/> is registered.</summary>
     public bool HasPeer(MachineId id) => _peers.ContainsKey(id);
 
