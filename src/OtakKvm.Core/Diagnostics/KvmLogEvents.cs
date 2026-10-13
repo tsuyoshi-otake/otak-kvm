@@ -235,6 +235,18 @@ public static class KvmLogEvents
     /// <summary>Warning. A request to hide or show the local cursor could not be applied, so the cursor stays as it was until the next request; the agent stopping always shows it (#21). Request (Hide | Show), Step (CursorPosition | SetWindowPos | WindowThread), Win32Error (0 for WindowThread); Exception for WindowThread.</summary>
     public static readonly EventId CursorHideFailed = new(3057, nameof(CursorHideFailed));
 
+    /// <summary>Information. Logged once at start: the Easy Mouse mode the edge gate uses and where it came from (#48). Mode (Enable | Ctrl | Shift | Disable), Source (Locked: EasyMouseMode set by an environment variable or the command line | Saved: easy-mouse.json | Configured: appsettings or the active profile).</summary>
+    public static readonly EventId EasyMouseMode = new(3060, nameof(EasyMouseMode));
+
+    /// <summary>Information. The Easy Mouse mode changed and applies to the next edge hit (#48). Previous, Mode, Source (App | Hotkey).</summary>
+    public static readonly EventId EasyMouseModeChanged = new(3061, nameof(EasyMouseModeChanged));
+
+    /// <summary>Information. A change of the Easy Mouse mode was not made (#48). Source (App | Hotkey), Mode (the current mode), Reason (Locked: an environment variable or the command line fixes it | UnknownMode: the App asked for a mode that does not exist | HotkeyNeedsEnableOrDisable: the hotkey only switches between Enable and Disable, as in MWB).</summary>
+    public static readonly EventId EasyMouseChangeRefused = new(3062, nameof(EasyMouseChangeRefused));
+
+    /// <summary>Warning. easy-mouse.json could not be used (#48). Operation Read: unreadable or not a valid mode, so the configured mode applies. Operation Write: the mode in memory still applies until the agent restarts, the file keeps the previous mode. Path, Operation (Read | Write), Exception.</summary>
+    public static readonly EventId EasyMouseStoreFailed = new(3063, nameof(EasyMouseStoreFailed));
+
     // ---- 4xxx: matrix ------------------------------------------------------
 
     /// <summary>Debug for Ignored and AlreadyPresent, Information for placements, Warning for NoRoom. A peer was placed in (or found in) the matrix. PeerId, Name, Placement (PeerPlacementKind name), SlotX, SlotY (-1 when not placed), Replaced (previous occupant, 0x00000000 when none; for MovedToSameName the disconnected session whose slot it took).</summary>

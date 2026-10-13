@@ -6,6 +6,36 @@
 (v0.1.5 から。それより前の節には Velopack 前提の記述が残る)。インストーラーや
 ワークフローを変える PR と手動実行では、MSI のビルドだけを行う。
 
+## v0.1.9
+
+画面の端での PC 切り替え (Easy Mouse) のモードを App から選べるようにした版 (#48)。
+
+### 使い方
+
+- App の「一般」ページの「画面の端での切り替え (Easy Mouse)」で次の 4 つから選ぶ。
+  選んだ時点で効き、再起動しても残る
+  - 常に切り替える (既定)
+  - Ctrl を押している間だけ切り替える
+  - Shift を押している間だけ切り替える
+  - 切り替えない (ホットキーでは切り替えられる)
+- Ctrl+Alt+E は MWB と同じく「常に切り替える」と「切り替えない」を入れ替え、
+  結果を保存する。Ctrl・Shift のときは何もしない。以前は Ctrl・Shift のときも
+  「切り替えない」になり、再起動すると設定値に戻っていた
+
+### 更新の前に
+
+- 選んだモードは `%ProgramData%\otak-kvm\easy-mouse.json` に保存し、appsettings や
+  プロファイルの `EasyMouseMode` より優先する。環境変数 `OTAKKVM__EASYMOUSEMODE`
+  かコマンドラインで指定しているときはその値に固定され、App の選択欄は変更
+  できない
+- 0.1.8 以前のサービスにつないだ App では選べない (サービスの更新を促す)
+
+### ログ
+
+- 3060 EasyMouseMode (起動時のモードと出所)、3061 EasyMouseModeChanged、
+  3062 EasyMouseChangeRefused、3063 EasyMouseStoreFailed を追加した。イベント ID の
+  無かった「EasyMouse toggled」のログは 3061 に置き換えた
+
 ## v0.1.8
 
 MWB (PowerToys の Mouse Without Borders) の相手と両方向で Connected になって
