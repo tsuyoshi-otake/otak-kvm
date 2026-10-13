@@ -1,13 +1,16 @@
+using System.Diagnostics;
 using System.IO;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Runtime.Loader;
 
 namespace OtakKvm.App.Tests;
 
 /// <summary>
 /// When the tray replaces itself with a newly installed build (#50): only
 /// after a Service connection, only once no installation is running, only
-/// when the product version on disk differs from the one at start, and at
+/// when the informational version on disk differs from the one at start, and at
 /// most once per process.
 /// </summary>
 public sealed class InstalledVersionWatchTests
@@ -148,25 +151,81 @@ public sealed class InstalledVersionWatchTests
         // read the same value its build carries, or the About page and the
         // check would disagree about which build runs.
         var assembly = typeof(InstalledVersionWatch).Assembly;
-        var informational = assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()!.InformationalVersion;
 
-        InstalledVersionWatch.ReadProductVersion(assembly.Location).ShouldBe(informational);
+        InstalledVersionWatch.ReadInformationalVersion(assembly.Location).ShouldBe(InformationalVersionOf(assembly));
+    }
+
+    [Fact]
+    public void ReadsTheBuildAnInstallerPutInPlace_NotTheOneThisProcessLoaded()
+    {
+        // #50: the first real-machine run did not relaunch. FileVersionInfo
+        // answered from the module this process had loaded from the path,
+        // so the build an installer wrote there was never seen.
+        var dir = Path.Combine(Path.GetTempPath(), "otak-kvm-app-tests", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        var target = Path.Combine(dir, "otak-kvm.dll");
+        var loadedBuild = typeof(InstalledVersionWatch).Assembly;
+        var newBuild = typeof(FactAttribute).Assembly;
+        InformationalVersionOf(newBuild).ShouldNotBe(InformationalVersionOf(loadedBuild));
+        File.Copy(loadedBuild.Location, target);
+        string? fromLoader = null;
+        string? fromFile = null;
+        WeakReference? context = null;
+        try
+        {
+            context = RunWhileLoaded(target, () =>
+            {
+                // What Windows Installer does with a file in use: move it
+                // aside and write the new one at the same path.
+                File.Move(target, target + ".old");
+                File.Copy(newBuild.Location, target);
+                fromLoader = FileVersionInfo.GetVersionInfo(target).ProductVersion;
+                fromFile = InstalledVersionWatch.ReadInformationalVersion(target);
+            });
+        }
+        finally
+        {
+            DeleteAfterUnload(context, dir);
+        }
+
+        // The premise: the loader still answered with the loaded build.
+        fromLoader.ShouldBe(InformationalVersionOf(loadedBuild));
+        fromFile.ShouldBe(InformationalVersionOf(newBuild));
     }
 
     [Theory]
     [InlineData(null)]
     [InlineData("")]
-    public void ReadProductVersion_WithoutAPath_IsNull(string? path)
+    public void ReadInformationalVersion_WithoutAPath_IsNull(string? path)
     {
-        InstalledVersionWatch.ReadProductVersion(path).ShouldBeNull();
+        InstalledVersionWatch.ReadInformationalVersion(path).ShouldBeNull();
     }
 
     [Fact]
-    public void ReadProductVersion_OfAMissingFile_IsNull()
+    public void ReadInformationalVersion_OfAMissingFile_IsNull()
     {
         var missing = Path.Combine(Path.GetTempPath(), "otak-kvm-app-tests", Guid.NewGuid().ToString("N"), "otak-kvm.dll");
 
-        InstalledVersionWatch.ReadProductVersion(missing).ShouldBeNull();
+        InstalledVersionWatch.ReadInformationalVersion(missing).ShouldBeNull();
+    }
+
+    [Fact]
+    public void ReadInformationalVersion_OfAFileThatIsNotAnAssembly_IsNull()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "otak-kvm-app-tests", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try
+        {
+            var text = Path.Combine(dir, "otak-kvm.dll");
+            File.WriteAllText(text, "not an image");
+
+            InstalledVersionWatch.ReadInformationalVersion(text).ShouldBeNull();
+            InstalledVersionWatch.ReadInformationalVersion(Path.Combine(Environment.SystemDirectory, "kernel32.dll")).ShouldBeNull();
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
     }
 
     [Fact]
@@ -198,6 +257,48 @@ public sealed class InstalledVersionWatchTests
     public void TheInstallerMutex_IsWindowsInstallersExecuteMutex()
     {
         InstalledVersionWatch.InstallerMutexName.ShouldBe(@"Global\_MSIExecute");
+    }
+
+    private static string InformationalVersionOf(Assembly assembly) =>
+        assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()!.InformationalVersion;
+
+    // Loads path into its own collectible context, runs whileLoaded and
+    // starts the unload. Not inlined, so nothing keeps the context alive
+    // once it returns and the collection below can unmap the file.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static WeakReference RunWhileLoaded(string path, Action whileLoaded)
+    {
+        var context = new AssemblyLoadContext("installed-build", isCollectible: true);
+        try
+        {
+            context.LoadFromAssemblyPath(path);
+            whileLoaded();
+        }
+        finally
+        {
+            context.Unload();
+        }
+
+        return new WeakReference(context);
+    }
+
+    private static void DeleteAfterUnload(WeakReference? context, string dir)
+    {
+        // The moved-aside file stays mapped until the context is collected.
+        for (var i = 0; context is { IsAlive: true } && i < 10; i++)
+        {
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+        }
+
+        try
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // Left in the test temp folder; it is not part of what is tested.
+        }
     }
 
     private static Microsoft.Win32.SafeHandles.SafeWaitHandle CreateMutexNobodyMayOpen(string name)

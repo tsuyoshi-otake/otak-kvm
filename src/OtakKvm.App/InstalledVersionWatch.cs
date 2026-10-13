@@ -1,5 +1,6 @@
-using System.Diagnostics;
 using System.IO;
+using System.Reflection.Metadata;
+using System.Reflection.PortableExecutable;
 using System.Runtime.InteropServices;
 using Microsoft.Win32.SafeHandles;
 
@@ -16,10 +17,10 @@ namespace OtakKvm.App;
 /// Stop="both"</c> in Product.wxs), so each new Service connection arms one
 /// check. The check waits while a Windows Installer transaction is running
 /// (the files are in place before the Service starts, but the transaction
-/// can still roll back), then compares the product version of the app's own
-/// file on disk with the one read when this process started. The same reader
-/// gives both values, so a fresh process never sees a difference and cannot
-/// relaunch in a loop; and a process relaunches at most once.
+/// can still roll back), then compares the informational version of the
+/// app's own dll on disk with the one read when this process started. The
+/// same reader gives both values, so a fresh process never sees a difference
+/// and cannot relaunch in a loop; and a process relaunches at most once.
 /// </para>
 /// </summary>
 internal sealed class InstalledVersionWatch
@@ -42,7 +43,7 @@ internal sealed class InstalledVersionWatch
 
     /// <summary>The watch for this process: its own assembly file and the installer mutex.</summary>
     public static InstalledVersionWatch ForThisApp() =>
-        new(() => ReadProductVersion(typeof(InstalledVersionWatch).Assembly.Location),
+        new(() => ReadInformationalVersion(typeof(InstalledVersionWatch).Assembly.Location),
             () => NamedMutexExists(InstallerMutexName));
 
     /// <summary>The Service answered on a new connection: check on the next <see cref="ShouldRelaunch"/>.</summary>
@@ -81,11 +82,17 @@ internal sealed class InstalledVersionWatch
     }
 
     /// <summary>
-    /// The product version (the informational version, with the commit) of
-    /// the file at <paramref name="path"/>, or null when there is none to
-    /// read.
+    /// The informational version (X.Y.Z+commit) in the metadata of the
+    /// assembly file at <paramref name="path"/>, or null when there is none
+    /// to read.
+    /// <para>
+    /// It reads the file itself. <c>FileVersionInfo</c> goes through the OS
+    /// loader, which answers from the module this process already loaded from
+    /// that path, so it never sees the build an installer put in its place
+    /// (#50: the first real-machine run of this watch did not relaunch).
+    /// </para>
     /// </summary>
-    internal static string? ReadProductVersion(string? path)
+    internal static string? ReadInformationalVersion(string? path)
     {
         if (string.IsNullOrEmpty(path))
         {
@@ -94,13 +101,63 @@ internal sealed class InstalledVersionWatch
 
         try
         {
-            var version = FileVersionInfo.GetVersionInfo(path).ProductVersion;
-            return string.IsNullOrWhiteSpace(version) ? null : version;
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
+            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            using var image = new PEReader(stream);
+            if (!image.HasMetadata)
+            {
+                return null;
+            }
+
+            var metadata = image.GetMetadataReader();
+            if (!metadata.IsAssembly)
+            {
+                return null;
+            }
+
+            foreach (var handle in metadata.GetAssemblyDefinition().GetCustomAttributes())
+            {
+                var attribute = metadata.GetCustomAttribute(handle);
+                if (!IsInformationalVersionAttribute(metadata, attribute.Constructor))
+                {
+                    continue;
+                }
+
+                // Custom attribute blob: prolog 0x0001, then the constructor's string.
+                var blob = metadata.GetBlobReader(attribute.Value);
+                if (blob.ReadUInt16() != 1)
+                {
+                    return null;
+                }
+
+                var version = blob.ReadSerializedString();
+                return string.IsNullOrWhiteSpace(version) ? null : version;
+            }
+
             return null;
         }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or BadImageFormatException or InvalidOperationException)
+        {
+            // A file mid-replacement or not an assembly is not an update.
+            return null;
+        }
+    }
+
+    private static bool IsInformationalVersionAttribute(MetadataReader metadata, EntityHandle constructor)
+    {
+        if (constructor.Kind != HandleKind.MemberReference)
+        {
+            return false;
+        }
+
+        var parent = metadata.GetMemberReference((MemberReferenceHandle)constructor).Parent;
+        if (parent.Kind != HandleKind.TypeReference)
+        {
+            return false;
+        }
+
+        var type = metadata.GetTypeReference((TypeReferenceHandle)parent);
+        return metadata.StringComparer.Equals(type.Namespace, "System.Reflection")
+            && metadata.StringComparer.Equals(type.Name, "AssemblyInformationalVersionAttribute");
     }
 
     /// <summary>

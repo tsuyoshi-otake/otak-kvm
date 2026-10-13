@@ -21,6 +21,7 @@
 | D9 | （監査 #11、実機の matrix.json とログで確認）① 16 マス中 13 マスが名前なしの幽霊で埋まり、新しい相手が NoRoom になる ② 幽霊の方向へ端を押すと NoLiveSession で 30 秒ごとに拒否が出るだけで、先の生きた相手へ進めない ③ 同名の PC が 2 台あると、生きている方のスロットを奪うことがある | MWB はハンドシェイクごとに MachineId を変える。幽霊は、名前を保存する前の版が新しい ID ごとに置いた古い ID（journal の 2026-10 の記録）。その後の配置は、名前なしの幽霊を新しい ID の置き場として 1 つずつ使い回すだけで、消す仕組みが無かった。名前のある相手は同名の規則で置かれて幽霊のマスを使わないので、幽霊は減らなかった。`GetNeighbour` は隣の 1 マスだけを見て生死を問わなかった。同名の規則は順序のない辞書を回し、接続中かを見ずに最初に見つけたスロットを奪っていた。生きたスロットを奪わないように直すと、古いセッションと重なる再接続は空きに置かれるので、「待ち」でそれを回収する | C_MAT_12〜C_MAT_14, C_EDGE_2 |
 | D10 | （#46、実機）両方の PC で Connected と表示されるのに、マウスが MWB（PowerToys）の相手へ移らない | ① 相手の ID を Handshake のランダムな Src から取っていた。MWB は自分の ID を HandshakeAck の Src に入れ、こちらの Ack の Src（0 だった）を相手の ID として保存する。MWB はマウスとキーを `Des` が自分の ID か ALL のときだけ処理するので、こちらが知らない ID 宛てに送った入力は捨てられる ② 制御パケット（Hello、Heartbeat など）の Id が 0 で、MWB の `Receiver.PreProcess`（最近処理した 50 個の Id、初期値 0）に重複として捨てられ、名前が届かなかった。入力の Id はセッションごとに 1 から数え直し、再接続直後に重複になりえた ③ ID を正しく取ると、MWB の受信・送信 2 本の接続が同じ ID になり、2 本目がブリッジに拒否される（F4） | C_LEG_1, C_LEG_2, C_BR_3, C_BR_6, C_BR_7 |
 | D11 | （#50、実機）MSI で 0.1.8 → 0.1.9 に更新しても、トレイの App が古い版のまま動き続け、手で起動し直すまで新しい画面が出ない（MSI の終了コードは 0、ディスクのファイルは新しい版） | 管理者の `msiexec /qb` では Restart Manager の操作役（conductor）がトレイの利用者ではなく、Restart Manager はトレイを起動し直せない（アプリケーション ログのイベント 10010 "Application SID does not match Conductor SID" と 10005）。トレイを閉じもしなかった。トレイの更新は Restart Manager の再起動登録（#39）だけに頼っていた | C_UPD_1〜C_UPD_4 |
+| D12 | （#50、実機、この修正の最初の版）0.1.10 の版 A を入れてトレイを手で起動し直し、コミット違いの版 B を入れても、トレイが入れ替わらない（Service とエージェントは起動し直し、`Global\_MSIExecute` は無く、別プロセスからはディスクの dll が版 B と読めた） | 版の読み取りに使った `FileVersionInfo` は OS のローダーを通り、同じパスから読み込み済みのモジュールの値を返す。トレイには常に起動時の版が見え、「変わっていない」と判断し続けた。単体テストは読み込み済みのファイルを置き換えないので見えなかった | C_UPD_4 |
 
 ## 2. 契約一覧（Forward: 契約 → 実装 → テスト）
 
@@ -67,10 +68,10 @@
 | C_EZ_1 | S | Easy Mouse のモードは「環境変数・コマンドラインで固定 > easy-mouse.json > 設定値」で決まる（3060 に出所）。固定のときは App もホットキーも変えられず（3062 Locked）、ファイルも書かない。読めない・不正なファイルは設定値で始め、例外で止まらない（3063 Read） | `EasyMouseSetting` コンストラクター, `TryRead`, `KvmWorker`（`ConfigurationLocks` を大文字小文字を無視して照合） | `EasyMouseSettingTests.NoSavedFile_UsesTheConfiguredMode`, `ASavedMode_BeatsTheConfiguredMode`, `Locked_UsesTheConfiguredMode_RefusesEveryChange_AndWritesNothing`, `AnUnusableFile_FallsBackToTheConfiguredMode_WithAWarning`（7 ケース）, `DefaultPath_IsInTheServiceDataFolder` |
 | C_EZ_2 | S+L | App の変更はすぐ効き、保存してから応答する（同じモードでも保存し、3061 は出さない）。知らない名前は拒否する。ホットキーは MWB と同じく Enable と Disable だけを入れ替えて保存し、Ctrl・Shift は変えない。ホットキーの保存が App の変更より後に走っても、新しいモードを古い値で上書きしない。書けなくてもモードはメモリで効く（3063 Write）。端の判定は毎回この持ち主から読む | `EasyMouseSetting.SetFromApp`, `ToggleFromHotkey`, `Save`（`_writeLock` の中でその時点のモードを書く）, `EasyMouseState`（`Func<EasyMouseMode>`） | `EasyMouseSettingTests.AnAppChange_AppliesAtOnce_AndANewInstanceReadsItBack`, `AnAppChangeToTheSameMode_IsSavedWithoutAChangeEvent`, `AnUnknownModeFromTheApp_IsRefused`（4 ケース）, `TheHotkey_SwitchesBetweenEnableAndDisable_AndSavesIt`, `TheHotkey_LeavesCtrlAndShiftAsTheyAre`（2 ケース）, `AHotkeySaveThatRunsAfterAnAppChange_KeepsTheLatestMode`, `AFailedWrite_KeepsTheModeInMemory_WithAWarning`, `EasyMouseStateTests.*` |
 | C_EZ_3 | S | App はポーリングで受け取ったモードを Service へ送り返さず、利用者の選択だけを 1 回送る。固定（`LockedSettings` に EasyMouseMode、大文字小文字は問わない）・古い Service（EasyMouseMode が null）・知らないモード・Service 不在では選べない。選択肢は `EasyMouseMode` の全値と同じ順 | `GeneralViewModel.ApplyEasyMouse` / `OnSelectedEasyMouseModeChanged`（`_applyingStatus`、書き込み中は世代番号で古い応答を捨てる）, `EasyMouseModePresentation` | `GeneralViewModelEasyMouseTests.*`（8 メソッド・9 ケース）, `EasyMouseModePresentationTests.Options_OfferEveryEasyMouseModeInEnumOrder` |
-| C_UPD_1 | S | トレイが新しい版に入れ替わるのは、Service に新しくつながった後で、Windows Installer の実行中でなく（`Global\_MSIExecute` が無い。開けなくても有れば実行中とみなす）、自分のファイルの製品バージョンが起動時に読んだ値と違うときだけ。どちらかが読めなければ入れ替えない。1 回の接続で確かめるのは 1 回 | `InstalledVersionWatch.ServiceConnected` / `ShouldRelaunch` / `NamedMutexExists` / `ReadProductVersion`、`TrayHost.RelaunchIfUpdated`（5 秒ごとのポーリング） | `InstalledVersionWatchTests.*`（14 メソッド・16 ケース） |
+| C_UPD_1 | S | トレイが新しい版に入れ替わるのは、Service に新しくつながった後で、Windows Installer の実行中でなく（`Global\_MSIExecute` が無い。開けなくても有れば実行中とみなす）、自分の dll のメタデータの InformationalVersion が起動時に読んだ値と違うときだけ。どちらかが読めなければ入れ替えない。1 回の接続で確かめるのは 1 回 | `InstalledVersionWatch.ServiceConnected` / `ShouldRelaunch` / `NamedMutexExists` / `ReadInformationalVersion`、`TrayHost.RelaunchIfUpdated`（5 秒ごとのポーリング） | `InstalledVersionWatchTests.*`（16 メソッド・18 ケース） |
 | C_UPD_2 | S | 1 つのプロセスが入れ替えを試みるのは 1 回だけ（起動に失敗しても繰り返さない）。起動したばかりの版は自分の起動時の値と比べるので、入れ替えを繰り返さない | `InstalledVersionWatch._relaunchRequested`、同じ読み方の値どうしの比較 | `InstalledVersionWatchTests.RelaunchesAtMostOncePerProcess`, `DoesNotRelaunch_WhenTheVersionOnDiskIsUnchanged` |
 | C_UPD_3 | S+L | 新しい版は `--replaces-running` 付きで起動し、古い版が単一インスタンスの mutex を放すまで最大 15 秒（`HandOffWait`）待つ。放棄された mutex も取得とみなす。ほかの起動は待たない。設定画面を開いていなければ `--autostart` も付け、見た目を引き継ぐ。起動できたときだけ古い版は通常の終了処理で終わる。exe 以外（`dotnet otak-kvm.dll` など）から動いているときは起動せず、パスを含まない記録を 1 件残す | `AppLaunch.InstanceWait` / `TryAcquireInstance` / `RelaunchArguments` / `IsAppHost` / `TryStartReplacement`、`App.RelaunchForUpdate` | `AppLaunchTests.TryAcquireInstance_*`（5 件）, `InstanceWait_WaitsOnlyForAHandOffFromTheReplacedTray`, `RelaunchArguments_HandOffAndKeepWhetherTheWindowWasOpen`, `IsAppHost_OnlyForThisAppsOwnExe`, `TryStartReplacement_UnderAnotherHost_StartsNothingAndLogsOnce` |
-| C_UPD_4 | S | 前提の固定: ディスクから読む製品バージョンは、実行中のアセンブリの InformationalVersion（コミット付き）と同じ。MSI は更新で Service を止めて起動し直す（これが確認のきっかけ） | Product.wxs の `ServiceControl Stop="both" Start="install"` | `InstalledVersionWatchTests.TheVersionReadFromDisk_IsTheRunningInformationalVersion`, `AppLaunchTests.AnInstall_StopsAndStartsTheService_WhichArmsTheTraysVersionCheck` |
+| C_UPD_4 | S | 版はファイルそのもののメタデータから読む。読み込み済みの dll がインストーラーに置き換えられた後は、置き換えた版の値を返す（同じプロセスの `FileVersionInfo` は読み込み済みの版を返す。テストはこの前提も確かめる）。アセンブリでないファイルは null。起動したばかりなら、実行中のアセンブリの InformationalVersion（コミット付き）と同じ。MSI は更新で Service を止めて起動し直す（これが確認のきっかけ） | `InstalledVersionWatch.ReadInformationalVersion`（`PEReader` と `MetadataReader`）、Product.wxs の `ServiceControl Stop="both" Start="install"` | `InstalledVersionWatchTests.ReadsTheBuildAnInstallerPutInPlace_NotTheOneThisProcessLoaded`, `ReadInformationalVersion_OfAFileThatIsNotAnAssembly_IsNull`, `TheVersionReadFromDisk_IsTheRunningInformationalVersion`, `AppLaunchTests.AnInstall_StopsAndStartsTheService_WhichArmsTheTraysVersionCheck` |
 
 ## 3. 検出証拠（fail-before / ミューテーション）
 
@@ -245,7 +246,7 @@ M30・M30c の再試験は、どちらもアサーション失敗による検出
 #### #50 トレイの入れ替え（2026-10-13、作業ツリー上）
 
 - 作業ツリーに 1 件ずつ注入し、App のテストのうち `InstalledVersionWatchTests` と `AppLaunchTests`（49 件）を流し、元に戻した（`git diff` に注入は残っていない）。
-- 5 件中 5 件 KILLED。U2 は最初、フィールドを使わない形で入れたため未使用フィールドの警告（CS0414、`TreatWarningsAsErrors`）でビルドが止まった。警告の出ない形に書き直して入れ直した（下表は入れ直した後の結果）。
+- 6 件中 6 件 KILLED。U6 は実機で見つけた D12 の後に加え、`InstalledVersionWatchTests`（18 件）だけを流した。U2 は最初、フィールドを使わない形で入れたため未使用フィールドの警告（CS0414、`TreatWarningsAsErrors`）でビルドが止まった。警告の出ない形に書き直して入れ直した（下表は入れ直した後の結果）。
 - 累計スコアには含めない。
 
 | ID | 種別 | 注入した欠陥 | 検出したテスト（代表） | 契約 |
@@ -255,6 +256,7 @@ M30・M30c の再試験は、どちらもアサーション失敗による検出
 | U3 | S | Windows Installer の実行中も比べる | `WaitsWhileAnInstallationRuns_ThenRelaunches` | C_UPD_1 |
 | U4 | L | 引き継ぎで mutex を待たない | `TryAcquireInstance_WaitsForTheReplacedInstanceToRelease` | C_UPD_3 |
 | U5 | L | 放棄された mutex を取得とみなさない | `TryAcquireInstance_CountsAMutexAbandonedByADeadInstance` | C_UPD_3 |
+| U6 | L | 版を `FileVersionInfo`（OS のローダー経由）で読む（D12 の元の実装） | `ReadsTheBuildAnInstallerPutInPlace_NotTheOneThisProcessLoaded`, `ReadInformationalVersion_OfAFileThatIsNotAnAssembly_IsNull` | C_UPD_4 |
 
 #### 累計スコア
 
