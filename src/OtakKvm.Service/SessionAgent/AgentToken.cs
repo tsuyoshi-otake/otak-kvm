@@ -50,7 +50,8 @@ internal static class AgentToken
     /// A new token of the same type as <paramref name="existing"/> (which
     /// needs TOKEN_DUPLICATE and TOKEN_QUERY) without its privileges outside
     /// <paramref name="kept"/>; the kept ones keep their enabled state. The
-    /// handle has TOKEN_ALL_ACCESS and belongs to the caller.
+    /// handle has the access of <paramref name="existing"/>, no more, and
+    /// belongs to the caller.
     /// </summary>
     /// <exception cref="Win32Exception">Reading the token or creating the copy failed.</exception>
     public static IntPtr CreateRestricted(IntPtr existing, IReadOnlySet<string> kept)

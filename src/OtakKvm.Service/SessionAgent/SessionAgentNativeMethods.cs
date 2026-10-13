@@ -13,8 +13,11 @@ internal static partial class SessionAgentNativeMethods
 {
     public const uint NoConsoleSession = 0xFFFFFFFF;
 
+    public const uint TOKEN_ASSIGN_PRIMARY = 0x0001;
     public const uint TOKEN_DUPLICATE = 0x0002;
     public const uint TOKEN_QUERY = 0x0008;
+    public const uint TOKEN_ADJUST_DEFAULT = 0x0080;
+    public const uint TOKEN_ADJUST_SESSIONID = 0x0100;
 
     public const int TokenPrivileges = 3;
     public const int TokenSessionId = 12;
