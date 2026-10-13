@@ -80,7 +80,8 @@ if (Test-Path -LiteralPath $payload) {
 
 function Publish-Project([string]$project, [string]$dest) {
     & dotnet publish (Join-Path $root $project) -c Release -r win-x64 --self-contained false `
-        -p:PublishSingleFile=false -p:Version=$Version -o $dest --nologo -v quiet
+        -p:PublishSingleFile=false -p:Version=$Version -p:RestoreLockedMode=true `
+        -o $dest --nologo -v quiet
     if ($LASTEXITCODE -ne 0) { throw "publish failed: $project" }
 }
 

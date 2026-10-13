@@ -24,7 +24,7 @@ technical design.
 ## Requirements
 
 - Windows 10 21H2 or later (x64 / ARM64)
-- .NET 10 SDK (RC1 or later) for building
+- .NET 10 SDK 10.0.303 or a later 10.0.3xx patch for building (`global.json`)
 - Administrative privilege to install the Windows Service
 - The physical console session. Input is captured and injected in the
   session at the console only; Remote Desktop sessions are not

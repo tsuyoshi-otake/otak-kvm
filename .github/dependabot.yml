@@ -1,0 +1,27 @@
+# Weekly version updates for the NuGet packages (and their lock files), the
+# pinned workflow actions and the global.json SDK (#40). A version must be
+# public for 3 days before Dependabot proposes it; security updates are not
+# held back, so a security PR younger than that needs a manual decision
+# before it is merged (see docs/DESIGN.md §12).
+version: 2
+updates:
+  - package-ecosystem: nuget
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 3
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 3
+
+  - package-ecosystem: dotnet-sdk
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 3

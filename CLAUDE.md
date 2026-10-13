@@ -10,8 +10,16 @@ The full rationale and architecture live in [`docs/DESIGN.md`](docs/DESIGN.md).
 Read that before making non-trivial design decisions — this file is the
 operational crib sheet, not the source of truth.
 
-Runtime: **.NET 10 (RC1)** pinned via `global.json`. `Directory.Packages.props`
-uses central package management, so add package versions there, not in csprojs.
+Runtime: **.NET 10 GA**, SDK `10.0.303` pinned via `global.json`
+(`rollForward: latestPatch`). `Directory.Packages.props` uses central package
+management, so add package versions there, not in csprojs. Every project
+commits a `packages.lock.json` (with a `win-x64` graph for the MSI publish):
+after a package change run `dotnet restore` and commit the changed lock files,
+or CI fails (a locked restore, then a check that no lock file is new or
+changed, because `--locked-mode` quietly writes a missing one). `build-msi.ps1`
+publishes in locked mode too.
+CI also fails on a known-vulnerable package (`build/audit-packages.ps1`).
+Adopt only versions published at least 3 days ago (Dependabot waits that long).
 
 ## Common commands
 
