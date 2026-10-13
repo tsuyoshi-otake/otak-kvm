@@ -20,6 +20,7 @@
 | D8 | （実機では未観測。監査 #12 で発見）① App の配置を保存すると、編集中に接続したピアの配置が消える ② matrix.json の書き込み途中で落ちると、次の起動で配置が空になり、壊れたファイルも上書きで失われる ③ 同じ ID を 2 マスに置けた | `saveMatrix` が App の配置を改訂番号なしでそのまま上書きしていた。ファイルを直接上書きし、読めないファイルを退避していなかった。`MachineMatrix` と `ReadMatrix` が重複を拒否していなかった | C_MAT_7〜C_MAT_11 |
 | D9 | （監査 #11、実機の matrix.json とログで確認）① 16 マス中 13 マスが名前なしの幽霊で埋まり、新しい相手が NoRoom になる ② 幽霊の方向へ端を押すと NoLiveSession で 30 秒ごとに拒否が出るだけで、先の生きた相手へ進めない ③ 同名の PC が 2 台あると、生きている方のスロットを奪うことがある | MWB はハンドシェイクごとに MachineId を変える。幽霊は、名前を保存する前の版が新しい ID ごとに置いた古い ID（journal の 2026-10 の記録）。その後の配置は、名前なしの幽霊を新しい ID の置き場として 1 つずつ使い回すだけで、消す仕組みが無かった。名前のある相手は同名の規則で置かれて幽霊のマスを使わないので、幽霊は減らなかった。`GetNeighbour` は隣の 1 マスだけを見て生死を問わなかった。同名の規則は順序のない辞書を回し、接続中かを見ずに最初に見つけたスロットを奪っていた。生きたスロットを奪わないように直すと、古いセッションと重なる再接続は空きに置かれるので、「待ち」でそれを回収する | C_MAT_12〜C_MAT_14, C_EDGE_2 |
 | D10 | （#46、実機）両方の PC で Connected と表示されるのに、マウスが MWB（PowerToys）の相手へ移らない | ① 相手の ID を Handshake のランダムな Src から取っていた。MWB は自分の ID を HandshakeAck の Src に入れ、こちらの Ack の Src（0 だった）を相手の ID として保存する。MWB はマウスとキーを `Des` が自分の ID か ALL のときだけ処理するので、こちらが知らない ID 宛てに送った入力は捨てられる ② 制御パケット（Hello、Heartbeat など）の Id が 0 で、MWB の `Receiver.PreProcess`（最近処理した 50 個の Id、初期値 0）に重複として捨てられ、名前が届かなかった。入力の Id はセッションごとに 1 から数え直し、再接続直後に重複になりえた ③ ID を正しく取ると、MWB の受信・送信 2 本の接続が同じ ID になり、2 本目がブリッジに拒否される（F4） | C_LEG_1, C_LEG_2, C_BR_3, C_BR_6, C_BR_7 |
+| D11 | （#50、実機）MSI で 0.1.8 → 0.1.9 に更新しても、トレイの App が古い版のまま動き続け、手で起動し直すまで新しい画面が出ない（MSI の終了コードは 0、ディスクのファイルは新しい版） | 管理者の `msiexec /qb` では Restart Manager の操作役（conductor）がトレイの利用者ではなく、Restart Manager はトレイを起動し直せない（アプリケーション ログのイベント 10010 "Application SID does not match Conductor SID" と 10005）。トレイを閉じもしなかった。トレイの更新は Restart Manager の再起動登録（#39）だけに頼っていた | C_UPD_1〜C_UPD_4 |
 
 ## 2. 契約一覧（Forward: 契約 → 実装 → テスト）
 
@@ -66,6 +67,10 @@
 | C_EZ_1 | S | Easy Mouse のモードは「環境変数・コマンドラインで固定 > easy-mouse.json > 設定値」で決まる（3060 に出所）。固定のときは App もホットキーも変えられず（3062 Locked）、ファイルも書かない。読めない・不正なファイルは設定値で始め、例外で止まらない（3063 Read） | `EasyMouseSetting` コンストラクター, `TryRead`, `KvmWorker`（`ConfigurationLocks` を大文字小文字を無視して照合） | `EasyMouseSettingTests.NoSavedFile_UsesTheConfiguredMode`, `ASavedMode_BeatsTheConfiguredMode`, `Locked_UsesTheConfiguredMode_RefusesEveryChange_AndWritesNothing`, `AnUnusableFile_FallsBackToTheConfiguredMode_WithAWarning`（7 ケース）, `DefaultPath_IsInTheServiceDataFolder` |
 | C_EZ_2 | S+L | App の変更はすぐ効き、保存してから応答する（同じモードでも保存し、3061 は出さない）。知らない名前は拒否する。ホットキーは MWB と同じく Enable と Disable だけを入れ替えて保存し、Ctrl・Shift は変えない。ホットキーの保存が App の変更より後に走っても、新しいモードを古い値で上書きしない。書けなくてもモードはメモリで効く（3063 Write）。端の判定は毎回この持ち主から読む | `EasyMouseSetting.SetFromApp`, `ToggleFromHotkey`, `Save`（`_writeLock` の中でその時点のモードを書く）, `EasyMouseState`（`Func<EasyMouseMode>`） | `EasyMouseSettingTests.AnAppChange_AppliesAtOnce_AndANewInstanceReadsItBack`, `AnAppChangeToTheSameMode_IsSavedWithoutAChangeEvent`, `AnUnknownModeFromTheApp_IsRefused`（4 ケース）, `TheHotkey_SwitchesBetweenEnableAndDisable_AndSavesIt`, `TheHotkey_LeavesCtrlAndShiftAsTheyAre`（2 ケース）, `AHotkeySaveThatRunsAfterAnAppChange_KeepsTheLatestMode`, `AFailedWrite_KeepsTheModeInMemory_WithAWarning`, `EasyMouseStateTests.*` |
 | C_EZ_3 | S | App はポーリングで受け取ったモードを Service へ送り返さず、利用者の選択だけを 1 回送る。固定（`LockedSettings` に EasyMouseMode、大文字小文字は問わない）・古い Service（EasyMouseMode が null）・知らないモード・Service 不在では選べない。選択肢は `EasyMouseMode` の全値と同じ順 | `GeneralViewModel.ApplyEasyMouse` / `OnSelectedEasyMouseModeChanged`（`_applyingStatus`、書き込み中は世代番号で古い応答を捨てる）, `EasyMouseModePresentation` | `GeneralViewModelEasyMouseTests.*`（8 メソッド・9 ケース）, `EasyMouseModePresentationTests.Options_OfferEveryEasyMouseModeInEnumOrder` |
+| C_UPD_1 | S | トレイが新しい版に入れ替わるのは、Service に新しくつながった後で、Windows Installer の実行中でなく（`Global\_MSIExecute` が無い。開けなくても有れば実行中とみなす）、自分のファイルの製品バージョンが起動時に読んだ値と違うときだけ。どちらかが読めなければ入れ替えない。1 回の接続で確かめるのは 1 回 | `InstalledVersionWatch.ServiceConnected` / `ShouldRelaunch` / `NamedMutexExists` / `ReadProductVersion`、`TrayHost.RelaunchIfUpdated`（5 秒ごとのポーリング） | `InstalledVersionWatchTests.*`（14 メソッド・16 ケース） |
+| C_UPD_2 | S | 1 つのプロセスが入れ替えを試みるのは 1 回だけ（起動に失敗しても繰り返さない）。起動したばかりの版は自分の起動時の値と比べるので、入れ替えを繰り返さない | `InstalledVersionWatch._relaunchRequested`、同じ読み方の値どうしの比較 | `InstalledVersionWatchTests.RelaunchesAtMostOncePerProcess`, `DoesNotRelaunch_WhenTheVersionOnDiskIsUnchanged` |
+| C_UPD_3 | S+L | 新しい版は `--replaces-running` 付きで起動し、古い版が単一インスタンスの mutex を放すまで最大 15 秒（`HandOffWait`）待つ。放棄された mutex も取得とみなす。ほかの起動は待たない。設定画面を開いていなければ `--autostart` も付け、見た目を引き継ぐ。起動できたときだけ古い版は通常の終了処理で終わる。exe 以外（`dotnet otak-kvm.dll` など）から動いているときは起動せず、パスを含まない記録を 1 件残す | `AppLaunch.InstanceWait` / `TryAcquireInstance` / `RelaunchArguments` / `IsAppHost` / `TryStartReplacement`、`App.RelaunchForUpdate` | `AppLaunchTests.TryAcquireInstance_*`（5 件）, `InstanceWait_WaitsOnlyForAHandOffFromTheReplacedTray`, `RelaunchArguments_HandOffAndKeepWhetherTheWindowWasOpen`, `IsAppHost_OnlyForThisAppsOwnExe`, `TryStartReplacement_UnderAnotherHost_StartsNothingAndLogsOnce` |
+| C_UPD_4 | S | 前提の固定: ディスクから読む製品バージョンは、実行中のアセンブリの InformationalVersion（コミット付き）と同じ。MSI は更新で Service を止めて起動し直す（これが確認のきっかけ） | Product.wxs の `ServiceControl Stop="both" Start="install"` | `InstalledVersionWatchTests.TheVersionReadFromDisk_IsTheRunningInformationalVersion`, `AppLaunchTests.AnInstall_StopsAndStartsTheService_WhichArmsTheTraysVersionCheck` |
 
 ## 3. 検出証拠（fail-before / ミューテーション）
 
@@ -237,6 +242,20 @@ M30・M30c の再試験は、どちらもアサーション失敗による検出
 | E4 | S | ポーリングで受け取ったモードも Service へ送る（`_applyingStatus` を見ない） | `Refresh_ShowsTheServiceMode_WithoutSendingItBack`, `AModeChangedElsewhere_ClearsTheNoteOfTheLastChange` | C_EZ_3 |
 | E5 | S | App が固定を確かめない | `ALockedSetting_ShowsTheModeButCannotBeChanged`（2 ケース） | C_EZ_3 |
 
+#### #50 トレイの入れ替え（2026-10-13、作業ツリー上）
+
+- 作業ツリーに 1 件ずつ注入し、App のテストのうち `InstalledVersionWatchTests` と `AppLaunchTests`（49 件）を流し、元に戻した（`git diff` に注入は残っていない）。
+- 5 件中 5 件 KILLED。U2 は最初、フィールドを使わない形で入れたため未使用フィールドの警告（CS0414、`TreatWarningsAsErrors`）でビルドが止まった。警告の出ない形に書き直して入れ直した（下表は入れ直した後の結果）。
+- 累計スコアには含めない。
+
+| ID | 種別 | 注入した欠陥 | 検出したテスト（代表） | 契約 |
+|---|---|---|---|---|
+| U1 | L | 版を比べず、常に「同じ」とみなす | 5 件（`Relaunches_WhenTheVersionOnDiskChanged_AfterAServiceConnection`, `SameVersionWithAnotherCommit_IsANewBuild` ほか） | C_UPD_1 |
+| U2 | S | 1 プロセス 1 回の制限を外す | `RelaunchesAtMostOncePerProcess` | C_UPD_2 |
+| U3 | S | Windows Installer の実行中も比べる | `WaitsWhileAnInstallationRuns_ThenRelaunches` | C_UPD_1 |
+| U4 | L | 引き継ぎで mutex を待たない | `TryAcquireInstance_WaitsForTheReplacedInstanceToRelease` | C_UPD_3 |
+| U5 | L | 放棄された mutex を取得とみなさない | `TryAcquireInstance_CountsAMutexAbandonedByADeadInstance` | C_UPD_3 |
+
 #### 累計スコア
 
 M3 は第 2 ラウンドの結果（KILLED）で 1 回だけ数える。第 1 ラウンドは古いツリーで測ったもので、再実行していない。つまり、累計は 2 つのツリーの結果を混ぜている。
@@ -343,6 +362,7 @@ M3 は第 2 ラウンドの結果（KILLED）で 1 回だけ数える。第 1 �
 | `InputInjector` | `SendInput` 呼び出し | Win32 依存 | 実機手順（§6） |
 | `MachineSwitcher._switchGate` のデッドロック非発生 | ロックはコールバック（`sendRemote` = 投げっぱなしの `DispatchLocalAsync`、`SetCursorPos`、`RemoteEntered`）をまたいで保持される | TLA+ はロック保持中のコールバックをモデル化していない。テストは単一ロックの直列化だけを確認 | コードレビュー: どのコールバックも、switcher を呼び返す他コンポーネントのロックを取らない（2026-10-07 時点。`ownership.Switched` の購読者 `InputEngine.OnOwnershipSwitched` も `Volatile` 書き込みのみ）。低レベルフックのスレッドは、他スレッドの切替（ログ書き込みを含む）が終わるまで待つことがある。待ち時間と `LowLevelHooksTimeout` の関係は未測定 |
 | `CursorCloak` の見た目の効果（#21） | 隠すウィンドウの位置・スタイル・不透明度、`WM_SETCURSOR` への応答、スレッドをまたぐ要求の順序、失敗のログは `CursorCloakTests` で確認済み。実際のデスクトップでカーソルが消えることは、開発機の SYSTEM でないプロセスでの一時的な確認（2026-10-13）だけで、インストールしたエージェント（SYSTEM、`winsta0\default`）では未確認。後から開いた最前面ウィンドウに覆われると見える（未対応） | 実際の描画は Win32 とデスクトップに依存する。テストのウィンドウは利用者のカーソルを覆わないよう画面の外に置く | 実機手順（§6 手順 7） |
+| トレイの配線と実際の入れ替え（#50） | `ServiceConnected` を呼ぶ位置（push 接続の最初の ping の後）、ポーリングからの `TrayHost.RelaunchIfUpdated`、`App.RelaunchForUpdate` の終了処理、`Process.Start` で起動した新しい版が mutex を引き継ぐこと | WPF のトレイ、名前付きパイプの Service、MSI のインストールに依存 | 実機手順（§6 の 10） |
 
 ## 6. 実機確認手順（エージェントは未実施）
 
@@ -355,6 +375,7 @@ M3 は第 2 ラウンドの結果（KILLED）で 1 回だけ数える。第 1 �
 7. 相手側に居る間はこのマシンのカーソルが消え、手順 4・5 のどちらで戻ってもカーソルが表示されることを確認する（`HideCursorWhenRemote` 既定 true）。
 8. （#11）相手の MWB を 10 回再起動（または切断・再接続）し、App の配置画面で相手のスロットが 1 つのままであることを確認する。既存の幽霊スロットは、更新後 7 日たってから最初の接続で消え、4005 が出る。それまでの間も、幽霊の方向へ端を押すと先の生きた相手へ進むか、3002 Reason NoLiveNeighbour（Debug）が出ることを確認する。
 9. （#48）App の一般ページで「Ctrl を押している間だけ切り替える」を選び、Ctrl を押さずに端へ押し付けても移らず、Ctrl を押しながらなら移ることを確認する。サービスを再起動しても選んだモードのままで、「常に切り替える」で Ctrl+Alt+E を押すと「切り替えない」に変わり、Ctrl のときは変わらないことを確認する。
+10. （#50）この修正を含む版を入れ、トレイを一度手で起動し直す。もっと新しい版（版番号が同じでもコミットが違えばよい）の MSI を上書きで入れ、インストールが終わってから 1 分以内に、トレイの `otak-kvm.exe` が新しいプロセスに替わること（開始時刻がインストールの後、コマンドラインに `--replaces-running`）と、App の「バージョン情報」が新しい版を示すことを確認する。設定画面を開いたまま入れた場合は、新しい版が設定画面を開く。
 
 ## 7. 残存リスク（未対応・未検証）
 
@@ -374,6 +395,9 @@ M3 は第 2 ラウンドの結果（KILLED）で 1 回だけ数える。第 1 �
 | マトリクス保存中の端越え | リモート端の判定は `_switchGate` 内でマトリクスを読む。`MatrixStore.Current` はファイル書き込み中と同じロックを取るため、ピア接続や App の保存でマトリクスを書いている間、端越えがファイル書き込み 1 回分待たされうる。#12 以降の書き込みはディスクへのフラッシュ（`Flush(true)`）を含むので、待ち時間は以前より長くなりうる | 未測定 |
 | `saveMatrix` の大きさ | 幅・高さに上限が無い。極端に大きな配置を送ると、空きマスの探索（`TryFindEmpty`）とファイルが大きくなる。呼べるのはパイプに接続できる INTERACTIVE ユーザーだけ | 未対応 |
 | matrix.json の `.bak` | 読めないファイルの写しは時刻付きで残し、自動では消さない。壊れたファイルが繰り返し見つかると増える（1 個は数 KB） | 未対応 |
+| 更新後に Service が起動しない（#50） | トレイの入れ替えは Service への新しい接続がきっかけ。更新後に Service が動かなければ、トレイは古い版のまま Service 停止を表示する。Service が（5 秒後の自動再起動などで）動き出せば入れ替わる | 設計上の前提 |
+| Restart Manager がトレイを閉じる場合（#50） | 管理者の `msiexec /qb` では閉じなかった（イベント 10010）。別の入れ方で Restart Manager がトレイを閉じ、利用者が違うため起動し直せない場合、トレイは次のサインイン（Run キー）まで起動しない | 未検証 |
+| v0.1.9 以前からの更新（#50） | 古いトレイには入れ替えの仕組みが無い。v0.1.10 以降に入れた後、一度だけ手で起動し直す | 設計上の制約 |
 | App と Service の版の食い違い | `saveMatrix` の返り値は #12 で bool から結果レコードに変わった。同じ MSI で配るため通常は一致するが、古い App と新しい Service を組み合わせると App は保存結果を読めない | 設計上の前提（同梱） |
 | #11 同名の別 PC | 配置は ID が変わった相手を名前で見分ける（#46 より前は MWB の相手の ID が接続ごとに変わっていた）。同じ名前の PC が 2 台あると、片方が切断中のときにもう片方がそのスロットへ移り、2 台の位置が入れ替わることがある。生きているスロットは奪わない | 設計上の制約 |
 | #11 名前なしのマシンの削除 | 名前の無いマシンは 7 日接続しないとスロットを失う（名前を送らない相手を含む）。削除は接続時の配置でだけ走り、起動時や定期的には走らない。App で 7 日経過前の配置を保存すると、その時点の幽霊が戻り、そこから 7 日数え直す | 仕様（7 日は定数） |

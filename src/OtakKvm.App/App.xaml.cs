@@ -47,9 +47,12 @@ public partial class App : Application
         // A second launch (e.g. the shortcut clicked again while the app
         // sits in the tray) brings the running instance's window forward
         // instead of adding a second tray icon. A second automatic start
-        // (the Run key while the user already started it) just exits.
+        // (the Run key while the user already started it) just exits. A
+        // build started by the tray it replaces (#50) first waits for that
+        // tray to exit and release the mutex.
         _showSignal = new EventWaitHandle(false, EventResetMode.AutoReset, ShowSignalName);
-        _instanceMutex = new Mutex(initiallyOwned: true, InstanceMutexName, out var isFirstInstance);
+        _instanceMutex = new Mutex(initiallyOwned: false, InstanceMutexName);
+        var isFirstInstance = AppLaunch.TryAcquireInstance(_instanceMutex, AppLaunch.InstanceWait(e.Args));
         var action = AppLaunch.Decide(e.Args, isFirstInstance);
         if (!isFirstInstance)
         {
@@ -71,8 +74,10 @@ public partial class App : Application
 
         _tray = new TrayHost(this);
 
-        // An installer closes the app through Restart Manager to replace its
-        // files; this brings it back, tray only, once the update is done.
+        // An installer that closes the app through Restart Manager to
+        // replace its files brings it back, tray only, once the update is
+        // done. When Restart Manager cannot (#50), TrayHost notices the new
+        // build and calls RelaunchForUpdate.
         AppLaunch.RegisterForRestartAfterUpdate();
 
         // Started at sign-in (Run key) or after an update: the tray icon is
@@ -124,6 +129,20 @@ public partial class App : Application
         // to the OS instead of waiting for the next allocation-driven GC.
         Dispatcher.BeginInvoke(DispatcherPriority.ApplicationIdle, static () =>
             GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true));
+    }
+
+    /// <summary>
+    /// Replace this process with the build an installer just put on disk
+    /// (#50): start it, then exit so it can take the single-instance mutex.
+    /// It shows the window only if this one had it open. When the start
+    /// fails, this process keeps running (the failure is logged).
+    /// </summary>
+    internal void RelaunchForUpdate()
+    {
+        if (AppLaunch.TryStartReplacement(showWindow: _mainWindow is not null))
+        {
+            ExitApplication();
+        }
     }
 
     internal void ExitApplication()
