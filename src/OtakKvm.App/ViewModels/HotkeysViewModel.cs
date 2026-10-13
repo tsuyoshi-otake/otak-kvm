@@ -25,7 +25,7 @@ public sealed partial class HotkeysViewModel : ObservableObject
         new("このアプリを終了する（サービスは動き続けます）", "Ctrl + Alt + Shift + Q", "ExitApp"),
         new("この PC をロックする", "Ctrl + Alt + L", "LockThisMachine"),
         new("切れている PC (MWB 互換・ペアリング済み) への接続を今すぐ再試行する", "Ctrl + Alt + R", "ReconnectAll"),
-        new("画面の端での PC 切り替え（Easy Mouse）を有効・無効にする", "Ctrl + Alt + E", "ToggleEasyMouse"),
+        new("画面の端での PC 切り替え（Easy Mouse）を「常に切り替える」と「切り替えない」で入れ替える（Ctrl・Shift のときは変わりません）", "Ctrl + Alt + E", "ToggleEasyMouse"),
         new("すべての PC に同時に入力を送るモードを入り切りする", "Ctrl + Alt + A", "ToggleAllPcMode"),
         new("他の PC に Ctrl + Alt + Delete を送る", "Ctrl + Alt + Delete", "SendCad"),
     ];

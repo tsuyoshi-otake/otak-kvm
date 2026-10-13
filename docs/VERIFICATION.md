@@ -63,6 +63,9 @@
 | C_MAT_14 | S/L | 名前なし・未接続で、最後に見てから 7 日以上たったスロットは、接続時の配置で削除する（4005）。名前付き・接続中・自機のスロットは残す。`LastSeen` は matrix.json に残り、再起動しても数え直さない。`LastSeen` の無い古いファイルは読み込んだ時刻から数え、次の接続でファイルに書く。同じマシンの `LastSeen` は 1 日に 1 回までしか書き直さない。NoRoom ではファイルを書かない | `MatrixStore.RemoveGhosts`, `Touch`, `SeenFor`, コンストラクターの `_unsaved`, `MatrixFile.Load` / `TryWrite` の `LastSeen` | `MatrixStoreGhostTests.NamelessMachinesAwayForTheRetention_AreRemoved_OthersStay`, `NamedConnectedAndSelfSlots_StayHoweverOld`, `ConnectedNamelessMachine_IsSeenWhenAnotherPeerConnects`, `FileWithoutLastSeen_CountsFromLoad`, `LastSeen_SurvivesARestart`, `LastSeen_IsWrittenAtMostOncePerResolution`, `NoRoom_DoesNotRewriteTheFile`, `MatrixFileTests.Write_ThenLoad_KeepsLastSeen`, `FileWithoutLastSeen_LoadsWithNone` |
 | C_EDGE_1 | S+L | 端イベントは「外向きに動き、かつ境界上で止まった」ときだけ出す。内向き・境界沿いでは出さない | `RemotePointerAccumulator.Apply` | `RemotePointerAccumulatorTests.*` |
 | C_EDGE_2 | L/O | 端は空きマスとセッションの無いマシンを飛ばし、最初に使えるマシン（自機は常に使える）へ移る。折り返さない。使えるマシンが無ければ、飛ばした中で一番近いマシンを Target にして NoLiveNeighbour（Debug）で拒否し、飛ばしたものも無ければ NoNeighbour | `MachineMatrix.FindNeighbour`, `MachineSwitcher.IsUsableNeighbour` / `RefuseEdge` | `MachineMatrixNeighbourTests.FindNeighbour_*`（11 件）, `MachineSwitcherTests.OnEdgeHit_PassesOverAPeerWithoutASession_ToTheLivePeerBehindIt`, `OnEdgeHit_PassesOverAnEmptySlot`, `OnRemoteEdgeHit_PassesOverAPeerWithoutASession_BackToSelf`, `OnRemoteEdgeHit_TowardSelf_ReturnsLocal_WhenReachabilityKnowsOnlyPeers`, `MachineSwitcherDiagnosticsTests.ScreenEdgeWithOnlyOfflinePeersBeyond_IsRefusedAtDebug_NamingTheNearest`, `RemoteEdgeWithOnlyOfflinePeersBeyond_IsRefusedAtDebug_NamingTheNearest` |
+| C_EZ_1 | S | Easy Mouse のモードは「環境変数・コマンドラインで固定 > easy-mouse.json > 設定値」で決まる（3060 に出所）。固定のときは App もホットキーも変えられず（3062 Locked）、ファイルも書かない。読めない・不正なファイルは設定値で始め、例外で止まらない（3063 Read） | `EasyMouseSetting` コンストラクター, `TryRead`, `KvmWorker`（`ConfigurationLocks` を大文字小文字を無視して照合） | `EasyMouseSettingTests.NoSavedFile_UsesTheConfiguredMode`, `ASavedMode_BeatsTheConfiguredMode`, `Locked_UsesTheConfiguredMode_RefusesEveryChange_AndWritesNothing`, `AnUnusableFile_FallsBackToTheConfiguredMode_WithAWarning`（7 ケース）, `DefaultPath_IsInTheServiceDataFolder` |
+| C_EZ_2 | S+L | App の変更はすぐ効き、保存してから応答する（同じモードでも保存し、3061 は出さない）。知らない名前は拒否する。ホットキーは MWB と同じく Enable と Disable だけを入れ替えて保存し、Ctrl・Shift は変えない。ホットキーの保存が App の変更より後に走っても、新しいモードを古い値で上書きしない。書けなくてもモードはメモリで効く（3063 Write）。端の判定は毎回この持ち主から読む | `EasyMouseSetting.SetFromApp`, `ToggleFromHotkey`, `Save`（`_writeLock` の中でその時点のモードを書く）, `EasyMouseState`（`Func<EasyMouseMode>`） | `EasyMouseSettingTests.AnAppChange_AppliesAtOnce_AndANewInstanceReadsItBack`, `AnAppChangeToTheSameMode_IsSavedWithoutAChangeEvent`, `AnUnknownModeFromTheApp_IsRefused`（4 ケース）, `TheHotkey_SwitchesBetweenEnableAndDisable_AndSavesIt`, `TheHotkey_LeavesCtrlAndShiftAsTheyAre`（2 ケース）, `AHotkeySaveThatRunsAfterAnAppChange_KeepsTheLatestMode`, `AFailedWrite_KeepsTheModeInMemory_WithAWarning`, `EasyMouseStateTests.*` |
+| C_EZ_3 | S | App はポーリングで受け取ったモードを Service へ送り返さず、利用者の選択だけを 1 回送る。固定（`LockedSettings` に EasyMouseMode、大文字小文字は問わない）・古い Service（EasyMouseMode が null）・知らないモード・Service 不在では選べない。選択肢は `EasyMouseMode` の全値と同じ順 | `GeneralViewModel.ApplyEasyMouse` / `OnSelectedEasyMouseModeChanged`（`_applyingStatus`、書き込み中は世代番号で古い応答を捨てる）, `EasyMouseModePresentation` | `GeneralViewModelEasyMouseTests.*`（8 メソッド・9 ケース）, `EasyMouseModePresentationTests.Options_OfferEveryEasyMouseModeInEnumOrder` |
 
 ## 3. 検出証拠（fail-before / ミューテーション）
 
@@ -220,6 +223,20 @@ M30・M30c の再試験は、どちらもアサーション失敗による検出
 | F1 | L | ファイルの `LastSeen` を読まない | `MatrixFileTests.Write_ThenLoad_KeepsLastSeen` ほか 2 件 | C_MAT_14 |
 | F2 | L | `LastSeen` をファイルに書かない | `MatrixFileTests.Write_ThenLoad_KeepsLastSeen` ほか 3 件 | C_MAT_14 |
 
+#### #48 Easy Mouse のモード（2026-10-13、作業ツリー上）
+
+- 作業ツリーに 1 件ずつ注入し、該当プロジェクトをビルドして関連テスト（Service `EasyMouseSettingTests` 22 件、App `GeneralViewModelEasyMouse*` 9 件）を流し、元に戻した。
+- 5 件中 5 件 KILLED。`if (false)` の形で入れた 2 件は、到達しないコードの警告（`TreatWarningsAsErrors`）でビルドが止まったので、警告の出ない形に書き直して入れ直した（下表は入れ直した後の結果）。
+- 累計スコアには含めない（ツリーも選び方も違うため）。
+
+| ID | 種別 | 注入した欠陥 | 検出したテスト（代表） | 契約 |
+|---|---|---|---|---|
+| E1 | S | ホットキーが Ctrl・Shift も Disable にする（以前の動作） | `TheHotkey_LeavesCtrlAndShiftAsTheyAre`（2 ケース） | C_EZ_2 |
+| E2 | S | App の変更で固定を確かめない | `Locked_UsesTheConfiguredMode_RefusesEveryChange_AndWritesNothing` | C_EZ_1 |
+| E3 | L | 保存したモードを読まない | 11 件（`AnUnusableFile_FallsBackToTheConfiguredMode_WithAWarning` ほか） | C_EZ_1 |
+| E4 | S | ポーリングで受け取ったモードも Service へ送る（`_applyingStatus` を見ない） | `Refresh_ShowsTheServiceMode_WithoutSendingItBack`, `AModeChangedElsewhere_ClearsTheNoteOfTheLastChange` | C_EZ_3 |
+| E5 | S | App が固定を確かめない | `ALockedSetting_ShowsTheModeButCannotBeChanged`（2 ケース） | C_EZ_3 |
+
 #### 累計スコア
 
 M3 は第 2 ラウンドの結果（KILLED）で 1 回だけ数える。第 1 ラウンドは古いツリーで測ったもので、再実行していない。つまり、累計は 2 つのツリーの結果を混ぜている。
@@ -337,6 +354,7 @@ M3 は第 2 ラウンドの結果（KILLED）で 1 回だけ数える。第 1 �
 6. ケーブルを戻し、再接続のログ（[LOGGING.md](LOGGING.md)）が出て、再び端越えできることを確認する。
 7. 相手側に居る間はこのマシンのカーソルが消え、手順 4・5 のどちらで戻ってもカーソルが表示されることを確認する（`HideCursorWhenRemote` 既定 true）。
 8. （#11）相手の MWB を 10 回再起動（または切断・再接続）し、App の配置画面で相手のスロットが 1 つのままであることを確認する。既存の幽霊スロットは、更新後 7 日たってから最初の接続で消え、4005 が出る。それまでの間も、幽霊の方向へ端を押すと先の生きた相手へ進むか、3002 Reason NoLiveNeighbour（Debug）が出ることを確認する。
+9. （#48）App の一般ページで「Ctrl を押している間だけ切り替える」を選び、Ctrl を押さずに端へ押し付けても移らず、Ctrl を押しながらなら移ることを確認する。サービスを再起動しても選んだモードのままで、「常に切り替える」で Ctrl+Alt+E を押すと「切り替えない」に変わり、Ctrl のときは変わらないことを確認する。
 
 ## 7. 残存リスク（未対応・未検証）
 

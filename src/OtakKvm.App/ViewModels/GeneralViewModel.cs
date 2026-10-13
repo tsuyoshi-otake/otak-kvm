@@ -49,6 +49,39 @@ public sealed partial class GeneralViewModel : ObservableObject, IAutoRefreshabl
     [ObservableProperty] private bool _noPeersVisible = true;
     [ObservableProperty] private bool _hasPeers;
 
+    /// <summary>
+    /// The Easy Mouse mode name the selector shows (#48); null while the
+    /// Service is not reachable, predates the setting or reports a mode this
+    /// App does not know. Picking a choice sends it to the Service at once.
+    /// </summary>
+    [ObservableProperty] private string? _selectedEasyMouseMode;
+
+    /// <summary>The selector can be used: the Service reports a known mode and nothing fixes it.</summary>
+    [ObservableProperty] private bool _isEasyMouseEditable;
+
+    /// <summary>Why the selector cannot be used, or what the last change did; empty otherwise.</summary>
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HasEasyMouseNote))]
+    private string _easyMouseNote = string.Empty;
+
+    public bool HasEasyMouseNote => EasyMouseNote.Length > 0;
+
+    public IReadOnlyList<EasyMouseModeOption> EasyMouseOptions => EasyMouseModePresentation.Options;
+
+    // Set while a polled state is copied in, so that copy is not sent back.
+    private bool _applyingStatus;
+
+    // Bumped when a change is sent. A poll that began before it carries the
+    // mode from before the change and must not put it back in the selector.
+    private int _easyMouseGeneration;
+    private int _easyMouseWritesInFlight;
+
+    // The mode EasyMouseNote is about; the note goes once another mode shows.
+    private string? _easyMouseNoteMode;
+
+    /// <summary>The last change sent from the selector. For tests.</summary>
+    internal Task EasyMouseChange { get; private set; } = Task.CompletedTask;
+
     public ObservableCollection<PeerStatusRow> Peers { get; } = [];
 
     /// <summary>
@@ -81,12 +114,18 @@ public sealed partial class GeneralViewModel : ObservableObject, IAutoRefreshabl
         try
         {
             ServiceStatusSnapshot status;
+            var easyMouseGeneration = _easyMouseGeneration;
             await using (var client = await ServiceConnection.ConnectAsync())
             {
                 status = await client.GetStateAsync();
             }
 
             ApplyStatus(status);
+            if (easyMouseGeneration == _easyMouseGeneration && _easyMouseWritesInFlight == 0)
+            {
+                ApplyEasyMouse(status);
+            }
+
             IsConnected = true;
             var linkUp = status.Peers.Count(p => PeerStatePresentation.IsLinkUp(p.State));
             StatusBrush = PeerStatePresentation.OkBrush;
@@ -102,6 +141,7 @@ public sealed partial class GeneralViewModel : ObservableObject, IAutoRefreshabl
             StatusLine = FriendlyError.Describe(ex);
             LastUpdatedText = $"最終確認 {DateTime.Now:HH:mm:ss}（失敗）";
             ResetFields();
+            ShowEasyMouse(null, editable: false, note: string.Empty);
         }
         finally
         {
@@ -219,6 +259,93 @@ public sealed partial class GeneralViewModel : ObservableObject, IAutoRefreshabl
         Peers.Clear();
         HasPeers = false;
         NoPeersVisible = false;
+    }
+
+    private void ApplyEasyMouse(ServiceStatusSnapshot status)
+    {
+        var locked = status.LockedSettings?.Contains("EasyMouseMode", StringComparer.OrdinalIgnoreCase) == true;
+        var option = EasyMouseModePresentation.Find(status.EasyMouseMode);
+        if (option is null || locked)
+        {
+            _easyMouseNoteMode = null;
+        }
+
+        if (status.EasyMouseMode is null)
+        {
+            ShowEasyMouse(null, editable: false, "このバージョンのサービスでは変更できません。サービスを更新してください。");
+        }
+        else if (option is null)
+        {
+            ShowEasyMouse(null, editable: false, $"サービスのモード「{status.EasyMouseMode}」はこのアプリでは選べません。アプリを更新してください。");
+        }
+        else if (locked)
+        {
+            ShowEasyMouse(option.Value, editable: false, "環境変数またはコマンドラインで固定されているため変更できません。");
+        }
+        else
+        {
+            // The note of the last change stays until the mode changes
+            // another way (the hotkey, another App window).
+            var keepNote = string.Equals(_easyMouseNoteMode, option.Value, StringComparison.OrdinalIgnoreCase);
+            ShowEasyMouse(option.Value, editable: true, keepNote ? EasyMouseNote : string.Empty);
+        }
+    }
+
+    private void ShowEasyMouse(string? mode, bool editable, string note)
+    {
+        _applyingStatus = true;
+        try
+        {
+            SelectedEasyMouseMode = mode;
+        }
+        finally
+        {
+            _applyingStatus = false;
+        }
+
+        IsEasyMouseEditable = editable;
+        EasyMouseNote = note;
+    }
+
+    partial void OnSelectedEasyMouseModeChanged(string? oldValue, string? newValue)
+    {
+        if (_applyingStatus || newValue is null || !IsEasyMouseEditable)
+        {
+            return;
+        }
+
+        EasyMouseChange = SendEasyMouseModeAsync(newValue, oldValue);
+    }
+
+    private async Task SendEasyMouseModeAsync(string mode, string? previous)
+    {
+        _easyMouseGeneration++;
+        _easyMouseWritesInFlight++;
+        var label = EasyMouseModePresentation.Find(mode)?.Label ?? mode;
+        try
+        {
+            bool applied;
+            await using (var client = await ServiceConnection.ConnectAsync())
+            {
+                applied = await client.SetEasyMouseModeAsync(mode);
+            }
+
+            // A refusal means the Service's mode did not change; the next
+            // poll puts its mode (and the lock, if that is why) back.
+            _easyMouseNoteMode = applied ? mode : previous;
+            EasyMouseNote = applied
+                ? $"「{label}」にしました。すぐに反映され、再起動後もこの設定です。"
+                : "サービスが変更を受け付けませんでした。";
+        }
+        catch (Exception ex)
+        {
+            _easyMouseNoteMode = previous;
+            EasyMouseNote = FriendlyError.Describe(ex);
+        }
+        finally
+        {
+            _easyMouseWritesInFlight--;
+        }
     }
 
     [RelayCommand]

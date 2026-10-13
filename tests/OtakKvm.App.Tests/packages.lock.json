@@ -202,6 +202,13 @@
           "Microsoft.Extensions.Logging.Abstractions": "[10.0.12, )"
         }
       },
+      "otakkvm.input": {
+        "type": "Project",
+        "dependencies": {
+          "Microsoft.Extensions.Logging": "[10.0.12, )",
+          "OtakKvm.Core": "[1.0.0, )"
+        }
+      },
       "otakkvm.ipc": {
         "type": "Project",
         "dependencies": {

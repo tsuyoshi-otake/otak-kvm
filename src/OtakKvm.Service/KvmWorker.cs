@@ -268,6 +268,13 @@ internal sealed class KvmWorker(
             }
         }
 
+        // The one owner of the Easy Mouse mode (#48): the App changes it at
+        // once, the hotkey toggles it as MWB does, and both are saved.
+        var easyMouseSetting = new EasyMouseSetting(
+            opts.EasyMouseMode,
+            locks.Keys.Contains(EasyMouseSetting.ConfigurationKey, StringComparer.OrdinalIgnoreCase),
+            logger);
+
         // ---- IPC ----
         // As the session agent, the launcher in session 0 must reach the pipe
         // for its liveness check; every other client must be in this session.
@@ -405,7 +412,8 @@ internal sealed class KvmWorker(
                 Links: [.. connectionStatus.Links.Select(LinkSnapshot.From)],
                 Listeners: [.. connectionStatus.Listeners.Select(ListenerSnapshot.From)],
                 AgentStartedAt: agentProcess.StartedAt,
-                AgentProcessId: agentProcess.Id));
+                AgentProcessId: agentProcess.Id,
+                EasyMouseMode: easyMouseSetting.Mode.ToString()));
         });
 
         // ---- Profile management ----
@@ -506,6 +514,18 @@ internal sealed class KvmWorker(
         ipcServer.RegisterMethod<bool>("switchActiveMachine", switchRequests.HandleAsync);
         var uploads = new FileUploadHandler(opts, () => router.Peers, router.SelfId, selfName, logger);
         ipcServer.RegisterMethod<bool>("uploadFile", uploads.HandleAsync);
+        ipcServer.RegisterMethod<bool>("setEasyMouseMode", (p, _) =>
+        {
+            string? mode = null;
+            if (p is { ValueKind: System.Text.Json.JsonValueKind.Object } payload
+                && payload.TryGetProperty("mode", out var modeProp)
+                && modeProp.ValueKind == System.Text.Json.JsonValueKind.String)
+            {
+                mode = modeProp.GetString();
+            }
+
+            return Task.FromResult(easyMouseSetting.SetFromApp(mode));
+        });
 
         ipcServer.Start();
         logger.LogInformation("IPC server listening on pipe \\\\.\\pipe\\{Pipe}",
@@ -607,7 +627,7 @@ internal sealed class KvmWorker(
         // profile switch.
         var ownership = new OtakKvm.Input.State.CursorOwnership(router.SelfId);
         var easyMouse = new OtakKvm.Input.State.EasyMouseState(
-            engine.Modifiers, opts.EasyMouseMode);
+            engine.Modifiers, () => easyMouseSetting.Mode);
         // A window of its own thread hides the cursor: ShowCursor only acts
         // on a thread whose window is under the cursor (#21).
         using var cursorCloak = opts.HideCursorWhenRemote
@@ -682,8 +702,8 @@ internal sealed class KvmWorker(
                 case OtakKvm.Input.Hotkeys.HotkeyAction.ToggleAllPcMode:
                     switcher.ToggleAllPcMode(); break;
                 case OtakKvm.Input.Hotkeys.HotkeyAction.ToggleEasyMouse:
-                    var mode = easyMouse.Toggle();
-                    logger.LogInformation("EasyMouse toggled → {Mode}", mode);
+                    // Logs 3061 or 3062; the file is written off this thread.
+                    easyMouseSetting.ToggleFromHotkey();
                     break;
                 case OtakKvm.Input.Hotkeys.HotkeyAction.LockThisMachine:
                     OtakKvm.Input.Switching.WorkstationLock.Lock();
