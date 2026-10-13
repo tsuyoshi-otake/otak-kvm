@@ -465,3 +465,11 @@
 - Investigate: the first audit draft passed a report without `sources`: `@($result.sources)` of a missing key is `@($null)`, Count 1. Fixed by counting through the pipeline.
 - Residual: CI boxes need the PR's GitHub run; Dependabot's lock-file updates unverified (the CI lock check would fail such a PR); WiX 5.0.2 stays outside Dependabot; SDK 10.0.401 not installed here; the `'$(IsTestProject)' == 'true'` group in Directory.Build.props is likely never applied (the test csprojs set IsTestProject after the import), pre-existing.
 - Learning: check what a gate does on the missing-input path (missing lock file, missing JSON key), not only on the bad-input path.
+
+## 2026-10-13 master CI flake: LegacyPeerLivenessTests steady heartbeats (commit fbab958, fix/audit-issues-2, PR #44)
+- Symptom: the master CI run after the v0.1.5 merge (run 38260377886) failed in SteadyHeartbeats_KeepTheSession_AndTheirSilenceEndsIt with OperationCanceledException at the 20 s deadline; the PR's own run had passed minutes earlier. Found while opening PR #44 (nobody had looked at the post-merge master run).
+- Investigation: the watchdog applies the idle timeout only after heartbeats stay steady (no gap > idle/2 = 500 ms) for 2 x idle = 2 s; the test sent for a fixed 3 s. Injected one 600 ms gap after 1.5 s: the old test failed the same way (OperationCanceledException, 20 s).
+- Root cause: test only. One stall after the first second restarts the steady window, it never completes, no limit applies (MaxSilence null by design for MWB), and the silent phase waits for the deadline.
+- Fix: the test sends until the new internal LegacyPeer.HeartbeatsSteady (watchdog Check, side-effect free) is true, then 1.5 s more; asserts steadiness took >= 2 s; a 12 s guard fails with "the heartbeats never became steady". Production behaviour unchanged.
+- Verification: fixed test passes with the 600 ms gap; mutants "steady never set" and "SteadyAfter = 0" killed; liveness class 13/13; build 0 warnings; 1,715/1,715 with --blame-hang-timeout 5m, no runner left.
+- Learning: read the post-merge master CI run after every merge, not only the PR run; a test waiting on a time-window state must wait for the observable state.
