@@ -12,13 +12,14 @@
 |---|---|---|---|
 | D1 | MWB 側の切断後、二度と再接続しない | `LegacyPeer.DisposeAsync` が RST 済みソケットで例外を投げ、`LegacyReconnector` のループが finally で死ぬ | C_REC_1, C_REC_2 |
 | D2 | 切断したピアがルーターに残り続け、入力が死んだセッションへ送られる | `BridgeService` のポンプ終了がルーター登録を外さない | C_BR_1〜C_BR_5 |
-| D3 | matrix.json に到達不能な「幽霊」スロットが溜まり、生きたピアの置き場が無くなる | MWB は接続ごとに MachineId が変わるのに、配置が ID だけで判定していた | C_MAT_1〜C_MAT_5 |
+| D3 | matrix.json に到達不能な「幽霊」スロットが溜まり、生きたピアの置き場が無くなる | MWB の相手の MachineId が接続ごとに変わるのに、配置が ID だけで判定していた（ID が変わったのは otak-kvm がハンドシェイクのランダムな Src を ID にしていたため。D10） | C_MAT_1〜C_MAT_5 |
 | D4 | 相手から操作されても、このマシンで何も起きない | ルーターに自マシン宛イベントの配送先が無かった（注入経路が無い） | C_RT_1〜C_RT_3 |
 | D5 | 相手側へ移った後、マウスで戻ってこられない | 相手画面上のポインタ位置を追跡しておらず、端への押し付けを検出できなかった | C_EDGE_1, C_OWN_3 |
 | D6 | 死んだ ID へ切り替わると入力が吸い込まれ、持ち主が切断しても戻らない | 切替時の到達性確認が無く、切断時の所有権回収も無かった | C_OWN_1, C_OWN_2 |
 | D7 | （実機では未観測。TLA+ が発見）① 再接続で置き換わった古いセッションの切断通知で、正常な相手から操作が戻る（F3/G2）② 切替と切断の競合で、ローカルに戻ってもカーソルが消えたまま（F6） | D6 修正後の切断ハンドラーが ID だけを見ており、確認と戻しが別ステップだった。カーソルの表示・非表示が遷移ごとの呼び出しで、所有権の書き込みと原子的でなかった | C_OWN_4, C_OWN_5 |
 | D8 | （実機では未観測。監査 #12 で発見）① App の配置を保存すると、編集中に接続したピアの配置が消える ② matrix.json の書き込み途中で落ちると、次の起動で配置が空になり、壊れたファイルも上書きで失われる ③ 同じ ID を 2 マスに置けた | `saveMatrix` が App の配置を改訂番号なしでそのまま上書きしていた。ファイルを直接上書きし、読めないファイルを退避していなかった。`MachineMatrix` と `ReadMatrix` が重複を拒否していなかった | C_MAT_7〜C_MAT_11 |
 | D9 | （監査 #11、実機の matrix.json とログで確認）① 16 マス中 13 マスが名前なしの幽霊で埋まり、新しい相手が NoRoom になる ② 幽霊の方向へ端を押すと NoLiveSession で 30 秒ごとに拒否が出るだけで、先の生きた相手へ進めない ③ 同名の PC が 2 台あると、生きている方のスロットを奪うことがある | MWB はハンドシェイクごとに MachineId を変える。幽霊は、名前を保存する前の版が新しい ID ごとに置いた古い ID（journal の 2026-10 の記録）。その後の配置は、名前なしの幽霊を新しい ID の置き場として 1 つずつ使い回すだけで、消す仕組みが無かった。名前のある相手は同名の規則で置かれて幽霊のマスを使わないので、幽霊は減らなかった。`GetNeighbour` は隣の 1 マスだけを見て生死を問わなかった。同名の規則は順序のない辞書を回し、接続中かを見ずに最初に見つけたスロットを奪っていた。生きたスロットを奪わないように直すと、古いセッションと重なる再接続は空きに置かれるので、「待ち」でそれを回収する | C_MAT_12〜C_MAT_14, C_EDGE_2 |
+| D10 | （#46、実機）両方の PC で Connected と表示されるのに、マウスが MWB（PowerToys）の相手へ移らない | ① 相手の ID を Handshake のランダムな Src から取っていた。MWB は自分の ID を HandshakeAck の Src に入れ、こちらの Ack の Src（0 だった）を相手の ID として保存する。MWB はマウスとキーを `Des` が自分の ID か ALL のときだけ処理するので、こちらが知らない ID 宛てに送った入力は捨てられる ② 制御パケット（Hello、Heartbeat など）の Id が 0 で、MWB の `Receiver.PreProcess`（最近処理した 50 個の Id、初期値 0）に重複として捨てられ、名前が届かなかった。入力の Id はセッションごとに 1 から数え直し、再接続直後に重複になりえた ③ ID を正しく取ると、MWB の受信・送信 2 本の接続が同じ ID になり、2 本目がブリッジに拒否される（F4） | C_LEG_1, C_LEG_2, C_BR_3, C_BR_6, C_BR_7 |
 
 ## 2. 契約一覧（Forward: 契約 → 実装 → テスト）
 
@@ -30,9 +31,13 @@
 | C_REC_2 | S | `LegacyPeer.DisposeAsync` は冪等・有界（`PumpShutdownTimeout`=2s）で例外を投げない | `LegacyPeer.DisposeAsync`（`_disposeTask` CAS + BestEffort） | `LegacyConnectionResetTests.DisposeAsync_AfterConnectionReset_DoesNotThrow` |
 | C_BR_1 | L | ピアの Incoming が完了したら、そのセッションはブリッジとルーターから外れ、`PeerDetached` が 1 回発火する | `BridgeService.OnPumpCompleted` → `FinishDetachAsync` | `PeerWhoseIncomingCompletes_IsAutoDetachedFromRouter`, `AfterAutoDetach_SameIdCanReattach`, `DetachedPeer_IsRemovedFromRouter` |
 | C_BR_2 | S | 古いセッションの終了処理が、同じ ID の新しいセッションを消さない（インスタンス一致でのみ削除） | `PacketRouter.RemovePeer(IPeer)`, `TryRemove(KeyValuePair)` | `PacketRouterTests.RemovePeer_ByInstance_DoesNotEvictNewerPeerWithSameId` |
-| C_BR_3 | S | 同じ ID のセッションを置き換えるのは既存が Lost のときだけ。生きている重複は拒否 | `BridgeService.AttachPeer` | `AttachPeer_ReplacesStalePeerWithSameId`, `AttachingSamePeerTwice_Throws`, `AttachPeer_LiveSessionWithSameId_IsNotReplaced` |
+| C_BR_3 | S | 同じ ID の 2 つ目の生きたセッションは待機（standby、1008）になり、ルーターの登録は 1 つのまま。生きた primary と生きた待機がそろっていれば 3 つ目は拒否（1007）。Lost のセッションは新しいセッションに置き換わる（Lost の待機は 1003 StandbyReplaced） | `BridgeService.AttachPeer` | `AttachPeer_ReplacesStalePeerWithSameId`, `AttachingSamePeerTwice_Throws`, `AttachPeer_SecondLiveSessionWithSameId_BecomesTheStandby`, `AttachPeer_ThirdLiveSessionWithSameId_IsRefused`, `ANewSession_ReplacesALostStandby`, `BridgeDiagnosticsTests.SecondLiveSession_IsLoggedAsStandby_WithItsEndpointAndDirection`, `ALostStandbyReplaced_IsLoggedAsStandbyReplaced` |
 | C_BR_4 | S | `disposeOnDetach: true`（受け入れ側）は外した後に dispose、再接続器所有は dispose しない | `FinishDetachAsync` | `OwnedPeer_IsDisposedOnAutoDetach`, `UnownedPeer_IsNotDisposedOnAutoDetach` |
 | C_BR_5 | S | ルーターからの削除は `PeerDetached` 発火より先に起きる（happens-before） | `_membershipGate` 内で削除 → 発火 | （直接のテスト無し。C_OWN_2 の競合解消の前提。TLA+ で検査） |
+| C_BR_6 | S+L | 1 台の 2 セッションが同じイベント（Origin と Sequence が同じ）を運んでも、ルーターへは 1 回だけ、primary から来たものとして渡す。片方だけが運んだイベントも渡す。重複の除去は 2 本が重なった後だけで、1 本だけのセッションは同じ番号の繰り返しも渡す（相手の再起動で Id が戻る場合） | `BridgeService.DeliverAsync`（`DispatchGate` で 1 台ずつ直列）, `RecentEventKeys`（5 秒、4096 件） | `TheSameEventOnBothSessions_IsDeliveredOnce`, `AnEventOnlyTheStandbyCarries_IsDelivered_AsComingFromThePrimary`, `ASingleSession_DeliversRepeatedSequences` |
+| C_BR_7 | S+L | primary が失われると待機が primary に昇格し（1009）、その ID はルーターから一度も外れない（`HasPeer` は true のまま。G3 はこの経路では起きない）。古い primary の `PeerDetached` は、昇格前に始まった配送が終わってから発火する。待機が失われても primary はそのままで、`PeerDetached` は出ない（1003 StandbyLost）。Lost の primary に新しいセッションが来たときに生きた待機があれば、待機を昇格し、新しいセッションが待機になる | `BridgeService.OnPumpCompleted` / `AttachPeer` → `Promote` → `PacketRouter.ReplacePeer`, `FinishDetachAsync` の barrier | `PrimaryLoss_PromotesTheStandby_BeforePeerDetached`, `PeerDetached_ForAPromotedPrimary_WaitsForTheDeliveryInProgress`, `StandbyLoss_KeepsThePrimary_AndRaisesNoPeerDetached`, `ANewSession_ReplacesALostPrimary_ByPromotingTheLiveStandby`, `Shutdown_DisposesAnOwnedStandby`, `PacketRouterTests.ReplacePeer_SwapsTheInstance_WithoutTheIdEverBeingUnregistered`, `ReplacePeer_LeavesAnotherInstance_InPlace`, `ReplacePeer_RefusesADifferentId`, `BridgeDiagnosticsTests.PrimaryLoss_IsLoggedAsPumpCompleted_ThenThePromotion`, `ALostPrimaryReplacedWhileAStandbyIsLive_IsLoggedAsReplaced_ThenThePromotion`, `StandbyLoss_IsLoggedAsStandbyLost` |
+| C_LEG_1 | S | MWB の相手の ID は HandshakeAck の Src（MWB が自分の ID を入れる）。こちらの Ack の Src は自機 ID（MWB はこれを相手の ID として保存し、入力の `Des` と比べる）。Ack に Src も名前も無いときだけ Handshake の値を使う。相手の ID が自機 ID と同じなら Reflected | `LegacyHandshake.PerformClientAsync` / `PerformServerAsync` | `LegacyHandshakeTests.AnMwbPeer_IsKnownByTheSrcOfItsAck_NotTheRandomSrcOfItsHandshake`, `ThisHostsAck_CarriesItsOwnMachineId_LikeMwbsAckDoes`, `AnAckWithoutSrcOrName_FallsBackToTheHandshake` |
+| C_LEG_2 | S | ハンドシェイク後にこちらが書くパケット（Hello、Heartbeat、入力、クリップボードの枠）の Id は 0 にならず、続けて張った 2 セッションでも MWB の「最近の 50 個」と重ならない。Id はプロセス全体の連番で、起点は乱数 | `LegacyPacketIds.Next`（`LegacyPeer` の全送信） | `LegacyPacketIdTests.EveryPacketOfTwoSessionsInARow_PassesMwbsRecentIdCheck`, `TheModel_DropsAnIdItProcessedRecently_AndZero` |
 | C_RT_1 | L | 自マシン宛 / ブロードキャストのリモートイベントは、ローカルへちょうど 1 回配送される | `PacketRouter.DispatchRemoteAsync` 末尾の `DeliverLocal` | `DispatchRemote_AddressedToSelf_IsDeliveredLocallyAndNotForwarded`, `DispatchRemote_Broadcast_IsDeliveredLocallyAndForwarded` |
 | C_RT_2 | S | 他ピア宛のイベントはローカルへ配送しない | 同上（宛先分岐） | `DispatchRemote_ForAnotherPeer_IsNotDeliveredLocally` |
 | C_RT_3 | S | ローカル配送が例外を投げても転送は止まらず、例外は外へ漏れない | 同上（try/catch） | `DispatchRemote_ThrowingLocalSink_StillForwardsAndDoesNotThrow` |
@@ -66,6 +71,9 @@
 | 契約 | 方法 | 結果 |
 |---|---|---|
 | C_REC_1, C_REC_2 | 修正前の `LegacyPeer` / `LegacyReconnector` で `LegacyConnectionResetTests`（RST を出すプロキシ）を実行 | 修正前 FAIL → 修正後 PASS |
+| C_LEG_1 | #46 の修正前の `LegacyHandshake` で新しいテスト 3 件を実行 | 修正前 FAIL → 修正後 PASS |
+| C_LEG_2 | 修正前の `LegacyPeer`（制御パケットの Id 0、入力はセッションごとに 1 から）で `EveryPacketOfTwoSessionsInARow_PassesMwbsRecentIdCheck` を実行 | 修正前 FAIL（session 1: Id 0 is dropped as a repeat）→ 修正後 PASS |
+| C_BR_3, C_BR_6, C_BR_7 | 修正前の `BridgeService` で新しいテスト 11 件を実行 | 10 件 FAIL（Peer 0x00000007 is already attached）→ 修正後 PASS。`ASingleSession_DeliversRepeatedSequences` は修正前から PASS（重複除去が 1 本のセッションに効かないことを守る回帰テスト） |
 | その他 | 修正前はテスト自体がコンパイルできない（新 API）ため、コンパイル失敗は検出に数えない。代わりに §3.2 のミューテーションで「元の欠陥を再注入すると落ちる」ことを確認した | §3.2 |
 
 ### 3.2 代表ミューテーション（2026-10-07、リポジトリのコピー上で実施）
@@ -229,7 +237,7 @@ M3 は第 2 ラウンドの結果（KILLED）で 1 回だけ数える。第 1 �
 
 | ID | 判断 | 根拠 | 残る確認方法 |
 |---|---|---|---|
-| M3 | 対応済み | テスト `AttachPeer_LiveSessionWithSameId_IsNotReplaced` を追加し、第 2 ラウンドで KILLED | — |
+| M3 | 対応済み | テスト `AttachPeer_LiveSessionWithSameId_IsNotReplaced` を追加し、第 2 ラウンドで KILLED。#46 でこのテストは `AttachPeer_SecondLiveSessionWithSameId_BecomesTheStandby`（生きた primary を残し、2 本目を待機にする）に置き換えた。置き換え後の M3 の再注入は未実施 | — |
 | M30 | 対応済み | 3020 は `tools/Analyze-KvmDiag.ps1` の `OwnerDroppedWithoutReturn` 判定が読む契約のため、テスト `SessionLossReturn_IsLoggedOnlyWhenControlCameBack` を追加。再試験で M30・M30c とも KILLED | — |
 | M6 | 冗長な防御として許容 | 再接続器の dispose ガードを外しても、`DisposeAsync` が例外を投げないことは M7a を検出するテストが保証している | — |
 | M7a2 | 到達しないとして許容 | ポンプは自分で例外を捕捉する設計で、ポンプ待機の catch-all に例外が届かない | — |
@@ -300,11 +308,11 @@ M3 は第 2 ラウンドの結果（KILLED）で 1 回だけ数える。第 1 �
 | F1 | 確定後の再確認もゲートも無いと、切断と切替の競合で所有権が死んだ ID に残る | 実装済み（`SwitchTo` の再確認と `_switchGate`）。M12 で検出可能 |
 | F2 | ゲートが無い場合、再確認と切断ハンドラーはどちらも必要。ハンドラーはゲートの有無にかかわらず必要 | 両方実装済み |
 | F3 | 同じ ID の新セッションに置き換わった後、古いセッションの切断通知で、正常な相手から操作が戻ってしまう | 修正済み: `SessionLossHandler` → `MachineSwitcher.ReturnLocalIfUnreachable`（持ち主確認と `IsReachable` をゲート内で実行）。テスト `LateDetachOfReplacedSession_KeepsHealthyOwner`, `ReturnLocalIfUnreachable_SameIdStillLive_KeepsOwner`。モデル `buggy-HandlerChecksRegistry` |
-| F4 | 同じ ID の受信セッションと送信セッションが衝突すると、後の方が拒否される。送信側はつながったまま、ルーティングされずに残る | **未対応（仕様判断待ち）**。§7 |
+| F4 | 同じ ID の受信セッションと送信セッションが衝突すると、後の方が拒否される。送信側はつながったまま、ルーティングされずに残る | 送信側が残る点は #7 で修正済み（拒否したセッションは閉じる）。MWB の 2 本の接続は #46 で 2 本目を待機にする（C_BR_3, C_BR_7）。**モデルは未更新**: TLA+ は 1 ID 1 セッションのままで、待機と昇格を表現していない（§7） |
 | F5 | dispose 済みセッションが一時的にルーターに残る | 許容（ゲートとハンドラーが耐える）。厳密に禁止するのは仕様変更 |
 | F6 | カーソルの表示・非表示が所有権と原子的でないため、ローカルに戻ってもカーソルが消えたままになりうる（`HideCursorWhenRemote` 既定 true） | 修正済み: `_switchGate` 内で `ApplyCursorVisibility` が所有権から表示を導く。テスト `ReturnRacingTheHide_LeavesCursorVisibleWhileLocal`, `CursorVisibility_FollowsOwnership`, `SwitchRevertedByRecheck_LeavesCursorVisible`。モデル `buggy-AtomicCursorEffect` |
 | G2 | 切断ハンドラーの「持ち主を読む → 戻す」が 2 段階で、間に入った利用者の切替を取り消しうる | 修正済み: 同じ `lock (_switchGate)` 内で判定と戻しを行う。テスト `SwitchRacingTheLossCheck_IsNotUndoneByIt`（M24 を 5/5 検出）。**TLC では示していない**: モデルのハンドラーは仮定により 1 ステップで原子的なため、この競合を表現できない |
-| G3 | 置き換え時、`RemovePeer` と `AddPeer` の間に `HasPeer` が一瞬 false を返しうる | 未対応・未モデル化。安全側（切替の拒否・巻き戻し）に倒れる UX 上の跳ね返り |
+| G3 | 置き換え時、`RemovePeer` と `AddPeer` の間に `HasPeer` が一瞬 false を返しうる | #46 で `PacketRouter.ReplacePeer`（インスタンスを 1 回の CAS で差し替える）を使うようにし、Lost の置き換えと待機の昇格では未登録の瞬間が無くなった。未モデル化 |
 | G8 | `_switchGate` はコールバック（`sendRemote`、カーソル移動、`RemoteEntered`、`Switched`、カーソル表示）をまたいで保持される | デッドロック非発生は TLC ではなくコードレビューのみ（§5） |
 
 モデルと実装の対応（ファイル:行）は README §8、モデルの外にある経路は README §9.2 を参照。
@@ -335,8 +343,8 @@ M3 は第 2 ラウンドの結果（KILLED）で 1 回だけ数える。第 1 �
 | 項目 | 内容 | 状態 |
 |---|---|---|
 | ブロードキャスト入力 | ローカルで捕捉した入力は入力の持ち主宛てになり、`Target = None` は ALL PC モードだけ（#25、`CapturedInputGate`）。自動テストのみで、3 台以上の実機では未確認 | 対応済み（実機未検証） |
-| F4 受信・送信セッションの ID 衝突 | 同じ相手と受信・送信の両方で生きたセッションができると、後の方が拒否され、送信側は接続したままルーティングされない | 仕様判断待ち |
-| MWB 1 台に 2 セッション | 受信と送信で異なる MachineId になることがある。9004 で警告するが統合はしない | 未対応（ログで検出可能） |
+| MWB 1 台に 2 セッション（#46） | 受信と送信の 2 本は同じ ID になり、2 本目は待機（1008）。入力は 1 回だけ届き、primary が落ちると待機が引き継ぐ（1009）。自動テストのみで、PowerToys の実機では未確認。TLA+ モデルは待機と昇格を含まない | 対応済み（実機未検証・未モデル化） |
+| ID の変わる相手 | #46 より前の版が保存した MWB の相手の ID（ハンドシェイクごとのランダムな値）は matrix.json に残る。同名の規則（C_MAT_3）で正しい ID がスロットを引き継ぎ、古い名前なしの ID は 7 日で消える（C_MAT_14） | 既存の仕組みで回収 |
 | Legacy への `MachineFocusEvent` | MWB の線上形式に対応が無く、Legacy 相手には入口座標が伝わらない | 未対応 |
 | IPC `switchActiveMachine` | `MachineSwitcher` 経由で入力を移す（#13、`IpcSwitchHandler`）。生きたセッションの無い相手は false、起動中・捕捉オフ・不正な要求はエラー。パイプに接続できる INTERACTIVE ユーザー（RDP を含む）は誰でも呼べる。自動テストのみで実機未確認 | 対応済み（実機未検証） |
 | セッション 0 の `SendInput` | サービスとして動かすと注入が効かない（ユーザーセッション実行が必要） | 設計上の制約 |
@@ -344,12 +352,12 @@ M3 は第 2 ラウンドの結果（KILLED）で 1 回だけ数える。第 1 �
 | `PairingFlowTests.PairAsync_WrongPin_IsRejectedWithReason` | 2026-10-08 の最終検証の全体実行で `QuicException: Connection aborted by peer` により 1 回失敗。単独で 3 回再実行し 3 回とも成功。CLAUDE.md では既知の不安定テストとして扱われているが、原因の裏付けは無い | 未調査 |
 | テストの一時ファイル | `PairingFlowTests` は `%TEMP%\pair-server-*.json` / `pair-client-*.json` を削除しない（1 日の実行で 64 個。2026-10-08 に削除済み） | 未対応 |
 | Debug ログ量 | 既定で diag sink は Debug。長時間運用時の量は未測定（ローテーション 20 MB × 7） | 未測定 |
-| G3 置き換え中の `HasPeer` | 同じ ID のセッション置き換えでは `RemovePeer` と `AddPeer` の間に一瞬 ID が未登録になり、同時に走った切替が拒否・巻き戻されうる（安全側に倒れる UX 上の跳ね返り） | 未対応・未モデル化 |
+| G3 置き換え中の `HasPeer` | #46 で `ReplacePeer` を使うようにし、ブリッジの置き換えと昇格では ID が未登録になる瞬間は無い | 対応済み（未モデル化） |
 | マトリクス保存中の端越え | リモート端の判定は `_switchGate` 内でマトリクスを読む。`MatrixStore.Current` はファイル書き込み中と同じロックを取るため、ピア接続や App の保存でマトリクスを書いている間、端越えがファイル書き込み 1 回分待たされうる。#12 以降の書き込みはディスクへのフラッシュ（`Flush(true)`）を含むので、待ち時間は以前より長くなりうる | 未測定 |
 | `saveMatrix` の大きさ | 幅・高さに上限が無い。極端に大きな配置を送ると、空きマスの探索（`TryFindEmpty`）とファイルが大きくなる。呼べるのはパイプに接続できる INTERACTIVE ユーザーだけ | 未対応 |
 | matrix.json の `.bak` | 読めないファイルの写しは時刻付きで残し、自動では消さない。壊れたファイルが繰り返し見つかると増える（1 個は数 KB） | 未対応 |
 | App と Service の版の食い違い | `saveMatrix` の返り値は #12 で bool から結果レコードに変わった。同じ MSI で配るため通常は一致するが、古い App と新しい Service を組み合わせると App は保存結果を読めない | 設計上の前提（同梱） |
-| #11 同名の別 PC | MWB の相手は名前でしか見分けない（ID は接続ごとに変わる）。同じ名前の PC が 2 台あると、片方が切断中のときにもう片方がそのスロットへ移り、2 台の位置が入れ替わることがある。生きているスロットは奪わない | 設計上の制約 |
+| #11 同名の別 PC | 配置は ID が変わった相手を名前で見分ける（#46 より前は MWB の相手の ID が接続ごとに変わっていた）。同じ名前の PC が 2 台あると、片方が切断中のときにもう片方がそのスロットへ移り、2 台の位置が入れ替わることがある。生きているスロットは奪わない | 設計上の制約 |
 | #11 名前なしのマシンの削除 | 名前の無いマシンは 7 日接続しないとスロットを失う（名前を送らない相手を含む）。削除は接続時の配置でだけ走り、起動時や定期的には走らない。App で 7 日経過前の配置を保存すると、その時点の幽霊が戻り、そこから 7 日数え直す | 仕様（7 日は定数） |
 | #11 待ちの状態 | 同名のスロットが空くのを待つ状態はメモリだけに持つ。Service を再起動すると忘れ、その相手は置かれた空きマスに残る | 未対応（影響は配置の位置だけ） |
 | #11 端の移動の変化 | 端は空きマスと切断中のマシンを飛ばすようになった。間を空けて並べた配置では、以前は止まっていた端が先のマシンへ進む。切断中の名前付きマシンに向けた端の拒否は Information の NoLiveSession から Debug の NoLiveNeighbour に変わった | 仕様変更（実機未確認） |

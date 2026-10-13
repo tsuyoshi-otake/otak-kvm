@@ -59,7 +59,6 @@ public sealed class LegacyPeer : IPeer
     private Task? _keepAlivePump;
     private Task? _livenessPump;
     private PeerState _state = PeerState.Discovered;
-    private int _outgoingSeq;
     private readonly SemaphoreSlim _writeGate = new(1, 1);
 
     // Deadline of the write in progress; only touched under _writeGate.
@@ -432,7 +431,7 @@ public sealed class LegacyPeer : IPeer
         var packet = new LegacyDATA
         {
             Type = type,
-            Id = 0,
+            Id = LegacyPacketIds.Next(),
             Src = _context.SelfId.Value,
             Des = 0, // ID.ALL — broadcast
         };
@@ -790,7 +789,7 @@ public sealed class LegacyPeer : IPeer
                             clip.Text,
                             _context.SelfId,
                             clip.Target,
-                            () => Interlocked.Increment(ref _outgoingSeq));
+                            LegacyPacketIds.Next);
                         if (packets.Count == 0)
                         {
                             _logger.LogWarning(
@@ -813,7 +812,7 @@ public sealed class LegacyPeer : IPeer
                         continue;
                     }
 
-                    var id = Interlocked.Increment(ref _outgoingSeq);
+                    var id = LegacyPacketIds.Next();
                     var packet = LegacyEventConverter.FromInputEvent(evt, _context.SelfMachineName, id);
                     if (packet is null)
                     {

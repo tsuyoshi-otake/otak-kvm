@@ -141,9 +141,14 @@ from the Legacy reconnectors and, since #29, from the native reconnectors
 pairing is removed).
 A new `ProcessId` or `ProcessStartedAt` means the session agent was restarted.
 
-MWB peers present a new MachineId on every handshake, so one physical machine
-can hold two live sessions (for example one accepted inbound and one dialled
-outbound) under different ids, and broadcast input can then be delivered twice.
+MWB keeps two connections to each machine, the one it dialled and the one it
+accepted. Both carry the machine's own MachineId (the `Src` of its
+HandshakeAck, #46), so the bridge keeps the second one as the **standby** of
+the first (1008) instead of a second machine: input goes to the machine once,
+and the standby takes over when the primary is lost (1009). Before #46 the id
+came from the random `Src` of the Handshake, so the two sessions got different
+ids and broadcast input could be delivered twice; sessions of one machine
+under different ids still point to a peer that changed its id.
 When two or more sessions that are not `Lost` share a display name
 (case-insensitive), the snapshot also logs **9004 DuplicatePeerSessions** at
 Warning, once per snapshot while it holds, listing both sessions with their
@@ -193,11 +198,13 @@ The Exception property, when listed, is the top-level `Exception` string.
 | Id | Name | Level | Meaning | Properties |
 |---|---|---|---|---|
 | 1001 | PeerAttached | Information | Peer registered with the bridge. | PeerId, Kind, Name, Direction (Inbound / Outbound / Unknown), Endpoint (address:port or null), DisposeOnDetach (true when the bridge owns the session) |
-| 1003 | PeerDetached | Information | Peer left the bridge. | PeerId, Reason (PumpCompleted / Explicit / Replaced / Shutdown) |
+| 1003 | PeerDetached | Information | A peer session left the bridge. | PeerId, Reason (PumpCompleted: connection lost / Explicit / Replaced: a newer session attached while it was Lost / Shutdown / StandbyLost: the standby's connection was lost / StandbyReplaced: a newer session took the place of a Lost standby). After StandbyLost and StandbyReplaced the machine stays attached through its primary session. |
 | 1004 | PeerDisposeFailed | Debug | Disposing a detached peer threw. | PeerId, Exception |
 | 1005 | PeerDetachedHandlerFailed | Warning | A PeerDetached subscriber threw. | PeerId, Exception |
 | 1006 | PumpEndedWithError | Debug | A peer's incoming channel completed with an error. | PeerId, Exception |
-| 1007 | PeerAttachFailed | Warning | The bridge rejected a new session (a live session with the same id is still attached), so it was closed instead of staying connected but unrouted. | Kind, Direction, PeerId, Name, Outcome (Disposed: an inbound session was disposed / Redial: an outbound session went back to its reconnector, which closes it and dials again after its backoff), Error, Exception |
+| 1007 | PeerAttachFailed | Warning | The bridge rejected a new session (a live primary and a live standby session with the same id are already attached), so it was closed instead of staying connected but unrouted. | Kind, Direction, PeerId, Name, Outcome (Disposed: an inbound session was disposed / Redial: an outbound session went back to its reconnector, which closes it and dials again after its backoff), Error, Exception |
+| 1008 | PeerStandby | Information | A second live session with the id of an attached peer became its standby (#46). Its events reach the router once, as coming from the primary session. | PeerId, Kind, Name, Direction, Endpoint, DisposeOnDetach (as 1001) |
+| 1009 | PeerPromoted | Information | The standby session became the primary; the machine never left the router. | PeerId, Direction, Endpoint (of the promoted session), Reason (PumpCompleted: the primary's connection was lost / Replaced: a newer session attached while the primary was Lost) |
 | 1010 | ReconnectAttemptStarted | Information (Trace in a quiet round, see below) | Reconnect round starting. | Host, Attempt (1-based round number), Candidates |
 | 1011 | ReconnectCandidateProbing | Debug (Trace in a quiet round) | Probing one candidate on one resolved address. The host is looked up once per round; an endpoint that refused or timed out is not dialled again for another compat in the same round. | Host, Address, Port, Compat |
 | 1012 | ReconnectCandidateRejected | Debug (Trace in a quiet round) | One candidate did not accept on one address. | Host, Address, Port, Compat, Reason (Unreachable / Timeout / Refused / Handshake / Other), Exception (first round of an outage only) |
@@ -405,8 +412,8 @@ script for a full day.)
 | Edge crossing and hotkeys stop working while the service runs | 3052 (the hooks went silent and were reinstalled; 3053 when they work again), 3051 (callbacks ran long, the usual reason Windows removes a hook), 3050 (callbacks threw), 3054 (the hooks never started) |
 | Switching does nothing | 3002 Reason: NoLiveSession (session is down), EasyMouseBlocked, NoNeighbour (no machine on that edge), NoLiveNeighbour (machines beyond the edge, none connected; Target is the nearest), NoMatrixSlot, MouseButtonHeld (a button is held, or its release was never seen: one click clears it); 3055 (DPI awareness other than PerMonitorV2 shifts the edges under display scaling) |
 | This PC shows up as a new machine on a peer, or its own slot moved | 9009 at that start: Source HostRenamed or Unreadable means the id was derived again; Saved false means it was not kept and can change with the next start (check that the service can write `%ProgramData%\otak-kvm`) |
-| Input arrives twice on a remote machine | 9004 and the two 1001 lines (Direction, Endpoint) |
-| A peer connects but never gets input | 1007 (the bridge rejected the session; Outcome Redial means the reconnector dials again), 4003 (no matrix slot was saved) |
+| Input arrives twice on a remote machine | 9004 and the two 1001 lines (Direction, Endpoint): one machine under two ids. Two sessions under one id are a primary and its standby (1001 + 1008) and deliver once |
+| A peer connects but never gets input | 1007 (the bridge rejected the session; Outcome Redial means the reconnector dials again), 4003 (no matrix slot was saved), 1001 / 1008 PeerId of an MWB peer changing on every connection (a version without #46 took the random Handshake id) |
 | A saved layout is not what the App showed, or the layout came back empty | 4004 Outcome (Merged: peers that connected during the edit were added; Stale / Invalid / WriteFailed: nothing was stored), 4002 Operation Read with Backup (the old file is kept there) or Write |
 | A machine moved or disappeared from the layout | 4001 Placement ReplacedSameName / MovedToSameName (a reconnect under a new id took the slot of its disconnected namesake; Replaced names it), 4005 (a nameless machine away for 7 days was removed) |
 | A peer cannot connect to this machine | 1033 Reason for its address (SubnetPolicy, UnknownScheme, HandshakeTimeout; SourceCoolingDown after 3 failed setups in 30 s, let in again 30 s later); no 1033 or 1034 at all means the connection never reached the listener (firewall: the installer allows domain and private networks only, so a network Windows calls public blocks it; port; address) |

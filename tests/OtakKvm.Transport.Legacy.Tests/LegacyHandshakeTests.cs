@@ -199,6 +199,118 @@ public class LegacyHandshakeTests
         result.RemoteName.ShouldBe("HOST-B");
     }
 
+    [Fact]
+    public async Task AnMwbPeer_IsKnownByTheSrcOfItsAck_NotTheRandomSrcOfItsHandshake()
+    {
+        // MWB fills its Handshake with random bytes, Src included, and only
+        // its Ack carries the real machine id: TcpSend replaces the Ack's
+        // Src = ID.NONE with Common.MachineID (#46).
+        var (a, b) = Pair();
+        var real = new MachineId(0xCCCC3333);
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var client = LegacyHandshake.PerformClientAsync(a.Reader, a.Writer, new MachineId(0xAAAA1111), "HOST-A", cts.Token);
+
+        await SendMwbHandshakeAsync(b.Writer, randomSrc: 0x5EED0001, cts.Token);
+        var ours = await b.Reader.ReadAsync(cts.Token);
+        await SendAckAsync(b.Writer, ours.Packet, real.Value, "MWB-PEER", cts.Token);
+
+        var result = await client;
+        result.Outcome.ShouldBe(HandshakeOutcome.Ok);
+        result.RemoteId.ShouldBe(real);
+        result.RemoteName.ShouldBe("MWB-PEER");
+    }
+
+    [Fact]
+    public async Task ThisHostsAck_CarriesItsOwnMachineId_LikeMwbsAckDoes()
+    {
+        // MWB records the Src of the peer's Ack as that socket's machine id
+        // and sends targeted packets only to sockets with the target's id
+        // (#46); an Ack with Src 0 left this host unreachable for them.
+        var (a, b) = Pair();
+        var self = new MachineId(0xAAAA1111);
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var client = LegacyHandshake.PerformClientAsync(a.Reader, a.Writer, self, "HOST-A", cts.Token);
+
+        await SendMwbHandshakeAsync(b.Writer, randomSrc: 0x5EED0002, cts.Token);
+        FrameReadResult frame;
+        do
+        {
+            frame = await b.Reader.ReadAsync(cts.Token);
+        }
+        while (frame.Packet.Type == LegacyPackageType.Handshake);
+
+        frame.Packet.Type.ShouldBe(LegacyPackageType.HandshakeAck);
+        frame.Packet.Src.ShouldBe(self.Value);
+        frame.Packet.Des.ShouldBe(0x5EED0002u);
+        frame.Packet.ReadMachineName().ShouldBe("HOST-A");
+
+        await cts.CancelAsync();
+        (await client).Outcome.ShouldBe(HandshakeOutcome.Cancelled);
+    }
+
+    [Fact]
+    public async Task AnAckWithoutSrcOrName_FallsBackToTheHandshake()
+    {
+        // otak-kvm up to 0.1.7 answered with Src 0; its Handshake carried
+        // its real id.
+        var (a, b) = Pair();
+        var peer = new MachineId(0xBBBB2222);
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var client = LegacyHandshake.PerformClientAsync(a.Reader, a.Writer, new MachineId(0xAAAA1111), "HOST-A", cts.Token);
+
+        var handshake = new LegacyDATA { Type = LegacyPackageType.Handshake, Src = peer.Value, Machine1 = 1, Machine2 = 2, Machine3 = 3, Machine4 = 4 };
+        handshake.WriteMachineName("OLD-OTAK");
+        await b.Writer.WriteAsync(handshake, cts.Token);
+        var ours = await b.Reader.ReadAsync(cts.Token);
+        await SendAckAsync(b.Writer, ours.Packet, src: 0, name: null, cts.Token);
+
+        var result = await client;
+        result.Outcome.ShouldBe(HandshakeOutcome.Ok);
+        result.RemoteId.ShouldBe(peer);
+        result.RemoteName.ShouldBe("OLD-OTAK");
+    }
+
+    // A Handshake the way MWB builds one: random bytes, then Type and MachineName.
+    private static async Task SendMwbHandshakeAsync(LegacyFrameWriter writer, uint randomSrc, CancellationToken ct)
+    {
+        var handshake = new LegacyDATA
+        {
+            Type = LegacyPackageType.Handshake,
+            Id = 0x1D1D1D1D,
+            Src = randomSrc,
+            Des = 0xDE5DE5DE,
+            Machine1 = 0x11111111,
+            Machine2 = 0x22222222,
+            Machine3 = 0x33333333,
+            Machine4 = 0x44444444,
+        };
+        handshake.WriteMachineName("MWB-PEER");
+        await writer.WriteAsync(handshake, ct);
+        await writer.FlushAsync(ct);
+    }
+
+    private static async Task SendAckAsync(LegacyFrameWriter writer, LegacyDATA answered, uint src, string? name, CancellationToken ct)
+    {
+        answered.Type.ShouldBe(LegacyPackageType.Handshake);
+        var ack = new LegacyDATA
+        {
+            Type = LegacyPackageType.HandshakeAck,
+            Src = src,
+            Des = answered.Src,
+            Machine1 = ~answered.Machine1,
+            Machine2 = ~answered.Machine2,
+            Machine3 = ~answered.Machine3,
+            Machine4 = ~answered.Machine4,
+        };
+        if (name is not null)
+        {
+            ack.WriteMachineName(name);
+        }
+
+        await writer.WriteAsync(ack, ct);
+        await writer.FlushAsync(ct);
+    }
+
     // Two endpoints joined by a pipe each way, keyed by the same code.
     private static ((LegacyFrameReader Reader, LegacyFrameWriter Writer) A,
         (LegacyFrameReader Reader, LegacyFrameWriter Writer) B) Pair()

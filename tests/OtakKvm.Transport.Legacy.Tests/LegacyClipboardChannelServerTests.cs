@@ -165,14 +165,16 @@ public sealed class LegacyClipboardChannelServerTests
     public async Task PayloadThatTrickles_IsCutAtTheTransferDeadline()
     {
         using var cts = Timeout(TimeSpan.FromSeconds(20));
-        // Bytes every 100 ms keep the 1 s idle timer from firing; only the
-        // deadline for the whole transfer ends it. The idle timer has 900 ms
-        // of slack, so a busy machine that delays a write does not trip it
-        // (400 ms did, once, right after a build).
-        var whole = TimeSpan.FromMilliseconds(2500);
+        // Bytes every 100 ms keep the idle timer from firing; only the
+        // deadline for the whole transfer ends it. The idle timer is the one
+        // armed only while more than 2 s of the transfer is left (its first
+        // second), and only a 2 s gap between reads trips it. 400 ms tripped
+        // once right after a build, and 1 s once on the 2-core CI runner
+        // while the other test hosts ran their CPU-heavy tests (#46).
+        var whole = TimeSpan.FromSeconds(3);
         var limits = LegacyClipboardLimits.Default with
         {
-            ReadIdleTimeout = TimeSpan.FromSeconds(1),
+            ReadIdleTimeout = TimeSpan.FromSeconds(2),
             TransferTimeout = whole,
         };
         await using var server = RunningClipboardServer.Start(ServerContext, _log, limits: limits);
