@@ -43,6 +43,12 @@ needs WiX v5 + Firewall/Util 5.0.2 extensions, output under
 pwsh -NoProfile -ExecutionPolicy Bypass -File build/installer/build-msi.ps1 -Version 0.1.2
 ```
 
+`-CertificateThumbprint` + `-TimestampUrl` sign the payload and the MSI
+(optional, both or neither). MSI properties: `AUTOSTART=0` (no Run entry
+for the tray; not remembered, so pass it again with every update) and
+`KEEPDATA=1` (uninstall keeps `%ProgramData%\otak-kvm`); details in
+`docs/DESIGN.md` §12.
+
 The service installs as a real Windows Service via
 `Microsoft.Extensions.Hosting.WindowsServices`; during development just run it
 from the console. Logs go to `%ProgramData%\otak-kvm\logs\service-*.log`.

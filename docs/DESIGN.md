@@ -513,6 +513,11 @@ otak-kvm ホスト A が Native ピア B と Legacy ピア XP の両方に接続
 - 配布は per-machine の MSI 1 種類 (`build/installer/`、WiX v5)。`vX.Y.Z` タグで `release.yml` が MSI を作り、GitHub Release に添付する (docs/RELEASES.md)
 - 更新は新しい版の MSI を上書きインストールする (MajorUpgrade)。Service と App は同じ MSI に入るので、版がずれない
 - アプリ内の自動更新は持たない。以前の Velopack の Updater は、MSI でインストールした環境では動かず、動いても App だけを更新して Service と版がずれるため削除した (#39)
+- トレイ (App) は HKLM の Run キー (`"…\App\otak-kvm.exe" --autostart`) で、全利用者のサインイン時にトレイアイコンだけで起動する (`AppLaunch`)。スタートメニューからの起動は従来どおり設定画面を開き、2 つ目の自動起動は何もせずに終わる。`msiexec /i otak-kvm-X.Y.Z.msi AUTOSTART=0` で Run キーを作らない。MSI はこの値を覚えないので、更新のたびに渡す (#39)
+- 更新にトレイの再起動もサインインし直しも要らない。Restart Manager がトレイを閉じ (WPF の隠しウィンドウが WM_QUERYENDSESSION を受けて終了する)、トレイは起動時に `RegisterApplicationRestart("--autostart", RESTART_NO_CRASH | RESTART_NO_HANG | RESTART_NO_REBOOT)` で登録しているので、ファイルの置き換え後にトレイだけで起動し直す。この登録は v0.1.6 からなので、v0.1.5 以前からの更新では閉じたトレイは次のサインインまで起動しない。アイコンの一時ファイル (`%TEMP%\otak-kvm-tray`) は終了時に消す (#39)
+- Service は失敗すると 5 秒後に再起動する (util:ServiceConfig)。起動役 (`SessionAgentLauncher`) が例外で終わると .NET のホストは止まるが、終了コードは 0 で、SCM は正常な停止とみなして再起動しない。そこで起動役のタスクが停止の前に終わっていたら終了コードを ERROR_EXCEPTION_IN_SERVICE (1064) にし (`LauncherFaultExitCode`)、MSI は `sc.exe failureflag otak-kvm 1` でエラー終了も失敗として数えさせる。WiX の `ServiceConfig FailureActionsWhen` (MsiServiceConfig) は動かないと文書化されている (WIX1149) ので使わない (#39)
+- アンインストールは `%ProgramData%\otak-kvm` (設定、ペアの鍵、ログ) を消す。データフォルダーは SYSTEM と Administrators だけに限定している (#26) ので、コミット時に SYSTEM で `cmd /c rd /s /q` を実行する。メジャーアップグレードで旧版を消すときと、`msiexec /x … KEEPDATA=1` のときは消さない。パスの末尾に `\` を付けない: 付けると、フォルダー自体がジャンクションのとき `rd` がリンク先の中身を消す (フォルダーの内側のジャンクションはたどらない)。ロールバックをポリシーで無効にした環境ではコミット時のカスタムアクションが動かず、データは残る (#39)
+- 署名は任意。`build-msi.ps1 -CertificateThumbprint <拇印> -TimestampUrl <URL>` で、ペイロードの otak-kvm の exe / dll と MSI を signtool で署名する (SHA-256、RFC 3161 タイムスタンプ)。証明書は CurrentUser\My、なければ LocalMachine\My から探す。2 つは対で指定し、どちらもなければ未署名のまま作る (#39)
 
 MSIX は採用しない (Service 動作の制約が強いため)。
 

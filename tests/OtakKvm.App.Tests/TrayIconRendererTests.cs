@@ -1,3 +1,4 @@
+using System.IO;
 using OtakKvm.App.ViewModels;
 
 namespace OtakKvm.App.Tests;
@@ -35,6 +36,38 @@ public sealed class TrayIconRendererTests
         Assert.Throws<ArgumentException>(() => TrayIconRenderer.BuildIco([16, 32], [[1]]));
         Assert.Throws<ArgumentException>(() => TrayIconRenderer.BuildIco([], []));
         Assert.Throws<ArgumentOutOfRangeException>(() => TrayIconRenderer.BuildIco([257], [[1]]));
+    }
+
+    [Fact]
+    public void DeleteStateIcons_RemovesTheDirectoryAndItsIcons()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "otak-kvm-tests", Guid.NewGuid().ToString("N"), "otak-kvm-tray");
+        Directory.CreateDirectory(dir);
+        File.WriteAllBytes(Path.Combine(dir, $"{TrayState.Connected}.ico"), [1, 2, 3]);
+        File.WriteAllBytes(Path.Combine(dir, $"{TrayState.Error}.ico"), [4, 5, 6]);
+
+        TrayIconRenderer.DeleteStateIcons(dir);
+
+        Directory.Exists(dir).ShouldBeFalse();
+    }
+
+    [Fact]
+    public void DeleteStateIcons_LeavesAMissingOrBusyDirectoryWithoutThrowing()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "otak-kvm-tests", Guid.NewGuid().ToString("N"), "otak-kvm-tray");
+
+        Should.NotThrow(() => TrayIconRenderer.DeleteStateIcons(dir));
+
+        Directory.CreateDirectory(dir);
+        var busy = Path.Combine(dir, $"{TrayState.Connecting}.ico");
+        using (new FileStream(busy, FileMode.Create, FileAccess.ReadWrite, FileShare.None))
+        {
+            Should.NotThrow(() => TrayIconRenderer.DeleteStateIcons(dir));
+            File.Exists(busy).ShouldBeTrue();
+        }
+
+        TrayIconRenderer.DeleteStateIcons(dir);
+        Directory.Exists(dir).ShouldBeFalse();
     }
 
     [Fact]

@@ -38,6 +38,23 @@ technical design.
   does not change it; without it the keys arrive as ordinary input and no
   secure desktop appears (event 2012 in the diagnostics log says so).
 
+## Install
+
+Run the release MSI as an administrator (the machine needs the .NET 10
+Desktop Runtime):
+
+```
+msiexec /i otak-kvm-X.Y.Z.msi
+```
+
+- The tray app starts at every sign-in, icon only. `AUTOSTART=0` leaves
+  that out; the MSI does not remember it, so pass it with every update.
+- To update, install the newer MSI over the old one. No reboot is needed.
+- Uninstalling removes `%ProgramData%\otak-kvm` (settings, pairing keys,
+  logs). `msiexec /x otak-kvm-X.Y.Z.msi KEEPDATA=1` keeps it.
+
+See [docs/DESIGN.md](docs/DESIGN.md) section 12 for the details.
+
 ## Layout
 
 ```
