@@ -138,21 +138,22 @@ public class LegacyPeerLivenessTests
         await using var server = new LegacyTcpServer(ServerContext(), new IPEndPoint(IPAddress.Loopback, 0));
         server.Start();
         var log = new ListLogger();
-        using var cts = new CancellationTokenSource(Deadline);
-        var idle = TimeSpan.FromSeconds(1);
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+        var idle = TimeSpan.FromSeconds(2);
 
         await using var peer = await LegacyPeer.ConnectAsync(
             "127.0.0.1", server.LocalEndPoint.Port,
             ClientContext(LegacyLiveness.Default with { IdleTimeout = idle }), log, cts.Token);
         await using var serverSide = await server.AcceptedPeers.ReadAsync(cts.Token);
 
-        // Heartbeats every 100 ms until the peer counts them as steady (2 s
-        // without a gap above 500 ms; one stall on a loaded runner starts
-        // that over, so a fixed 3 s window was not enough), then 1.5 s more:
-        // past one idle timeout with the limit applying, the session stays up.
+        // Heartbeats every 100 ms until the peer counts them as steady (4 s
+        // without a gap above 1 s; one stall on a loaded runner starts that
+        // over, so neither a fixed window nor the 1 s idle timeout this used
+        // was enough on two CI cores), then idle + 0.5 s more: past one idle
+        // timeout with the limit applying, the session stays up.
         var sending = Stopwatch.StartNew();
         TimeSpan? steadyAt = null;
-        while (steadyAt is not { } at || sending.Elapsed - at < TimeSpan.FromSeconds(1.5))
+        while (steadyAt is not { } at || sending.Elapsed - at < idle + TimeSpan.FromSeconds(0.5))
         {
             await serverSide.SendAsync(Heartbeat(), cts.Token);
             await Task.Delay(100, cts.Token);
@@ -161,10 +162,10 @@ public class LegacyPeerLivenessTests
                 steadyAt = sending.Elapsed;
             }
 
-            sending.Elapsed.ShouldBeLessThan(TimeSpan.FromSeconds(12), "the heartbeats never became steady");
+            sending.Elapsed.ShouldBeLessThan(TimeSpan.FromSeconds(30), "the heartbeats never became steady");
         }
 
-        steadyAt!.Value.ShouldBeGreaterThanOrEqualTo(TimeSpan.FromSeconds(2));
+        steadyAt!.Value.ShouldBeGreaterThanOrEqualTo(idle * 2);
 
         peer.State.ShouldBe(PeerState.Connected);
         log.WithId(1022).ShouldBeEmpty();
@@ -181,7 +182,7 @@ public class LegacyPeerLivenessTests
         end.Prop<string>("Pump").ShouldBe("Liveness");
         end.Prop<string>("Reason").ShouldBe("IdleTimeout");
         end.Prop<bool>("Steady").ShouldBeTrue();
-        end.Prop<long>("LimitMs").ShouldBe(1000);
+        end.Prop<long>("LimitMs").ShouldBe((long)idle.TotalMilliseconds);
         peer.State.ShouldBe(PeerState.Lost);
     }
 

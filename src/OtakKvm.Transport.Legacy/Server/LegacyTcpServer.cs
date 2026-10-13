@@ -72,10 +72,12 @@ public sealed class LegacyTcpServer : IAsyncDisposable
         _detectTimeout = detectTimeout;
         _handshakeTimeout = handshakeTimeout ?? DefaultHandshakeTimeout;
         _listener = LegacyListener.Create(endpoint);
+        // Every client handler writes its peer: many writers. DisposeAsync
+        // reads too, to close the peers nobody took: two readers.
         _peers = Channel.CreateUnbounded<LegacyPeer>(new UnboundedChannelOptions
         {
-            SingleReader = true,
-            SingleWriter = true,
+            SingleReader = false,
+            SingleWriter = false,
         });
         _logger = logger ?? NullLogger.Instance;
         _throttle = throttle ?? new InboundThrottle();
@@ -83,6 +85,11 @@ public sealed class LegacyTcpServer : IAsyncDisposable
 
     public IPEndPoint LocalEndPoint => (IPEndPoint)_listener.LocalEndpoint;
 
+    /// <summary>
+    /// Established inbound sessions. A peer read from here belongs to the
+    /// reader, which disposes it; <see cref="DisposeAsync"/> closes every peer
+    /// still queued, so a stopped server leaves no session open.
+    /// </summary>
     public ChannelReader<LegacyPeer> AcceptedPeers => _peers.Reader;
 
     public void Start()
@@ -325,6 +332,22 @@ public sealed class LegacyTcpServer : IAsyncDisposable
             catch
             {
                 // log-only path
+            }
+        }
+
+        // A handler that finishes from now on finds the writer complete and
+        // closes its own peer. A peer already queued has no owner: left open it
+        // keeps the client's session alive against a server that has stopped.
+        _peers.Writer.TryComplete();
+        while (_peers.Reader.TryRead(out var unread))
+        {
+            try
+            {
+                await unread.DisposeAsync().ConfigureAwait(false);
+            }
+            catch
+            {
+                // best effort: the socket is going away either way
             }
         }
 

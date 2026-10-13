@@ -104,14 +104,20 @@ public sealed class NativeQuicServer : IAsyncDisposable
         ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(_limits.HandshakeTimeout, TimeSpan.Zero, nameof(limits));
         ArgumentOutOfRangeException.ThrowIfLessThan(_limits.MaxPendingHandshakes, 1, nameof(limits));
 
-        // Every connection handler writes its peer: many writers.
+        // Every connection handler writes its peer: many writers. DisposeAsync
+        // reads too, to close the peers nobody took: two readers.
         _peers = Channel.CreateUnbounded<QuicPeer>(new UnboundedChannelOptions
         {
-            SingleReader = true,
+            SingleReader = false,
             SingleWriter = false,
         });
     }
 
+    /// <summary>
+    /// Established inbound sessions. A peer read from here belongs to the
+    /// reader, which disposes it; <see cref="DisposeAsync"/> closes every peer
+    /// still queued, so a stopped server leaves no session open.
+    /// </summary>
     public ChannelReader<QuicPeer> AcceptedPeers => _peers.Reader;
 
     public IPEndPoint? LocalEndPoint => _listener?.LocalEndPoint;
@@ -744,6 +750,16 @@ public sealed class NativeQuicServer : IAsyncDisposable
         if (_acceptLoop is not null)
         {
             try { await _acceptLoop.ConfigureAwait(false); } catch { }
+        }
+
+        // A handler that finishes from now on finds the writer complete and
+        // closes its own peer. A peer already queued has no owner: left open it
+        // keeps answering the client's keepalives, and the client never dials
+        // the server that replaces this one.
+        _peers.Writer.TryComplete();
+        while (_peers.Reader.TryRead(out var unread))
+        {
+            try { await unread.DisposeAsync().ConfigureAwait(false); } catch { }
         }
 
         _cts?.Dispose();

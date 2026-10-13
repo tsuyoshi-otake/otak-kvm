@@ -218,9 +218,13 @@ public class NativeReconnectLoopbackTests
             {
                 firstOutbound.Id.ShouldBe(InviterId);
                 firstInbound.Id.ShouldBe(JoinerId);
+
+                // A restart drops the listener and its sessions together. Closing
+                // the session first lets the joiner redial the old listener, and
+                // the test would then be about that session instead.
+                await server.DisposeAsync();
             }
 
-            await server.DisposeAsync();
             await firstOutbound.Incoming.Completion.WaitAsync(cts.Token);
 
             await using var restarted = await StartServerAsync(inviterCert, inviterStore, port);

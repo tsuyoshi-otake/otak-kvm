@@ -114,7 +114,9 @@ public class LegacyPeerSwitchTraceTests
         var trace = log.WithId(1039).ShouldHaveSingleItem();
         trace.Level.ShouldBe(LogLevel.Information);
         trace.Prop<string>("Outcome").ShouldBe("WindowEnded");
-        trace.Prop<long>("ElapsedMs").ShouldBeGreaterThanOrEqualTo(1000);
+        // The window is a Task.Delay, which can fire up to one 15.6 ms timer
+        // tick before the clock the trace reads says the second is up.
+        trace.Prop<long>("ElapsedMs").ShouldBeGreaterThanOrEqualTo((long)LegacySwitchTrace.Window.TotalMilliseconds - 16);
         trace.Prop<int>("SentPackets").ShouldBe(1);
         trace.Prop<int>("ReceivedPackets").ShouldBeGreaterThanOrEqualTo(1);
         trace.Prop<string>("Packets").ShouldStartWith("+");

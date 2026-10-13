@@ -68,6 +68,34 @@ public class NativeQuicLoopbackTests
     }
 
     [Fact]
+    public async Task DisposeAsync_ClosesAnAcceptedPeerNobodyRead()
+    {
+        QuicTestSupport.SkipUnlessQuicIsAvailable();
+
+        using var serverCert = SelfSignedCertificate.Generate("CN=server-test");
+        using var clientCert = SelfSignedCertificate.Generate("CN=client-test");
+        await using var server = new NativeQuicServer(
+            serverCert, new MachineId(0xBBBB2222u), "HOST-B",
+            new IPEndPoint(IPAddress.Loopback, 0));
+        await server.StartAsync();
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        await using var clientPeer = await NativeQuicClient.ConnectAsync(
+            new IPEndPoint(IPAddress.Loopback, server.LocalEndPoint!.Port),
+            clientCert, new MachineId(0xAAAA1111u), "HOST-A",
+            ct: cts.Token);
+        while (server.AcceptedPeers.Count == 0)
+        {
+            await Task.Delay(10, cts.Token);
+        }
+
+        await server.DisposeAsync();
+
+        // The queued session had no owner; left open, it would answer the
+        // client's keepalives and the client would never dial a restarted server.
+        await clientPeer.Incoming.Completion.WaitAsync(TimeSpan.FromSeconds(5), cts.Token);
+    }
+
+    [Fact]
     public async Task SendAsync_NeverWaitsForTheStream_AndBoundsTheQueueByMergingMoves()
     {
         QuicTestSupport.SkipUnlessQuicIsAvailable();

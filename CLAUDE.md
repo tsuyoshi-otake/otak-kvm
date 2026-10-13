@@ -247,6 +247,15 @@ for the joiner to close first, and
 `PairingResponse_StaysReadable_WhenTheJoinerReadsLate` pins that down. A
 new failure in any other test is worth investigating before rerunning.
 
+`Reconnector_FindsTheInviterAgain_AfterItRestarts` was a real bug too: a
+disposed server left the sessions nobody had read from `AcceptedPeers`
+open, so the joiner stayed connected to a server that was gone. Both
+servers now close them (`DisposeAsync_ClosesAnAcceptedPeerNobodyRead`).
+CI runs on two cores; to reproduce a CI-only failure, run the tests from
+cmd under `start "" /affinity 3 /wait /b dotnet test --no-build …` (with
+`MSBUILDDISABLENODEREUSE=1`) and loop the failing test, rather than
+rerunning on all cores.
+
 ## Tray icon gotcha
 
 `H.NotifyIcon.Wpf`'s `TaskbarIcon.IconSource` setter re-reads the
