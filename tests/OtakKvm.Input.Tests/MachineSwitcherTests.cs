@@ -366,10 +366,11 @@ public sealed class MachineSwitcherTests
     {
         var ownership = new CursorOwnership(SelfId);
         var matrix = BuildMatrix();
-        var easyMouse = new EasyMouseState(new OtakKvm.Input.Hotkeys.ModifierState(), EasyMouseMode.Enable);
+        var mode = EasyMouseMode.Enable;
+        var easyMouse = new EasyMouseState(new OtakKvm.Input.Hotkeys.ModifierState(), () => mode);
         var switcher = new MachineSwitcher(ownership, () => matrix, _ => { }, _ => { }, easyMouse: easyMouse);
         switcher.OnEdgeHit(RightEdgeHit());
-        easyMouse.Mode = EasyMouseMode.Disable;
+        mode = EasyMouseMode.Disable;
 
         switcher.OnRemoteEdgeHit(MachineMatrix.Direction.Left, 100).ShouldBeFalse();
 

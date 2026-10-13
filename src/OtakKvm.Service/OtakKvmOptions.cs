@@ -78,9 +78,15 @@ public sealed class OtakKvmOptions
     /// <summary>
     /// MWB "Easy Mouse" behaviour. <see cref="EasyMouseMode.Enable"/> =
     /// screen-edge switches always allowed; <see cref="EasyMouseMode.Ctrl"/>
-    /// = only while Ctrl is held; <see cref="EasyMouseMode.Disable"/> =
-    /// require hotkey to switch.
+    /// / <see cref="EasyMouseMode.Shift"/> = only while that key is held;
+    /// <see cref="EasyMouseMode.Disable"/> = require hotkey to switch.
     /// </summary>
+    /// <remarks>
+    /// This is the starting mode only (#48): a mode chosen in the App or by
+    /// the hotkey is saved to <c>easy-mouse.json</c> and wins over it, unless
+    /// an environment variable or the command line sets this value, which
+    /// fixes the mode (<see cref="EasyMouseSetting"/>).
+    /// </remarks>
     public OtakKvm.Input.State.EasyMouseMode EasyMouseMode { get; set; } = OtakKvm.Input.State.EasyMouseMode.Enable;
 
     /// <summary>

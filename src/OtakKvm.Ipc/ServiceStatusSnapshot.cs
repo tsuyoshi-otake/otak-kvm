@@ -15,6 +15,11 @@ namespace OtakKvm.Ipc;
 /// <see cref="AgentStartedAt"/> and <see cref="AgentProcessId"/> identify the
 /// process that answered, so a restarted agent shows as a new start. All four
 /// are null from a Service that predates them.
+/// <see cref="EasyMouseMode"/> is the Easy Mouse mode the edge gate uses
+/// right now (an <c>EasyMouseMode</c> name: Enable, Ctrl, Shift or Disable;
+/// a reader treats an unknown name as a newer Service's value) and is
+/// changed with <c>setEasyMouseMode</c> (#48); null from a Service that
+/// predates it, which cannot change it from the App.
 /// </remarks>
 public sealed record ServiceStatusSnapshot(
     uint SelfId,
@@ -31,7 +36,8 @@ public sealed record ServiceStatusSnapshot(
     IReadOnlyList<LinkSnapshot>? Links = null,
     IReadOnlyList<ListenerSnapshot>? Listeners = null,
     DateTimeOffset? AgentStartedAt = null,
-    int? AgentProcessId = null);
+    int? AgentProcessId = null,
+    string? EasyMouseMode = null);
 
 /// <summary>
 /// One configured outbound link of <see cref="ServiceStatusSnapshot.Links"/>:

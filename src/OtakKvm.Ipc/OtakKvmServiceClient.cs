@@ -249,6 +249,16 @@ public sealed class OtakKvmServiceClient : IAsyncDisposable
     public Task<bool> RestartServiceAsync(CancellationToken ct = default) =>
         CallAsync<bool>("restartService", null, ct);
 
+    /// <summary>
+    /// Change the Easy Mouse mode (#48): <paramref name="mode"/> is an
+    /// <c>EasyMouseMode</c> name (Enable, Ctrl, Shift or Disable). It applies
+    /// to the next edge hit and is saved for the next start.
+    /// </summary>
+    /// <returns>False when an environment variable or the command line fixes
+    /// the mode or the name is unknown; the mode stays as it was.</returns>
+    public Task<bool> SetEasyMouseModeAsync(string mode, CancellationToken ct = default) =>
+        CallAsync<bool>("setEasyMouseMode", new { mode }, ct);
+
     // ---- Matrix management ----
 
     /// <summary>Fetch the current machine matrix layout for the editor.</summary>

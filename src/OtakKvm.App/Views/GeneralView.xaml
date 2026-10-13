@@ -159,6 +159,27 @@
                 </StackPanel>
             </ui:CardControl>
 
+            <ui:CardControl Margin="0,0,0,6" Icon="{ui:SymbolIcon CursorHover24}">
+                <ui:CardControl.Header>
+                    <StackPanel>
+                        <ui:TextBlock FontTypography="BodyStrong" Text="画面の端での切り替え (Easy Mouse)" />
+                        <ui:TextBlock Appearance="Secondary" FontSize="12" TextWrapping="Wrap"
+                                      Text="マウスを画面の端に動かしたときに隣の PC へ移るかどうか。選ぶとすぐに反映されます。Ctrl + Alt + E は「常に切り替える」と「切り替えない」を入れ替えます（Ctrl・Shift を選んでいるときは変わりません）。" />
+                        <ui:TextBlock Appearance="Secondary" FontSize="12" TextWrapping="Wrap"
+                                      Text="{Binding EasyMouseNote}"
+                                      Visibility="{Binding HasEasyMouseNote, Converter={StaticResource BooleanToVisibilityConverter}}" />
+                    </StackPanel>
+                </ui:CardControl.Header>
+                <ComboBox
+                    MinWidth="260"
+                    AutomationProperties.Name="画面の端での切り替え"
+                    DisplayMemberPath="Label"
+                    IsEnabled="{Binding IsEasyMouseEditable}"
+                    ItemsSource="{Binding EasyMouseOptions}"
+                    SelectedValue="{Binding SelectedEasyMouseMode}"
+                    SelectedValuePath="Value" />
+            </ui:CardControl>
+
             <!-- Section: Attached peers -->
             <ui:TextBlock
                 Margin="4,16,0,8"

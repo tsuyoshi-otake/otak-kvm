@@ -206,6 +206,11 @@ something already exists:
   has the input (a window under the cursor; `ShowCursor` cannot, #21)
 - Hotkeys: `OtakKvm.Input/Hotkeys/HotkeyProcessor.cs` (11 hardcoded
   combos; `HotkeysView` is currently read-only reference)
+- Easy Mouse mode (#48): `OtakKvm.Service/EasyMouseSetting.cs` owns it
+  (env/cmdline lock > `%ProgramData%\otak-kvm\easy-mouse.json` >
+  appsettings/profile; set from the App's General page through
+  `setEasyMouseMode`; Ctrl+Alt+E swaps only Enable and Disable, as MWB);
+  `OtakKvm.Input/State/EasyMouseState.cs` reads it on every edge hit
 - MWB clipboard / file transfer: `OtakKvm.Transport.Legacy/Clipboard/`
   (header + handshake + channel client/server). The 15100 server's
   limits (100 MB, setup / idle / whole-transfer deadlines, 4 at once)

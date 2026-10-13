@@ -13,6 +13,8 @@
     <ProjectReference Include="..\..\src\OtakKvm.Ipc\OtakKvm.Ipc.csproj" />
     <!-- Only to check LegacyCompatPresentation stays in step with MwbCompat. -->
     <ProjectReference Include="..\..\src\OtakKvm.Transport.Legacy\OtakKvm.Transport.Legacy.csproj" />
+    <!-- Only to check EasyMouseModePresentation stays in step with EasyMouseMode. -->
+    <ProjectReference Include="..\..\src\OtakKvm.Input\OtakKvm.Input.csproj" />
   </ItemGroup>
 
   <ItemGroup>
