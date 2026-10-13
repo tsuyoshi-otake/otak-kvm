@@ -40,25 +40,31 @@ Write-Host "Registering service $ServiceName..."
 sc.exe create $ServiceName binPath= "`"$BinaryPath`"" start= auto obj= LocalSystem | Out-Null
 sc.exe description $ServiceName "$Description" | Out-Null
 sc.exe failure $ServiceName reset= 86400 actions= restart/5000/restart/5000/restart/10000 | Out-Null
+# Count a stop with a non-zero exit code as a failure too (#39), as the MSI does.
+sc.exe failureflag $ServiceName 1 | Out-Null
 
-Write-Host "Adding firewall rules (TCP 15100/15101, UDP 15201/5353)..."
+# Domain and private networks only, never public ones (#33), as the MSI does.
+Write-Host "Adding firewall rules (TCP 15100/15101, UDP 15201/5353; domain and private profiles)..."
 New-NetFirewallRule `
     -DisplayName "otak-kvm TCP (legacy MWB)" `
     -Direction Inbound `
     -Protocol TCP `
     -LocalPort 15100,15101 `
+    -Profile Domain,Private `
     -Action Allow | Out-Null
 New-NetFirewallRule `
     -DisplayName "otak-kvm UDP (native QUIC)" `
     -Direction Inbound `
     -Protocol UDP `
     -LocalPort 15201 `
+    -Profile Domain,Private `
     -Action Allow | Out-Null
 New-NetFirewallRule `
     -DisplayName "otak-kvm UDP (mDNS)" `
     -Direction Inbound `
     -Protocol UDP `
     -LocalPort 5353 `
+    -Profile Domain,Private `
     -Action Allow | Out-Null
 
 Write-Host "Starting service..."

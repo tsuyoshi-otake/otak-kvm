@@ -15,7 +15,8 @@ namespace OtakKvm.Transport.Legacy.Tests;
 /// <summary>
 /// The legacy listeners end a handshake that never finishes, reach IPv4 and
 /// IPv6 clients on the IPv6 wildcard, and log why every inbound connection
-/// was accepted or rejected (#8).
+/// was accepted or rejected (#8). A stopped server closes the sessions
+/// nobody took.
 /// </summary>
 public sealed class LegacyTcpServerInboundTests
 {
@@ -176,6 +177,25 @@ public sealed class LegacyTcpServerInboundTests
             await v6.ConnectAsync(IPAddress.IPv6Loopback, server.LocalEndPoint.Port, ct);
             v6.Connected.ShouldBeTrue();
         }
+    }
+
+    [Fact]
+    public async Task DisposeAsync_ClosesAnAcceptedPeerNobodyRead()
+    {
+        using var cts = Timeout(TimeSpan.FromSeconds(20));
+        await using var server = StartServer(IPAddress.Loopback);
+        await using var client = await LegacyPeer.ConnectAsync(
+            "127.0.0.1", server.LocalEndPoint.Port, ClientContext(), ct: cts.Token);
+        while (server.AcceptedPeers.Count == 0)
+        {
+            await Task.Delay(10, cts.Token);
+        }
+
+        await server.DisposeAsync();
+
+        // The queued session had no owner; left open, the client would keep
+        // talking to a server that has stopped.
+        await client.Incoming.Completion.WaitAsync(TimeSpan.FromSeconds(5), cts.Token);
     }
 
     private LegacyTcpServer StartServer(

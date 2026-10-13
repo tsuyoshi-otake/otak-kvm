@@ -22,7 +22,7 @@ project.fragment.lock.json
 .idea/
 .vscode/
 
-## Velopack / installers
+## Installers
 build/installer/output/
 *.msi
 *.exe.signed

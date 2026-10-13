@@ -653,6 +653,7 @@ public class PeersViewModelTests
             _server = new NdjsonRpcServer(Pipe);
             Register();
             _server.Start();
+            TestPipe.WaitUntilListening(Pipe);
         }
 
         public string Pipe { get; }

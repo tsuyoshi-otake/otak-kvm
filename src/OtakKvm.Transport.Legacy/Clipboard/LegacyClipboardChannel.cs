@@ -1,8 +1,10 @@
+using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using OtakKvm.Core;
+using OtakKvm.Core.Diagnostics;
 using OtakKvm.Transport.Legacy.Crypto;
 using OtakKvm.Transport.Legacy.Server;
 
@@ -79,28 +81,80 @@ public sealed class LegacyClipboardChannelClient
 }
 
 /// <summary>
-/// Server side of the MWB port-15100 clipboard subconnection. Accepts one
-/// TCP connection, detects its encryption scheme, primes, shakes hand,
-/// reads the header and <c>header.DataSize</c> raw bytes, then returns.
+/// Limits on the receiving side of the 15100 subconnection.
+/// </summary>
+/// <param name="SetupTimeout">Scheme detection, the handshake and the header
+/// must all arrive within this time.</param>
+/// <param name="ReadIdleTimeout">While the payload streams, a read that brings
+/// nothing for this long ends the transfer.</param>
+/// <param name="TransferTimeout">The whole transfer, setup included, must end
+/// within this time, so a peer trickling bytes cannot hold a slot forever.</param>
+/// <param name="MaxConcurrentTransfers">Transfers received at once; further
+/// connections wait in the listen backlog.</param>
+public sealed record LegacyClipboardLimits(
+    TimeSpan SetupTimeout,
+    TimeSpan ReadIdleTimeout,
+    TimeSpan TransferTimeout,
+    int MaxConcurrentTransfers)
+{
+    /// <summary>
+    /// 10 s setup, 30 s without data, 10 minutes in all (100 MB at about
+    /// 1.4 Mbit/s), 4 at once.
+    /// </summary>
+    public static LegacyClipboardLimits Default { get; } = new(
+        TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(30), TimeSpan.FromMinutes(10), MaxConcurrentTransfers: 4);
+}
+
+/// <summary>
+/// Server side of the MWB port-15100 clipboard subconnection: accepts
+/// connections, and for each one detects its encryption scheme, shakes
+/// hands, reads the header and <c>header.DataSize</c> raw bytes, and hands
+/// the complete transfer to the caller.
 /// </summary>
 /// <remarks>
-/// Like <see cref="Server.LegacyTcpServer"/>, one listener serves Garage,
+/// <para>Like <see cref="Server.LegacyTcpServer"/>, one listener serves Garage,
 /// PowerToys and PowerToys 0.101+ senders; <see cref="LegacyPeerLite.Compat"/>
-/// only sets which scheme is tried first.
+/// only sets which scheme is tried first.</para>
+/// <para>Every connection ends in exactly one way: rejected (subnet policy,
+/// timeout, oversized or malformed header, wrong code, closed early; logged
+/// as <see cref="KvmLogEvents.ClipboardTransferRejected"/>), or received
+/// (<see cref="KvmLogEvents.ClipboardTransferReceived"/>) and handed to the
+/// caller, whose failure is logged here too. None of them stops the
+/// listener.</para>
+/// <para>An <see cref="InboundThrottle"/> admits each connection before
+/// scheme detection, until its handshake succeeds, and keeps rejection
+/// lines to one per source and minute (#33).</para>
 /// </remarks>
 public sealed class LegacyClipboardChannelServer : IAsyncDisposable
 {
+    private static readonly TimeSpan AcceptRetryDelay = TimeSpan.FromMilliseconds(250);
+
     private readonly LegacyPeerLite _context;
     private readonly TcpListener _listener;
     private readonly ILogger _logger;
+    private readonly Func<IPAddress, bool>? _inboundIpValidator;
+    private readonly LegacyClipboardLimits _limits;
+    private readonly InboundThrottle _throttle;
+    private volatile bool _stopped;
 
+    /// <param name="throttle">Admission and rejection-log limits; one with
+    /// <see cref="InboundThrottleLimits.Default"/> when null.</param>
     public LegacyClipboardChannelServer(
-        LegacyPeerLite context, IPEndPoint endpoint, ILogger? logger = null)
+        LegacyPeerLite context,
+        IPEndPoint endpoint,
+        ILogger? logger = null,
+        Func<IPAddress, bool>? inboundIpValidator = null,
+        LegacyClipboardLimits? limits = null,
+        InboundThrottle? throttle = null)
     {
         ArgumentNullException.ThrowIfNull(endpoint);
         _context = context ?? throw new ArgumentNullException(nameof(context));
+        _limits = limits ?? LegacyClipboardLimits.Default;
+        ArgumentOutOfRangeException.ThrowIfLessThan(_limits.MaxConcurrentTransfers, 1, nameof(limits));
         _listener = LegacyListener.Create(endpoint);
         _logger = logger ?? NullLogger.Instance;
+        _inboundIpValidator = inboundIpValidator;
+        _throttle = throttle ?? new InboundThrottle();
     }
 
     public IPEndPoint LocalEndPoint => (IPEndPoint)_listener.LocalEndpoint;
@@ -108,50 +162,286 @@ public sealed class LegacyClipboardChannelServer : IAsyncDisposable
     public void Start() => _listener.Start();
 
     /// <summary>
-    /// Accept one inbound clipboard transfer. Caller is responsible for
-    /// deciding what to do with the assembled payload (system clipboard /
-    /// file write / drop).
+    /// Receive transfers until <paramref name="ct"/> is cancelled or the
+    /// server is disposed, handing each complete one to
+    /// <paramref name="onTransfer"/>. The handler runs inside the transfer's
+    /// slot, so at most <see cref="LegacyClipboardLimits.MaxConcurrentTransfers"/>
+    /// payloads are held at once. Returns once every transfer in progress
+    /// has ended.
     /// </summary>
-    public async Task<LegacyClipboardTransfer> AcceptOneAsync(CancellationToken ct = default)
+    public async Task RunAsync(
+        Func<LegacyClipboardTransfer, CancellationToken, Task> onTransfer, CancellationToken ct)
     {
-        using var tcp = await _listener.AcceptTcpClientAsync(ct).ConfigureAwait(false);
-        tcp.NoDelay = true;
-
-        await using var streams = await MwbSecureStreams.AcceptAsync(
-            tcp.GetStream(),
-            _context.SecurityCode,
-            _context.Compat,
-            LegacyClipboardHandshake.IsHandshakePacketHead,
-            ct: ct).ConfigureAwait(false);
-        var dec = streams.DecryptStream;
-
-        var outgoing = LegacyClipboardHandshake.Build(_context.SelfId, _context.SelfName);
-        var peer = await LegacyClipboardHandshake.ExchangeAsync(streams.EncryptStream, dec, outgoing, ct)
-            .ConfigureAwait(false);
-
-        var headerBuf = new byte[LegacyClipboardHeader.WireSize];
-        await ReadExactlyAsync(dec, headerBuf, ct).ConfigureAwait(false);
-        var header = LegacyClipboardHeader.TryParse(headerBuf)
-            ?? throw new InvalidDataException("Malformed clipboard header.");
-
-        _logger.LogDebug(
-            "Clipboard channel receiving {Bytes} from {Peer} (label='{Label}', {Compat})",
-            header.DataSize, peer.ReadMachineName(), header.Label, streams.Compat);
-
-        var payload = new byte[header.DataSize];
-        if (header.DataSize > 0)
+        ArgumentNullException.ThrowIfNull(onTransfer);
+        var slots = new SemaphoreSlim(_limits.MaxConcurrentTransfers, _limits.MaxConcurrentTransfers);
+        try
         {
-            await ReadExactlyAsync(dec, payload, ct).ConfigureAwait(false);
-        }
+            while (!ct.IsCancellationRequested && !_stopped)
+            {
+                await slots.WaitAsync(ct).ConfigureAwait(false);
+                TcpClient tcp;
+                try
+                {
+                    tcp = await _listener.AcceptTcpClientAsync(ct).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (ex is SocketException or ObjectDisposedException or InvalidOperationException)
+                {
+                    slots.Release();
+                    if (_stopped || ct.IsCancellationRequested)
+                    {
+                        return;
+                    }
 
-        return new LegacyClipboardTransfer(
-            header, payload, new MachineId(peer.Src), peer.ReadMachineName());
+                    _logger.LogWarning(ex, "Legacy clipboard accept failed");
+                    await Task.Delay(AcceptRetryDelay, ct).ConfigureAwait(false);
+                    continue;
+                }
+                catch
+                {
+                    slots.Release();
+                    throw;
+                }
+
+                _ = ServeAsync(tcp, onTransfer, slots, ct);
+            }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+        }
+        finally
+        {
+            // Every running transfer holds a slot until it ends; taking them
+            // all back means none is left running when this returns.
+            for (var i = 0; i < _limits.MaxConcurrentTransfers; i++)
+            {
+                await slots.WaitAsync(CancellationToken.None).ConfigureAwait(false);
+            }
+
+            slots.Dispose();
+        }
     }
 
     public ValueTask DisposeAsync()
     {
+        _stopped = true;
         _listener.Stop();
         return ValueTask.CompletedTask;
+    }
+
+    private async Task ServeAsync(
+        TcpClient tcp,
+        Func<LegacyClipboardTransfer, CancellationToken, Task> onTransfer,
+        SemaphoreSlim slots,
+        CancellationToken ct)
+    {
+        var startedAt = Stopwatch.GetTimestamp();
+        string? endpoint = null;
+        try
+        {
+            using (tcp)
+            {
+                var remote = tcp.Client.RemoteEndPoint as IPEndPoint;
+                endpoint = EndpointText.Format(remote);
+                var address = remote is null ? null : LegacyListener.ClientAddress(remote);
+                if (_inboundIpValidator is not null
+                    && address is not null
+                    && !_inboundIpValidator(address))
+                {
+                    LogRejected(address, endpoint, "SubnetPolicy", startedAt);
+                    return;
+                }
+
+                InboundAdmission? admission = null;
+                if (address is not null && !_throttle.TryAdmit(address, out admission, out var refusal))
+                {
+                    LogRejected(address, endpoint, refusal, startedAt);
+                    return;
+                }
+
+                ReceiveOutcome outcome;
+                using (admission)
+                {
+                    outcome = await ReceiveAsync(tcp, admission, startedAt, ct).ConfigureAwait(false);
+                }
+
+                if (outcome.Transfer is not { } transfer)
+                {
+                    LogRejected(address, endpoint, outcome.Reason!, startedAt, outcome.Error);
+                    return;
+                }
+
+                _logger.LogInformation(
+                    KvmLogEvents.ClipboardTransferReceived,
+                    "Received a {Kind} transfer of {Bytes} bytes from {PeerId} {Name} ({Compat}) in {ElapsedMs} ms",
+                    transfer.Header.Kind, transfer.Payload.Length, transfer.PeerId, transfer.PeerName, outcome.Compat, ElapsedMs(startedAt));
+                await onTransfer(transfer, ct).ConfigureAwait(false);
+            }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Handling a clipboard transfer from {Endpoint} failed", endpoint);
+        }
+        finally
+        {
+            slots.Release();
+        }
+    }
+
+    private readonly record struct ReceiveOutcome(
+        LegacyClipboardTransfer? Transfer, MwbCompat Compat, string? Reason, Exception? Error);
+
+    // Ends the admission with Succeed once the peer's handshake arrived;
+    // the caller disposes it, which counts every earlier end as a failure.
+    private async Task<ReceiveOutcome> ReceiveAsync(
+        TcpClient tcp, InboundAdmission? admission, long startedAt, CancellationToken ct)
+    {
+        tcp.NoDelay = true;
+        var transferEnds = startedAt + (long)(_limits.TransferTimeout.TotalSeconds * Stopwatch.Frequency);
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        deadline.CancelAfter(Shorter(_limits.SetupTimeout, _limits.TransferTimeout));
+        var phase = ReceivePhase.Detect;
+        var transferDeadlineArmed = false;
+        MwbSecureStreams? streams = null;
+        try
+        {
+            streams = await MwbSecureStreams.AcceptAsync(
+                tcp.GetStream(),
+                _context.SecurityCode,
+                _context.Compat,
+                LegacyClipboardHandshake.IsHandshakePacketHead,
+                _limits.SetupTimeout,
+                deadline.Token).ConfigureAwait(false);
+            var dec = streams.DecryptStream;
+
+            phase = ReceivePhase.Setup;
+            var outgoing = LegacyClipboardHandshake.Build(_context.SelfId, _context.SelfName);
+            var peer = await LegacyClipboardHandshake.ExchangeAsync(streams.EncryptStream, dec, outgoing, deadline.Token)
+                .ConfigureAwait(false);
+            admission?.Succeed();
+
+            var headerBuf = new byte[LegacyClipboardHeader.WireSize];
+            await ReadExactlyAsync(dec, headerBuf, deadline.Token).ConfigureAwait(false);
+            var header = LegacyClipboardHeader.TryParse(headerBuf)
+                ?? throw new InvalidDataException("Malformed clipboard header.");
+            if (!header.HasAcceptableSize)
+            {
+                await DisposeQuietlyAsync(streams).ConfigureAwait(false);
+                return new ReceiveOutcome(null, streams.Compat, "TooLarge", null);
+            }
+
+            phase = ReceivePhase.Payload;
+            var payload = new byte[header.DataSize];
+            var total = 0;
+            while (total < payload.Length)
+            {
+                var left = Stopwatch.GetElapsedTime(Stopwatch.GetTimestamp(), transferEnds);
+
+                // The reason follows the limit the timer is set for, not the
+                // clock read after it fired: a timer can fire a millisecond
+                // before the Stopwatch reaches transferEnds, which made a cut
+                // at the transfer deadline look like an idle one.
+                transferDeadlineArmed = left <= _limits.ReadIdleTimeout;
+                if (left <= TimeSpan.Zero)
+                {
+                    throw new TimeoutException("The transfer took too long.");
+                }
+
+                deadline.CancelAfter(transferDeadlineArmed ? left : _limits.ReadIdleTimeout);
+                var n = await dec.ReadAsync(payload.AsMemory(total), deadline.Token).ConfigureAwait(false);
+                if (n == 0)
+                {
+                    throw new EndOfStreamException($"Peer closed with {total}/{payload.Length} bytes delivered.");
+                }
+
+                total += n;
+            }
+
+            await streams.DisposeAsync().ConfigureAwait(false);
+            return new ReceiveOutcome(
+                new LegacyClipboardTransfer(header, payload, new MachineId(peer.Src), peer.ReadMachineName()),
+                streams.Compat,
+                null,
+                null);
+        }
+        catch (Exception ex) when (!ct.IsCancellationRequested)
+        {
+            if (streams is not null)
+            {
+                await DisposeQuietlyAsync(streams).ConfigureAwait(false);
+            }
+
+            var reason = RejectReason(ex, phase, transferDeadlineArmed);
+            return new ReceiveOutcome(null, streams?.Compat ?? _context.Compat, reason, reason == "Error" ? ex : null);
+        }
+        catch
+        {
+            if (streams is not null)
+            {
+                await DisposeQuietlyAsync(streams).ConfigureAwait(false);
+            }
+
+            throw;
+        }
+    }
+
+    private enum ReceivePhase
+    {
+        Detect,
+        Setup,
+        Payload,
+    }
+
+    // A timeout here is the server's own deadline: the caller's token was
+    // not cancelled (ReceiveAsync filters that case out).
+    private static string RejectReason(Exception ex, ReceivePhase phase, bool transferDeadlineArmed) => ex switch
+    {
+        TimeoutException or OperationCanceledException when phase == ReceivePhase.Payload =>
+            transferDeadlineArmed ? "TransferTimeout" : "IdleTimeout",
+        TimeoutException or OperationCanceledException => "SetupTimeout",
+        InvalidDataException when phase == ReceivePhase.Detect => "UnknownScheme",
+        InvalidDataException => "Malformed",
+        EndOfStreamException or IOException => "PeerClosed",
+        _ => "Error",
+    };
+
+    private static TimeSpan Shorter(TimeSpan a, TimeSpan b) => a < b ? a : b;
+
+    // One line per source and RejectLogInterval; NotLogged counts the
+    // rejections of that source left out since its previous line.
+    private void LogRejected(
+        IPAddress? address, string? endpoint, string reason, long startedAt, Exception? exception = null)
+    {
+        var notLogged = 0;
+        if (address is not null && !_throttle.ShouldLogRejection(address, out notLogged))
+        {
+            return;
+        }
+
+        _logger.Log(
+            reason is "SubnetPolicy" or "TooLarge" or "Error" ? LogLevel.Warning : LogLevel.Information,
+            KvmLogEvents.ClipboardTransferRejected,
+            exception,
+            "Rejected clipboard connection {Endpoint}: {Reason} after {ElapsedMs} ms ({NotLogged} not logged before)",
+            endpoint, reason, ElapsedMs(startedAt), notLogged);
+    }
+
+    private static long ElapsedMs(long startedAt) =>
+        (long)Stopwatch.GetElapsedTime(startedAt).TotalMilliseconds;
+
+    // Failure paths only: the final-block flush on a socket the peer closed
+    // adds nothing.
+    private static async Task DisposeQuietlyAsync(MwbSecureStreams streams)
+    {
+        try
+        {
+            await streams.DisposeAsync().ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is IOException or ObjectDisposedException or System.Security.Cryptography.CryptographicException)
+        {
+        }
     }
 
     private static async Task ReadExactlyAsync(Stream stream, byte[] destination, CancellationToken ct)

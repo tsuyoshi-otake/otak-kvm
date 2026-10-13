@@ -90,24 +90,12 @@ public sealed class OtakKvmOptions
     public bool BlockAtCorners { get; set; } = true;
 
     /// <summary>
-    /// MWB "Move mouse relatively" — send <c>MOUSEEVENTF_MOVE</c> deltas
-    /// instead of <c>MOUSEEVENTF_ABSOLUTE</c>. Useful when peer monitors
-    /// have very different DPIs and the absolute mapping feels too fast
-    /// on one side.
-    /// </summary>
-    public bool MoveMouseRelatively { get; set; }
-
-    /// <summary>
-    /// MWB "Wrap Mouse" — when the cursor walks past the rightmost
-    /// matrix column, it re-enters from the leftmost column (and vice
-    /// versa). Off = edges just stop.
-    /// </summary>
-    public bool WrapMouse { get; set; }
-
-    /// <summary>
     /// MWB "Same subnet only" — refuse peers from outside the local
     /// subnet. Safe default for home/office networks where cross-VPN
-    /// discovery is a misconfiguration.
+    /// discovery is a misconfiguration. A peer passes when it shares the
+    /// prefix (the address's prefix length) of an address on an Up
+    /// interface; an IPv6 link-local peer only on the interface it
+    /// arrived on. With no active interface every peer passes.
     /// </summary>
     public bool SameSubnetOnly { get; set; }
 

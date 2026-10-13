@@ -26,13 +26,12 @@ namespace OtakKvm.Transport.Legacy.Server;
 /// On the IPv6 wildcard the listener is dual-mode, so IPv4 and IPv6
 /// clients both reach it. Every inbound connection ends in exactly one of
 /// 1034 InboundAccepted or 1033 InboundRejected (with its reason), unless
-/// the server is stopping.
+/// the server is stopping; an <see cref="InboundThrottle"/> admits clients
+/// before any setup work and keeps rejection lines to one per source and
+/// minute (#33).
 /// </remarks>
 public sealed class LegacyTcpServer : IAsyncDisposable
 {
-    public const int DefaultControlPort = 15101;
-    public const int DefaultClipboardPort = 15100;
-
     /// <summary>
     /// How long a client that passed scheme detection may take to finish the
     /// handshake. MWB answers within a few hundred milliseconds; a client
@@ -48,6 +47,7 @@ public sealed class LegacyTcpServer : IAsyncDisposable
     private readonly Channel<LegacyPeer> _peers;
     private readonly CancellationTokenSource _cts = new();
     private readonly ILogger _logger;
+    private readonly InboundThrottle _throttle;
     private Task? _acceptLoop;
 
     /// <param name="detectTimeout">How long an accepted client may take to
@@ -55,12 +55,15 @@ public sealed class LegacyTcpServer : IAsyncDisposable
     /// <see cref="MwbSecureStreams.DefaultDetectTimeout"/> when null.</param>
     /// <param name="handshakeTimeout">How long a detected client may take to
     /// finish the handshake; <see cref="DefaultHandshakeTimeout"/> when null.</param>
+    /// <param name="throttle">Admission and rejection-log limits; one with
+    /// <see cref="InboundThrottleLimits.Default"/> when null.</param>
     public LegacyTcpServer(
         LegacyPeerContext context,
         IPEndPoint endpoint,
         ILogger? logger = null,
         TimeSpan? detectTimeout = null,
-        TimeSpan? handshakeTimeout = null)
+        TimeSpan? handshakeTimeout = null,
+        InboundThrottle? throttle = null)
     {
         ArgumentNullException.ThrowIfNull(context);
         ArgumentNullException.ThrowIfNull(endpoint);
@@ -69,16 +72,24 @@ public sealed class LegacyTcpServer : IAsyncDisposable
         _detectTimeout = detectTimeout;
         _handshakeTimeout = handshakeTimeout ?? DefaultHandshakeTimeout;
         _listener = LegacyListener.Create(endpoint);
+        // Every client handler writes its peer: many writers. DisposeAsync
+        // reads too, to close the peers nobody took: two readers.
         _peers = Channel.CreateUnbounded<LegacyPeer>(new UnboundedChannelOptions
         {
-            SingleReader = true,
-            SingleWriter = true,
+            SingleReader = false,
+            SingleWriter = false,
         });
         _logger = logger ?? NullLogger.Instance;
+        _throttle = throttle ?? new InboundThrottle();
     }
 
     public IPEndPoint LocalEndPoint => (IPEndPoint)_listener.LocalEndpoint;
 
+    /// <summary>
+    /// Established inbound sessions. A peer read from here belongs to the
+    /// reader, which disposes it; <see cref="DisposeAsync"/> closes every peer
+    /// still queued, so a stopped server leaves no session open.
+    /// </summary>
     public ChannelReader<LegacyPeer> AcceptedPeers => _peers.Reader;
 
     public void Start()
@@ -124,16 +135,28 @@ public sealed class LegacyTcpServer : IAsyncDisposable
         tcp.SendTimeout = 500;
         var remote = tcp.Client.RemoteEndPoint as IPEndPoint;
         var endpoint = EndpointText.Format(remote);
+        var address = remote is null ? null : LegacyListener.ClientAddress(remote);
 
         if (_context.InboundIpValidator is not null
-            && remote is not null
-            && !_context.InboundIpValidator(LegacyListener.ClientAddress(remote)))
+            && address is not null
+            && !_context.InboundIpValidator(address))
         {
-            LogRejected(LogLevel.Warning, endpoint, "SubnetPolicy", startedAt);
+            LogRejected(LogLevel.Warning, address, endpoint, "SubnetPolicy", startedAt);
             tcp.Dispose();
             return;
         }
 
+        InboundAdmission? admission = null;
+        if (address is not null && !_throttle.TryAdmit(address, out admission, out var refusal))
+        {
+            LogRejected(LogLevel.Information, address, endpoint, refusal, startedAt);
+            tcp.Dispose();
+            return;
+        }
+
+        // Every path below ends the admission: Succeed after the handshake,
+        // a failed setup otherwise.
+        using var _ = admission;
         MwbSecureStreams streams;
         try
         {
@@ -149,7 +172,7 @@ public sealed class LegacyTcpServer : IAsyncDisposable
         {
             // Wrong shared key, unsupported MWB version, silent or vanished
             // client: an expected outcome for a listening port.
-            LogRejected(LogLevel.Information, endpoint, reason, startedAt);
+            LogRejected(LogLevel.Information, address, endpoint, reason, startedAt);
             tcp.Dispose();
             return;
         }
@@ -161,7 +184,7 @@ public sealed class LegacyTcpServer : IAsyncDisposable
         }
         catch (Exception ex)
         {
-            LogRejected(LogLevel.Warning, endpoint, "Error", startedAt, ex);
+            LogRejected(LogLevel.Warning, address, endpoint, "Error", startedAt, ex);
             tcp.Dispose();
             return;
         }
@@ -182,7 +205,7 @@ public sealed class LegacyTcpServer : IAsyncDisposable
                     var reason = result.Outcome == HandshakeOutcome.Cancelled
                         ? "HandshakeTimeout"
                         : result.Outcome.ToString();
-                    LogRejected(LogLevel.Information, endpoint, reason, startedAt);
+                    LogRejected(LogLevel.Information, address, endpoint, reason, startedAt);
                 }
 
                 await DisposeQuietlyAsync(streams).ConfigureAwait(false);
@@ -190,19 +213,20 @@ public sealed class LegacyTcpServer : IAsyncDisposable
                 return;
             }
 
+            admission?.Succeed();
             peer = LegacyPeer.FromEstablishedConnection(
                 tcp, streams, result.RemoteId, result.RemoteName ?? "mwb-peer", _context, _logger);
         }
         catch (Exception ex) when (ex is IOException or EndOfStreamException)
         {
-            LogRejected(LogLevel.Information, endpoint, "ClosedDuringSetup", startedAt);
+            LogRejected(LogLevel.Information, address, endpoint, "ClosedDuringSetup", startedAt);
             await DisposeQuietlyAsync(streams).ConfigureAwait(false);
             tcp.Dispose();
             return;
         }
         catch (Exception ex)
         {
-            LogRejected(LogLevel.Warning, endpoint, "Error", startedAt, ex);
+            LogRejected(LogLevel.Warning, address, endpoint, "Error", startedAt, ex);
             await DisposeQuietlyAsync(streams).ConfigureAwait(false);
             tcp.Dispose();
             return;
@@ -255,13 +279,24 @@ public sealed class LegacyTcpServer : IAsyncDisposable
         _ => null,
     };
 
-    private void LogRejected(LogLevel level, string? endpoint, string reason, long startedAt, Exception? exception = null) =>
+    // One line per source and RejectLogInterval; NotLogged counts the
+    // rejections of that source left out since its previous line.
+    private void LogRejected(
+        LogLevel level, IPAddress? address, string? endpoint, string reason, long startedAt, Exception? exception = null)
+    {
+        var notLogged = 0;
+        if (address is not null && !_throttle.ShouldLogRejection(address, out notLogged))
+        {
+            return;
+        }
+
         _logger.Log(
             level,
             KvmLogEvents.InboundRejected,
             exception,
-            "Rejected inbound legacy client {Endpoint}: {Reason} after {ElapsedMs} ms",
-            endpoint, reason, ElapsedMs(startedAt));
+            "Rejected inbound legacy client {Endpoint}: {Reason} after {ElapsedMs} ms ({NotLogged} not logged before)",
+            endpoint, reason, ElapsedMs(startedAt), notLogged);
+    }
 
     private static long ElapsedMs(long startedAt) =>
         (long)Stopwatch.GetElapsedTime(startedAt).TotalMilliseconds;
@@ -297,6 +332,22 @@ public sealed class LegacyTcpServer : IAsyncDisposable
             catch
             {
                 // log-only path
+            }
+        }
+
+        // A handler that finishes from now on finds the writer complete and
+        // closes its own peer. A peer already queued has no owner: left open it
+        // keeps the client's session alive against a server that has stopped.
+        _peers.Writer.TryComplete();
+        while (_peers.Reader.TryRead(out var unread))
+        {
+            try
+            {
+                await unread.DisposeAsync().ConfigureAwait(false);
+            }
+            catch
+            {
+                // best effort: the socket is going away either way
             }
         }
 

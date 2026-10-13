@@ -17,7 +17,6 @@
   <ItemGroup>
     <ProjectReference Include="..\OtakKvm.Core\OtakKvm.Core.csproj" />
     <ProjectReference Include="..\OtakKvm.Ipc\OtakKvm.Ipc.csproj" />
-    <ProjectReference Include="..\OtakKvm.Updater\OtakKvm.Updater.csproj" />
   </ItemGroup>
 
   <ItemGroup>

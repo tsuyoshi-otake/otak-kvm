@@ -15,6 +15,7 @@ namespace OtakKvm.Input.Hooks;
 /// pumping <c>GetMessage</c> / <c>DispatchMessage</c> or the OS will
 /// uninstall the hook after 300ms for unresponsiveness. MWB does the same
 /// via <c>InputHook.Start</c> (see <c>Class/InputHook.cs:111-335</c>).
+/// <see cref="Switching.CursorCloak"/> runs its window on one as well (#21).
 /// </summary>
 public sealed class HookMessageThread : IDisposable
 {
@@ -35,13 +36,13 @@ public sealed class HookMessageThread : IDisposable
     private volatile bool _pumping;
     private volatile bool _disposed;
 
-    public HookMessageThread(ILogger? logger = null)
+    public HookMessageThread(ILogger? logger = null, string threadName = "otak-kvm hook pump")
     {
         _logger = logger ?? NullLogger.Instance;
         _thread = new Thread(Run)
         {
             IsBackground = true,
-            Name = "otak-kvm hook pump",
+            Name = threadName,
         };
     }
 
@@ -76,7 +77,7 @@ public sealed class HookMessageThread : IDisposable
         if (!_started.Wait(limit))
         {
             throw new TimeoutException(
-                $"The hook thread did not finish installing its hooks within {limit.TotalMilliseconds:0} ms.");
+                $"{_thread.Name} did not finish its start work within {limit.TotalMilliseconds:0} ms.");
         }
 
         if (_startError is { } error)
@@ -176,7 +177,7 @@ public sealed class HookMessageThread : IDisposable
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "Hook message pump terminated unexpectedly");
+            _logger.LogError(ex, "Message pump {ThreadName} terminated unexpectedly", _thread.Name);
         }
         finally
         {

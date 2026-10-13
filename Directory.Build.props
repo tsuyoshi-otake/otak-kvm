@@ -7,6 +7,14 @@
     <AnalysisMode>Default</AnalysisMode>
     <EnforceCodeStyleInBuild>false</EnforceCodeStyleInBuild>
     <Deterministic>true</Deterministic>
+    <!-- Every project commits its packages.lock.json; CI restores in locked mode and
+         build-msi.ps1 publishes with RestoreLockedMode, so a release is built from
+         the committed graph only (#40). -->
+    <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
+    <!-- build-msi.ps1 publishes for win-x64, and the RID flows to every referenced
+         project: each lock file needs that graph too, or a locked publish fails with
+         NU1004. Restore only; build output paths do not change. -->
+    <RuntimeIdentifiers>win-x64</RuntimeIdentifiers>
     <Company>tsuyoshi-otake</Company>
     <Product>otak-kvm</Product>
     <Copyright>Copyright (c) 2026 tsuyoshi-otake. MIT licensed.</Copyright>

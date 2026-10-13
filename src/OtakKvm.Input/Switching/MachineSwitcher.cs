@@ -17,12 +17,16 @@ namespace OtakKvm.Input.Switching;
 /// <item>Updates <see cref="CursorOwnership"/>.</item>
 /// <item>Fires a <see cref="MachineFocusEvent"/> for Native peers so the
 ///       receiver warps its cursor to the entry point.</item>
-/// <item>Parks the local cursor in the center of the virtual desktop so
-///       the user's physical mouse keeps moving without hitting another
-///       edge; Windows still delivers move events via
-///       <see cref="LowLevelMouseHook"/>, which
-///       <see cref="InputEngine"/> forwards.</item>
+/// <item>Parks the local cursor in the center of the primary monitor
+///       (<see cref="MonitorLayoutExtensions.ParkPoint"/>) so the user's
+///       physical mouse keeps moving without hitting another edge; Windows
+///       still delivers move events via <see cref="LowLevelMouseHook"/>,
+///       which <see cref="InputEngine"/> forwards.</item>
 /// </list>
+///
+/// An edge push while a mouse button is held on the machine that owns the
+/// input (a drag) does not switch (#37): the switch would release the
+/// button on that machine and drop whatever was being dragged at the edge.
 ///
 /// Mirrors the essence of MWB's <c>Core/MachineStuff.SwitchToMachine</c>
 /// (<c>Core/MachineStuff.cs:203-425</c>).
@@ -35,6 +39,8 @@ public sealed class MachineSwitcher
     private readonly Action<(int x, int y)>? _parkLocalCursor;
     private readonly Func<MachineId, bool>? _isReachable;
     private readonly Func<ScreenConfiguration> _screenProvider;
+    private readonly IMonitorLayout _monitors;
+    private readonly Func<MachineId, bool>? _isButtonHeld;
     private readonly Action<bool> _setCursorHidden;
     private readonly ILogger _logger;
 
@@ -65,10 +71,13 @@ public sealed class MachineSwitcher
 
         /// <summary>The edge has machines beyond it, but none with a live session (#11).</summary>
         NoLiveNeighbour,
+
+        /// <summary>A mouse button is held on the machine that owns the input: a drag (#37).</summary>
+        MouseButtonHeld,
     }
 
     /// <summary>
-    /// Pixels inside the local screen edge where the cursor lands when
+    /// Pixels inside the local monitor's edges where the cursor lands when
     /// control comes back from a remote, so the landing spot does not
     /// immediately count as an edge hit again.
     /// </summary>
@@ -104,8 +113,19 @@ public sealed class MachineSwitcher
     /// </param>
     /// <param name="setCursorHidden">
     /// Applies local cursor visibility (true = hide); invoked only when the
-    /// visibility derived from ownership changes. Defaults to
-    /// <see cref="CursorParker"/>.
+    /// visibility derived from ownership changes, on whichever thread made
+    /// the switch. The agent passes <see cref="CursorCloak.SetHidden"/>.
+    /// Null = the cursor is never hidden.
+    /// </param>
+    /// <param name="monitors">
+    /// Where the monitors are, for the park point and the landing spot;
+    /// defaults to <see cref="Win32MonitorLayout"/>.
+    /// </param>
+    /// <param name="isButtonHeld">
+    /// Whether a mouse button pressed through this machine's hook is still
+    /// held on the given machine (<see cref="InputEngine.IsMouseButtonHeldOn"/>).
+    /// Edge pushes are refused while it is true for the owner. Null = never
+    /// held.
     /// </param>
     public MachineSwitcher(
         CursorOwnership ownership,
@@ -117,7 +137,9 @@ public sealed class MachineSwitcher
         Func<MachineId, bool>? isReachable = null,
         Func<ScreenConfiguration>? screenProvider = null,
         TimeProvider? timeProvider = null,
-        Action<bool>? setCursorHidden = null)
+        Action<bool>? setCursorHidden = null,
+        IMonitorLayout? monitors = null,
+        Func<MachineId, bool>? isButtonHeld = null)
     {
         _ownership = ownership ?? throw new ArgumentNullException(nameof(ownership));
         _matrixProvider = matrixProvider ?? throw new ArgumentNullException(nameof(matrixProvider));
@@ -125,17 +147,9 @@ public sealed class MachineSwitcher
         _parkLocalCursor = parkLocalCursor;
         _isReachable = isReachable;
         _screenProvider = screenProvider ?? ScreenConfiguration.Snapshot;
-        _setCursorHidden = setCursorHidden ?? (hidden =>
-        {
-            if (hidden)
-            {
-                CursorParker.HideCursor();
-            }
-            else
-            {
-                CursorParker.ShowCursor();
-            }
-        });
+        _monitors = monitors ?? Win32MonitorLayout.Instance;
+        _isButtonHeld = isButtonHeld;
+        _setCursorHidden = setCursorHidden ?? (static _ => { });
         _logger = logger ?? NullLogger.Instance;
         _refusalGate = new LogRateLimiter<(MachineId, SwitchRefusalReason)>(PacketRouter.DefaultLogWindow, timeProvider);
         EasyMouse = easyMouse;
@@ -146,7 +160,7 @@ public sealed class MachineSwitcher
 
     /// <summary>
     /// Switch attempts that did not happen: no live session, Easy Mouse off,
-    /// no matrix neighbour or slot. Edge pushes at a screen edge without a
+    /// no matrix neighbour or slot, a drag. Edge pushes at a screen edge without a
     /// neighbour count too, so this is a rate, not an error count.
     /// </summary>
     public long RefusedAttempts => Interlocked.Read(ref _refusedAttempts);
@@ -179,14 +193,16 @@ public sealed class MachineSwitcher
 
     /// <summary>
     /// MWB "Hide mouse at screen edge" — when true, the local cursor is
-    /// hidden while a remote machine owns input and restored on return.
+    /// hidden while a remote machine owns input and restored on return
+    /// (through <c>setCursorHidden</c>).
     /// </summary>
     public bool HideCursorWhenRemote { get; set; }
 
     /// <summary>
     /// Handle an edge-hit: switch to the first machine with a live session
     /// in the given direction, passing over empty slots and peers without
-    /// one (<see cref="MachineMatrix.FindNeighbour"/>, #11).
+    /// one (<see cref="MachineMatrix.FindNeighbour"/>, #11). Refused while
+    /// a mouse button is held on this machine (#37).
     /// </summary>
     public bool OnEdgeHit(EdgeHitInfo hit)
     {
@@ -204,6 +220,12 @@ public sealed class MachineSwitcher
             return false;
         }
 
+        if (IsButtonHeld(_ownership.Self))
+        {
+            Refuse(neighbour, SwitchTrigger.Edge, SwitchRefusalReason.MouseButtonHeld);
+            return false;
+        }
+
         return SwitchTo(neighbour, CalculateEntryPoint(hit), SwitchTrigger.Edge);
     }
 
@@ -214,7 +236,8 @@ public sealed class MachineSwitcher
     /// direction decides (<see cref="MachineMatrix.FindNeighbour"/>; empty
     /// slots and peers without a session are passed over, #11): self →
     /// control comes home and the local cursor lands on the matching edge;
-    /// another reachable peer → switch to it; nothing → stay.
+    /// another reachable peer → switch to it; nothing → stay. Refused while
+    /// a mouse button is held on the active machine (#37).
     /// </summary>
     /// <param name="perpendicular">
     /// Normalized remote cursor coordinate along the edge (Y for left/right,
@@ -248,6 +271,12 @@ public sealed class MachineSwitcher
         if (neighbour == MachineId.None)
         {
             RefuseEdge(skipped, SwitchTrigger.RemoteEdge);
+            return false;
+        }
+
+        if (IsButtonHeld(active))
+        {
+            Refuse(neighbour, SwitchTrigger.RemoteEdge, SwitchRefusalReason.MouseButtonHeld);
             return false;
         }
 
@@ -368,6 +397,8 @@ public sealed class MachineSwitcher
 
     private bool IsReachable(MachineId id) => _isReachable is null || _isReachable(id);
 
+    private bool IsButtonHeld(MachineId id) => _isButtonHeld is not null && _isButtonHeld(id);
+
     // An edge leads to this machine or to a peer with a live session; the
     // switch itself checks the peer again under the gate.
     private bool IsUsableNeighbour(MachineId id) => id == _ownership.Self || IsReachable(id);
@@ -434,7 +465,7 @@ public sealed class MachineSwitcher
 
             // Park our physical cursor so the user's next move event
             // lands somewhere benign (MWB: center of primary monitor).
-            ParkLocalCursorToCenter();
+            ParkLocalCursor();
             ApplyCursorVisibility();
 
             if (entry is { } point)
@@ -513,7 +544,7 @@ public sealed class MachineSwitcher
     // A missing session the user asked for (hotkey, API, a peer that dropped
     // while chosen) is a fault worth seeing at the default level; the other
     // refusals are normal operation (cursor resting on an edge, Easy Mouse off,
-    // an offline PC beyond an edge, #11).
+    // an offline PC beyond an edge, #11, a drag reaching an edge, #37).
     private static LogLevel RefusalLevel(SwitchRefusalReason reason) =>
         reason == SwitchRefusalReason.NoLiveSession ? LogLevel.Information : LogLevel.Debug;
 
@@ -538,8 +569,10 @@ public sealed class MachineSwitcher
 
     /// <summary>
     /// Leaving the remote through its <paramref name="direction"/> edge
-    /// enters this screen through the opposite edge, inset by
-    /// <see cref="LocalEntryInsetPx"/>.
+    /// enters this screen through the opposite edge, at the same relative
+    /// position along it, on the monitor nearest that point and at least
+    /// <see cref="LocalEntryInsetPx"/> inside its edges (#37: in an L or a
+    /// step part of the edge has no monitor).
     /// </summary>
     private void PlaceLocalCursorAtEntry(MachineMatrix.Direction direction, int perpendicular)
     {
@@ -554,18 +587,17 @@ public sealed class MachineSwitcher
             var along = Math.Clamp(perpendicular, 0, 65535);
             var px = screen.VirtualLeft + (int)((long)along * Math.Max(1, screen.VirtualWidth - 1) / 65535);
             var py = screen.VirtualTop + (int)((long)along * Math.Max(1, screen.VirtualHeight - 1) / 65535);
-            var right = screen.VirtualRight - 1 - LocalEntryInsetPx;
-            var bottom = screen.VirtualBottom - 1 - LocalEntryInsetPx;
-            var left = screen.VirtualLeft + LocalEntryInsetPx;
-            var top = screen.VirtualTop + LocalEntryInsetPx;
-            _parkLocalCursor(direction switch
+            (int X, int Y)? edge = direction switch
             {
-                MachineMatrix.Direction.Left => (right, py),
-                MachineMatrix.Direction.Right => (left, py),
-                MachineMatrix.Direction.Up => (px, bottom),
-                MachineMatrix.Direction.Down => (px, top),
-                _ => (screen.VirtualLeft + screen.VirtualWidth / 2, screen.VirtualTop + screen.VirtualHeight / 2),
-            });
+                MachineMatrix.Direction.Left => (screen.VirtualRight - 1, py),
+                MachineMatrix.Direction.Right => (screen.VirtualLeft, py),
+                MachineMatrix.Direction.Up => (px, screen.VirtualBottom - 1),
+                MachineMatrix.Direction.Down => (px, screen.VirtualTop),
+                _ => null,
+            };
+            _parkLocalCursor(edge is { } e
+                ? _monitors.NearestTo(e.X, e.Y).ClampInside(e.X, e.Y, LocalEntryInsetPx)
+                : _monitors.ParkPoint());
         }
         catch
         {
@@ -598,7 +630,7 @@ public sealed class MachineSwitcher
         return EntryOnOppositeEdge(hit.Direction, pctOf65535);
     }
 
-    private void ParkLocalCursorToCenter()
+    private void ParkLocalCursor()
     {
         if (_parkLocalCursor is null)
         {
@@ -607,10 +639,7 @@ public sealed class MachineSwitcher
 
         try
         {
-            var screen = _screenProvider();
-            _parkLocalCursor((
-                screen.VirtualLeft + screen.VirtualWidth / 2,
-                screen.VirtualTop + screen.VirtualHeight / 2));
+            _parkLocalCursor(_monitors.ParkPoint());
         }
         catch
         {
@@ -620,43 +649,14 @@ public sealed class MachineSwitcher
 }
 
 /// <summary>
-/// Wraps <c>SetCursorPos</c> + <c>ShowCursor</c> for production callers —
-/// separate from <see cref="MachineSwitcher"/> so unit tests don't drag
-/// the Win32 interop in.
+/// Wraps <c>SetCursorPos</c> for production callers — separate from
+/// <see cref="MachineSwitcher"/> so unit tests don't drag the Win32 interop
+/// in. Hiding the cursor is <see cref="CursorCloak"/>'s job (#21).
 /// </summary>
 public static class CursorParker
 {
-    private static int _hideDepth;
-
     public static void SetCursorPosPx(int x, int y)
     {
         NativeMethods.SetCursorPos(x, y);
-    }
-
-    /// <summary>
-    /// Hide the cursor (refcounted internally, matching Win32's
-    /// <c>ShowCursor</c> behaviour). Call <see cref="ShowCursor"/> to
-    /// pair. MWB hides the cursor while a remote machine owns input so
-    /// the user's own display doesn't show a stale arrow.
-    /// </summary>
-    public static void HideCursor()
-    {
-        if (Interlocked.Increment(ref _hideDepth) == 1)
-        {
-            NativeMethods.ShowCursor(false);
-        }
-    }
-
-    public static void ShowCursor()
-    {
-        if (Interlocked.Decrement(ref _hideDepth) == 0)
-        {
-            NativeMethods.ShowCursor(true);
-        }
-
-        if (_hideDepth < 0)
-        {
-            Interlocked.Exchange(ref _hideDepth, 0);
-        }
     }
 }

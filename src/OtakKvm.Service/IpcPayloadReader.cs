@@ -1,4 +1,5 @@
 using System.Collections.Immutable;
+using System.Net;
 using System.Text.Json;
 using OtakKvm.Core;
 using OtakKvm.Ipc;
@@ -8,7 +9,7 @@ namespace OtakKvm.Service;
 
 /// <summary>
 /// Reads the bodies of the App's write requests (<c>saveProfile</c>,
-/// <c>saveMatrix</c>) into Service types, and builds the
+/// <c>saveMatrix</c>, <c>joinPeer</c>) into Service types, and builds the
 /// <see cref="ProfileBody"/> that <c>getProfile</c> returns.
 /// </summary>
 /// <remarks>
@@ -176,6 +177,41 @@ public static class IpcPayloadReader
             : 0;
 
     /// <summary>
+    /// The <c>joinPeer</c> body → where to dial and what to present.
+    /// </summary>
+    /// <param name="defaultName">The display name used when the body has none.</param>
+    /// <exception cref="ArgumentException">
+    /// The host is not an IP address, the port is not a JSON number from 1
+    /// to 65535, or the invitation code is missing (#30). The message never
+    /// contains the code.
+    /// </exception>
+    public static JoinRequest ReadJoinRequest(JsonElement body, string defaultName)
+    {
+        if (StringOrNull(body, "host") is not { } host || !IPAddress.TryParse(host, out var address))
+        {
+            throw new ArgumentException("Refused joinPeer: host must be an IP address.");
+        }
+
+        if (!TryGetMember(body, "port", out var portValue)
+            || portValue.ValueKind is not JsonValueKind.Number
+            || !portValue.TryGetInt32(out var port)
+            || port is < 1 or > IPEndPoint.MaxPort)
+        {
+            throw new ArgumentException($"Refused joinPeer: port must be a number from 1 to {IPEndPoint.MaxPort}.");
+        }
+
+        if (string.IsNullOrEmpty(StringOrNull(body, "pin")))
+        {
+            throw new ArgumentException("Refused joinPeer: the invitation code is missing.");
+        }
+
+        return new JoinRequest(
+            new IPEndPoint(address, port),
+            StringOrNull(body, "pin")!,
+            StringOrNull(body, "displayName") ?? defaultName);
+    }
+
+    /// <summary>
     /// A code member: a sent code is validated and used; none sent keeps the
     /// stored one when the <paramref name="setFlag"/> member is true and
     /// clears it otherwise.
@@ -223,6 +259,12 @@ public static class IpcPayloadReader
 
     private static string? StrOrNull(JsonElement e, string name) =>
         TryGetMember(e, name, out var v) && v.ValueKind is not JsonValueKind.Null
+            ? v.GetString()
+            : null;
+
+    // Null for a member that is missing or not a string, where GetString would throw.
+    private static string? StringOrNull(JsonElement e, string name) =>
+        TryGetMember(e, name, out var v) && v.ValueKind is JsonValueKind.String
             ? v.GetString()
             : null;
 

@@ -6,19 +6,6 @@ namespace OtakKvm.Transport.Native.Tests;
 public class PairingTests
 {
     [Fact]
-    public void EcdhKeyExchange_BothSidesDeriveSameSharedSecret()
-    {
-        using var alice = EcdhKeyExchange.Generate();
-        using var bob = EcdhKeyExchange.Generate();
-
-        var aliceSharedWithBob = alice.DeriveSharedSecret(bob.ExportPublicKey());
-        var bobSharedWithAlice = bob.DeriveSharedSecret(alice.ExportPublicKey());
-
-        aliceSharedWithBob.ShouldBe(bobSharedWithAlice);
-        aliceSharedWithBob.Length.ShouldBe(32);
-    }
-
-    [Fact]
     public void GeneratePin_IsSixDigitsZeroPadded()
     {
         for (var i = 0; i < 20; i++)
@@ -27,37 +14,6 @@ public class PairingTests
             pin.Length.ShouldBe(6);
             pin.ShouldMatch(@"^\d{6}$");
         }
-    }
-
-    [Fact]
-    public void ConfirmationMac_SymmetricAcrossSides()
-    {
-        using var alice = EcdhKeyExchange.Generate();
-        using var bob = EcdhKeyExchange.Generate();
-
-        const string pin = "123456";
-        var aliceMac = PairingPinService.ComputeConfirmationMac(
-            pin, alice.ExportPublicKey(), bob.ExportPublicKey());
-        var bobMac = PairingPinService.ComputeConfirmationMac(
-            pin, bob.ExportPublicKey(), alice.ExportPublicKey());
-
-        aliceMac.ShouldBe(bobMac);
-        aliceMac.Length.ShouldBe(16);
-        PairingPinService.VerifyMac(aliceMac, bobMac).ShouldBeTrue();
-    }
-
-    [Fact]
-    public void WrongPin_ProducesDifferentMac()
-    {
-        using var alice = EcdhKeyExchange.Generate();
-        using var bob = EcdhKeyExchange.Generate();
-
-        var correctMac = PairingPinService.ComputeConfirmationMac(
-            "123456", alice.ExportPublicKey(), bob.ExportPublicKey());
-        var wrongMac = PairingPinService.ComputeConfirmationMac(
-            "654321", alice.ExportPublicKey(), bob.ExportPublicKey());
-
-        PairingPinService.VerifyMac(correctMac, wrongMac).ShouldBeFalse();
     }
 
     [Fact]

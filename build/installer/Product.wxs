@@ -3,9 +3,20 @@
 
   Installs per machine under Program Files\otak-kvm:
     Service\  OtakKvm.Service.exe, registered as the Windows Service
-              "otak-kvm" (LocalSystem, automatic start, restart on failure)
-              with an inbound firewall exception for that executable only.
-    App\      otak-kvm.exe, the tray app, with a Start menu shortcut.
+              "otak-kvm" (LocalSystem, automatic start, restart on failure,
+              including a stop with an error exit code) with an inbound
+              firewall exception for that executable only.
+    App\      otak-kvm.exe, the tray app, with a Start menu shortcut and a
+              Run entry that starts it, tray icon only, at every sign-in.
+
+  Properties (msiexec ... NAME=value):
+    AUTOSTART=0  no Run entry; the tray starts only from the Start menu.
+                 Not remembered: pass it again with every update.
+    KEEPDATA=1   on uninstall, keep %ProgramData%\otak-kvm.
+
+  An update installs the newer MSI over the old one (MajorUpgrade). Restart
+  Manager closes the running tray app and starts it again afterwards (the
+  app registers itself for that), so no reboot is needed for it (#39).
 
   Built by build-msi.ps1, which publishes both projects into
   $(PayloadDir)\service and $(PayloadDir)\app first. Both are
@@ -28,6 +39,53 @@
 
     <Icon Id="AppIcon" SourceFile="$(AppIcon)" />
     <Property Id="ARPPRODUCTICON" Value="AppIcon" />
+    <Property Id="AUTOSTART" Value="1" Secure="yes" />
+    <Property Id="KEEPDATA" Secure="yes" />
+
+    <!-- Uninstall deletes %ProgramData%\otak-kvm (profiles, MWB codes, pinned
+         peer keys, logs) unless KEEPDATA=1 (#39); the old version's removal
+         during a major upgrade keeps it. It runs as SYSTEM at commit, once
+         the service and the files are gone: the folder admits only SYSTEM
+         and Administrators, so an impersonated action could be refused, and
+         a failure here does not fail the uninstall. The path has no trailing
+         backslash on purpose: with one, rd follows the folder if it is a
+         junction and empties the target; without, it removes only the link
+         (junctions inside are never followed either way). -->
+    <SetProperty Id="RemoveDataFolder"
+                 Value="&quot;[System64Folder]cmd.exe&quot; /d /c rd /s /q &quot;[CommonAppDataFolder]otak-kvm&quot;"
+                 Before="RemoveDataFolder"
+                 Sequence="execute" />
+    <CustomAction Id="RemoveDataFolder"
+                  BinaryRef="Wix4UtilCA_X64"
+                  DllEntry="WixQuietExec"
+                  Execute="commit"
+                  Impersonate="no"
+                  Return="ignore" />
+    <!-- The recovery actions (util:ServiceConfig) also apply to a stop with
+         a non-zero exit code: a failed launcher stops the host with 1064
+         (#39), which SCM would otherwise take as a clean stop. The core
+         ServiceConfig FailureActionsWhen (MsiServiceConfig) is documented as
+         not working (WIX1149) and util:ServiceConfig has no such option, so
+         sc.exe sets the flag, as SYSTEM, once the service is installed. -->
+    <SetProperty Id="SetServiceFailureFlag"
+                 Value="&quot;[System64Folder]sc.exe&quot; failureflag otak-kvm 1"
+                 Before="SetServiceFailureFlag"
+                 Sequence="execute" />
+    <CustomAction Id="SetServiceFailureFlag"
+                  BinaryRef="Wix4UtilCA_X64"
+                  DllEntry="WixQuietExec"
+                  Execute="deferred"
+                  Impersonate="no"
+                  Return="check" />
+
+    <InstallExecuteSequence>
+      <Custom Action="SetServiceFailureFlag"
+              After="InstallServices"
+              Condition="NOT REMOVE~=&quot;ALL&quot;" />
+      <Custom Action="RemoveDataFolder"
+              Before="InstallFinalize"
+              Condition="REMOVE~=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE AND KEEPDATA&lt;&gt;&quot;1&quot;" />
+    </InstallExecuteSequence>
 
     <StandardDirectory Id="ProgramFiles64Folder">
       <Directory Id="INSTALLFOLDER" Name="otak-kvm">
@@ -59,8 +117,11 @@
     <ComponentGroup Id="ServiceFiles" Directory="ServiceFolder">
       <Component Id="ServiceExe" Bitness="always64">
         <File Id="ServiceExeFile" Source="$(PayloadDir)\service\OtakKvm.Service.exe" KeyPath="yes">
-          <!-- Inbound for this program only: MWB TCP 15100/15101, QUIC UDP 15201, mDNS UDP 5353. -->
-          <fw:FirewallException Id="ServiceFirewall" Name="otak-kvm Service" Scope="any" />
+          <!-- Inbound for this program only: MWB TCP 15100/15101, QUIC UDP 15201, mDNS UDP 5353.
+               Domain and private networks only, never public ones (#33). Not limited to the
+               local subnet: IP mappings and SameSubnetOnly=false allow peers beyond it. -->
+          <fw:FirewallException Id="ServiceFirewallDomain" Name="otak-kvm Service (domain)" Scope="any" Profile="domain" />
+          <fw:FirewallException Id="ServiceFirewallPrivate" Name="otak-kvm Service (private)" Scope="any" Profile="private" />
         </File>
 
         <ServiceInstall Id="ServiceInstall"
@@ -111,6 +172,17 @@
                   Target="[AppFolder]otak-kvm.exe"
                   WorkingDirectory="AppFolder" />
         <RegistryValue Root="HKLM" Key="Software\otak-kvm" Name="StartMenuShortcut" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+
+      <!-- Every user's sign-in starts the tray, icon only (#39). AUTOSTART=0
+           leaves it out. -->
+      <Component Id="AppAutostart" Condition="AUTOSTART = &quot;1&quot;" Bitness="always64">
+        <RegistryValue Root="HKLM"
+                       Key="Software\Microsoft\Windows\CurrentVersion\Run"
+                       Name="otak-kvm"
+                       Type="string"
+                       Value="&quot;[AppFolder]otak-kvm.exe&quot; --autostart"
+                       KeyPath="yes" />
       </Component>
 
       <Files Include="$(PayloadDir)\app\**" />

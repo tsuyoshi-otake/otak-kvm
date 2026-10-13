@@ -265,20 +265,11 @@ public sealed class OtakKvmServiceClient : IAsyncDisposable
         CallAsync<MatrixSaveResult>("saveMatrix", new { layout }, ct);
 
     /// <summary>
-    /// Move the input to <paramref name="machineId"/> (0 = the Service's own
-    /// PC). Returns <see langword="true"/> when that machine has the input
-    /// afterwards and <see langword="false"/> when the switch was refused
-    /// (no live session to it). Fails with an error while the Service is
-    /// starting or when its input capture is off.
-    /// </summary>
-    public Task<bool> SwitchActiveMachineAsync(uint machineId, CancellationToken ct = default) =>
-        CallAsync<bool>("switchActiveMachine", new { machineId }, ct);
-
-    /// <summary>
     /// Ask the Service to push <paramref name="path"/> to the peer at
     /// <paramref name="host"/>:<paramref name="port"/> (default 15100) over
     /// the MWB clipboard subconnection with label <c>file:{name}</c>.
-    /// Receiver writes it under %USERPROFILE%\Downloads\otak-kvm\.
+    /// The receiver writes it into the Downloads\otak-kvm folder of the
+    /// user signed in there.
     /// </summary>
     public Task<bool> UploadFileAsync(
         string host, string path, int? port = null,

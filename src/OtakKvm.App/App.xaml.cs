@@ -4,7 +4,6 @@ using System.Windows.Media;
 using System.Windows.Threading;
 using H.NotifyIcon;
 using OtakKvm.App.ViewModels;
-using OtakKvm.Updater;
 
 namespace OtakKvm.App;
 
@@ -23,11 +22,6 @@ public partial class App : Application
     protected override void OnStartup(StartupEventArgs e)
     {
         base.OnStartup(e);
-
-        // Velopack bootstrap MUST run before any UI. On a plain
-        // `dotnet run` (not packed) it is a no-op that swallows its own
-        // exception — see OtakKvmUpdaterService.AppBootstrap.
-        OtakKvmUpdaterService.AppBootstrap();
 
         // Render in software. This is a mostly idle tray app with a static
         // settings window; hardware rendering loads the GPU's Direct3D
@@ -52,12 +46,18 @@ public partial class App : Application
 
         // A second launch (e.g. the shortcut clicked again while the app
         // sits in the tray) brings the running instance's window forward
-        // instead of adding a second tray icon.
+        // instead of adding a second tray icon. A second automatic start
+        // (the Run key while the user already started it) just exits.
         _showSignal = new EventWaitHandle(false, EventResetMode.AutoReset, ShowSignalName);
         _instanceMutex = new Mutex(initiallyOwned: true, InstanceMutexName, out var isFirstInstance);
+        var action = AppLaunch.Decide(e.Args, isFirstInstance);
         if (!isFirstInstance)
         {
-            _showSignal.Set();
+            if (action == LaunchAction.ShowRunningInstance)
+            {
+                _showSignal.Set();
+            }
+
             Shutdown();
             return;
         }
@@ -71,16 +71,17 @@ public partial class App : Application
 
         _tray = new TrayHost(this);
 
-        // Nothing starts this app automatically, so a launch is always the
-        // user asking for it: show the window rather than only a tray icon
-        // they may not notice.
-        ShowMainWindow();
+        // An installer closes the app through Restart Manager to replace its
+        // files; this brings it back, tray only, once the update is done.
+        AppLaunch.RegisterForRestartAfterUpdate();
 
-        _ = Task.Run(async () =>
+        // Started at sign-in (Run key) or after an update: the tray icon is
+        // enough. Started by the user: show the window rather than only a
+        // tray icon they may not notice.
+        if (action == LaunchAction.ShowWindow)
         {
-            var updater = new OtakKvmUpdaterService();
-            await updater.CheckAndApplyAsync().ConfigureAwait(false);
-        });
+            ShowMainWindow();
+        }
     }
 
     /// <summary>

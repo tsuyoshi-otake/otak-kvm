@@ -61,6 +61,7 @@ public class MatrixViewModelTests
             if (serverRunning)
             {
                 _server.Start();
+                TestPipe.WaitUntilListening(pipe);
             }
             else
             {

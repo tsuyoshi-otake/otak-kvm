@@ -10,8 +10,16 @@ The full rationale and architecture live in [`docs/DESIGN.md`](docs/DESIGN.md).
 Read that before making non-trivial design decisions — this file is the
 operational crib sheet, not the source of truth.
 
-Runtime: **.NET 10 (RC1)** pinned via `global.json`. `Directory.Packages.props`
-uses central package management, so add package versions there, not in csprojs.
+Runtime: **.NET 10 GA**, SDK `10.0.303` pinned via `global.json`
+(`rollForward: latestPatch`). `Directory.Packages.props` uses central package
+management, so add package versions there, not in csprojs. Every project
+commits a `packages.lock.json` (with a `win-x64` graph for the MSI publish):
+after a package change run `dotnet restore` and commit the changed lock files,
+or CI fails (a locked restore, then a check that no lock file is new or
+changed, because `--locked-mode` quietly writes a missing one). `build-msi.ps1`
+publishes in locked mode too.
+CI also fails on a known-vulnerable package (`build/audit-packages.ps1`).
+Adopt only versions published at least 3 days ago (Dependabot waits that long).
 
 ## Common commands
 
@@ -42,6 +50,12 @@ needs WiX v5 + Firewall/Util 5.0.2 extensions, output under
 ```bash
 pwsh -NoProfile -ExecutionPolicy Bypass -File build/installer/build-msi.ps1 -Version 0.1.2
 ```
+
+`-CertificateThumbprint` + `-TimestampUrl` sign the payload and the MSI
+(optional, both or neither). MSI properties: `AUTOSTART=0` (no Run entry
+for the tray; not remembered, so pass it again with every update) and
+`KEEPDATA=1` (uninstall keeps `%ProgramData%\otak-kvm`); details in
+`docs/DESIGN.md` §12.
 
 The service installs as a real Windows Service via
 `Microsoft.Extensions.Hosting.WindowsServices`; during development just run it
@@ -77,7 +91,11 @@ targeted, and remote-originated forwarding.
 integer derived via `SHA256(mac || hostname)[0..4]`. This collides with
 MWB's identifier scheme on purpose — otak-kvm peers must be indistinguishable
 from MWB peers inside an MWB machine pool. Do not widen it to 64-bit
-without an explicit design decision.
+without an explicit design decision. The service derives its own id once
+(first adapter that is up + host name) and keeps it in
+`%ProgramData%\otak-kvm\machine-id.json` (`SelfIdStore`, 9009, #23); it is
+derived again only for a different host name or an unreadable file, so a
+VPN or Hyper-V adapter added later does not change it.
 
 ### Process topology
 
@@ -85,8 +103,10 @@ without an explicit design decision.
   - installed Windows Service (`LocalSystem`, session 0): only
     `SessionAgent/SessionAgentLauncher`. Session 0 hooks see no user input
     and `SendInput` reaches no user desktop, so it starts a copy of itself
-    as SYSTEM in the console session (`WtsSessionAgentHost`: duplicated
-    token + `TokenSessionId` + `CreateProcessAsUser` on `winsta0\default`,
+    as SYSTEM in the console session (`WtsSessionAgentHost`: a copy of
+    its token that keeps only SeChangeNotify / SeTcb / SeImpersonate
+    (`AgentToken`, #35; the agent logs what it holds as 9008) +
+    `TokenSessionId` + `CreateProcessAsUser` on `winsta0\default`,
     MWB's design), restarts it with backoff (also after 3 missed
     `getAgentHealth` liveness checks, one every 10 s), moves it on a
     console session change, and writes its phase to
@@ -121,6 +141,12 @@ control commands; input events never cross the pipe.
 15100 is privileged-looking on some Windows hosts (`WSAEACCES 10013`
 bind error); dev builds move clipboard to 15198 to avoid the collision.
 
+The MSI's firewall exception (Service exe only) and `install-service.ps1`
+cover the domain and private profiles, never public (#33): a machine on a
+network Windows calls public gets no inbound connections. Both MWB
+listeners admit connections through `Server/InboundThrottle.cs` before
+any key derivation.
+
 `appsettings.Development.json` is local-only (git-ignored, excluded from the
 MSI) because it may hold a security code; copy
 `docs/appsettings.Development.example.json` to start one. Settings set by
@@ -135,7 +161,7 @@ show up as "locked" in the App (`ServiceConfiguration`).
 | `OtakKvm.Transport.Native` | QUIC via `System.Net.Quic`, mDNS via `Makaretu.Dns.Multicast`. |
 | `OtakKvm.Transport.Legacy` | MWB binary protocol. `DATA` struct uses `[StructLayout(LayoutKind.Explicit, Size=…)]` because the byte layout must match 2008-era MWB — do not refactor into "cleaner" records without confirming byte-compatibility. |
 | `OtakKvm.Bridge` | Pumps `InputEvent`s between `IPeer`s. Only place allowed to see both `Transport.Native` and `Transport.Legacy`. |
-| `OtakKvm.Input`, `OtakKvm.Clipboard`, `OtakKvm.Ipc`, `OtakKvm.Service`, `OtakKvm.App` | All target `net10.0-windows10.0.19041.0`. The `-windows10.0.19041.0` suffix is required; a bare `net10.0-windows` TFM combined with `SupportedOSPlatformVersion=10.0.19041.0` fails the SDK check. |
+| `OtakKvm.Input`, `OtakKvm.Ipc`, `OtakKvm.Service`, `OtakKvm.App` | All target `net10.0-windows10.0.19041.0`. The `-windows10.0.19041.0` suffix is required; a bare `net10.0-windows` TFM combined with `SupportedOSPlatformVersion=10.0.19041.0` fails the SDK check. |
 
 ### UI
 
@@ -172,15 +198,29 @@ state icons, hotkeys reference) landed on top of M8. Before writing a
 something already exists:
 
 - Cursor handoff / edge cross: `OtakKvm.Input/State/EdgeDetector.cs`,
-  `Switching/MachineSwitcher.cs`, `State/CursorOwnership.cs`
+  `State/MonitorLayout.cs` (per-monitor edges and the park point, #37),
+  `Switching/MachineSwitcher.cs` (also refuses an edge push during a
+  drag), `State/CursorOwnership.cs`; `OtakKvm.Service/app.manifest`
+  makes the agent PerMonitorV2 DPI aware, and 3055 logs what it got;
+  `Switching/CursorCloak.cs` hides the local cursor while another machine
+  has the input (a window under the cursor; `ShowCursor` cannot, #21)
 - Hotkeys: `OtakKvm.Input/Hotkeys/HotkeyProcessor.cs` (11 hardcoded
   combos; `HotkeysView` is currently read-only reference)
 - MWB clipboard / file transfer: `OtakKvm.Transport.Legacy/Clipboard/`
-  (header + handshake + channel client/server). Receiver writes
-  `file:*` labels under `%USERPROFILE%\Downloads\otak-kvm\`.
+  (header + handshake + channel client/server). The 15100 server's
+  limits (100 MB, setup / idle / whole-transfer deadlines, 4 at once)
+  are `LegacyClipboardLimits`; `OtakKvm.Service/ReceivedTransferHandler.cs`
+  saves `file:*` labels through `ReceivedFileStore` (safe name, never
+  overwrites) into the signed-in user's `Downloads\otak-kvm\`; the
+  installed agent (SYSTEM) writes it as that user through
+  `ReceivedFilesLocation.cs` (`WTSQueryUserToken` + impersonation).
 - Profiles / matrix persistence: `OtakKvm.Service/{ProfileStore,MatrixStore}.cs`
 - Subnet gate: `OtakKvm.Transport.Native/Validation/SubnetValidator.cs`
-  (wired into both QUIC and Legacy inbound accept paths)
+  (wired into the QUIC, Legacy control and 15100 clipboard accept paths):
+  each Up interface address's `PrefixLength` (IPv4 and IPv6), mapped
+  IPv4 compared as IPv4, link-local only on the interface whose scope id
+  it arrived with; the NIC list (`LocalAddressSnapshot`) is cached until
+  `NetworkChange` reports a change
 
 Style knobs: `Directory.Build.props` sets `TreatWarningsAsErrors=true` but
 relaxes style analyzers (`EnforceCodeStyleInBuild=false`). If you tighten
@@ -206,6 +246,15 @@ answering, which aborts the joiner's read. `NativeQuicServer` now waits
 for the joiner to close first, and
 `PairingResponse_StaysReadable_WhenTheJoinerReadsLate` pins that down. A
 new failure in any other test is worth investigating before rerunning.
+
+`Reconnector_FindsTheInviterAgain_AfterItRestarts` was a real bug too: a
+disposed server left the sessions nobody had read from `AcceptedPeers`
+open, so the joiner stayed connected to a server that was gone. Both
+servers now close them (`DisposeAsync_ClosesAnAcceptedPeerNobodyRead`).
+CI runs on two cores; to reproduce a CI-only failure, run the tests from
+cmd under `start "" /affinity 3 /wait /b dotnet test --no-build …` (with
+`MSBUILDDISABLENODEREUSE=1`) and loop the failing test, rather than
+rerunning on all cores.
 
 ## Tray icon gotcha
 

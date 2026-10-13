@@ -130,7 +130,8 @@ public interface ILinkStatusSink
 /// </summary>
 /// <remarks>
 /// Thread-safe. Times come from the injected <see cref="TimeProvider"/>
-/// (wall clock, since they are shown to people). Records live as long as
+/// (wall clock, since they are shown to people). A record lives until its
+/// dialler is removed (<see cref="Unregister"/>), at the latest as long as
 /// the registry; it is built per service run, like the diallers.
 /// </remarks>
 public sealed class ConnectionStatusRegistry
@@ -201,6 +202,28 @@ public sealed class ConnectionStatusRegistry
         return record;
     }
 
+    /// <summary>
+    /// Remove the link <paramref name="sink"/> reports for (its dialler was
+    /// stopped, e.g. the peer was unpaired). Later writes through the sink
+    /// change nothing. Returns false when it was not registered here.
+    /// </summary>
+    public bool Unregister(ILinkStatusSink sink)
+    {
+        ArgumentNullException.ThrowIfNull(sink);
+        bool removed;
+        lock (_gate)
+        {
+            removed = sink is LinkRecord record && _links.Remove(record);
+        }
+
+        if (removed)
+        {
+            RaiseChanged();
+        }
+
+        return removed;
+    }
+
     /// <summary>Record that listener <paramref name="name"/> is listening on <paramref name="endpoint"/>.</summary>
     public void ListenerStarted(string name, string endpoint) =>
         SetListener(new ListenerStatus(name, endpoint, true, null, null));
@@ -237,6 +260,12 @@ public sealed class ConnectionStatusRegistry
         bool changed;
         lock (_gate)
         {
+            if (!_links.Contains(record))
+            {
+                // Unregistered: nobody reads it any more.
+                return;
+            }
+
             var before = record.Status;
             var after = next(before, _time.GetUtcNow());
             record.Status = after;

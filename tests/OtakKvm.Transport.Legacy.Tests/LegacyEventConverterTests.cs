@@ -287,14 +287,12 @@ public class LegacyEventConverterTests
     }
 
     [Fact]
-    public void TimestampConversion_ReverseRoundTrips()
+    public void TimestampToMwbTicks_IsMillisecondsSinceYearOne()
     {
-        long[] samples = [1_700_000_000_000_000_000L, 0, 1_000_000_000L];
-        foreach (var unixNs in samples)
-        {
-            var mwb = LegacyEventConverter.TimestampToMwbTicks(unixNs);
-            var back = LegacyEventConverter.MwbTicksToUnixNs(mwb);
-            back.ShouldBe(unixNs - (unixNs % 1_000_000L)); // ms precision only
-        }
+        // MWB stamps DateTime.Now.Ticks / 10,000; the sub-ms part is dropped.
+        LegacyEventConverter.TimestampToMwbTicks(0).ShouldBe(62_135_596_800_000L);
+        LegacyEventConverter.TimestampToMwbTicks(1_999_999L).ShouldBe(62_135_596_800_001L);
+        LegacyEventConverter.TimestampToMwbTicks(1_700_000_000_000_000_000L)
+            .ShouldBe(new DateTime(2023, 11, 14, 22, 13, 20, DateTimeKind.Utc).Ticks / 10_000);
     }
 }

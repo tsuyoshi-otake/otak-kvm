@@ -13,9 +13,11 @@ public readonly record struct MachineId(uint Value)
     public static readonly MachineId None = new(0);
 
     /// <summary>
-    /// Derive a stable id from the primary physical MAC address and host name.
-    /// Matches the spirit of MWB's id derivation so a given machine keeps the
-    /// same id across otak-kvm and MWB builds.
+    /// Derive an id from a MAC address and host name: the first four bytes
+    /// of <c>SHA256(mac || UTF-8 host name)</c>. Matches the spirit of MWB's
+    /// id derivation. The result changes with the MAC, so a caller that
+    /// needs one id per machine derives it once and keeps it (the service's
+    /// SelfIdStore, #23).
     /// </summary>
     public static MachineId FromMachine(string hostName, PhysicalAddress mac)
     {
@@ -29,13 +31,6 @@ public readonly record struct MachineId(uint Value)
         Span<byte> hash = stackalloc byte[32];
         SHA256.HashData(buffer[..(macBytes.Length + nameBytes)], hash);
         return new MachineId(BitConverter.ToUInt32(hash));
-    }
-
-    public static MachineId NewRandom()
-    {
-        Span<byte> bytes = stackalloc byte[4];
-        RandomNumberGenerator.Fill(bytes);
-        return new MachineId(BitConverter.ToUInt32(bytes));
     }
 
     public override string ToString() => $"0x{Value:X8}";

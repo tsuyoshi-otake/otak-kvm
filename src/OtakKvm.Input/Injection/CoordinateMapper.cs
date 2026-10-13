@@ -38,18 +38,6 @@ public static class CoordinateMapper
         return (nx, ny);
     }
 
-    /// <summary>
-    /// Map a normalized 0–65535 coordinate back into the local virtual
-    /// desktop's pixel space. Out-of-bounds inputs are clamped.
-    /// </summary>
-    public static (int PixelX, int PixelY) NormalizedToPixel(
-        int normX, int normY, ScreenConfiguration screen)
-    {
-        var px = DenormalizeAxis(normX, screen.VirtualLeft, screen.VirtualWidth);
-        var py = DenormalizeAxis(normY, screen.VirtualTop, screen.VirtualHeight);
-        return (px, py);
-    }
-
     private static int NormalizeAxis(int pixel, int virtualOrigin, int virtualExtent)
     {
         if (virtualExtent <= 0)
@@ -62,17 +50,5 @@ public static class CoordinateMapper
         // Round-half-up: (x * 65535 + extent/2) / extent.
         var scaled = ((long)clamped * NormalizedMax + virtualExtent / 2) / virtualExtent;
         return (int)Math.Clamp(scaled, 0, NormalizedMax);
-    }
-
-    private static int DenormalizeAxis(int normalized, int virtualOrigin, int virtualExtent)
-    {
-        if (virtualExtent <= 0)
-        {
-            return virtualOrigin;
-        }
-
-        var clamped = Math.Clamp(normalized, 0, NormalizedMax);
-        var scaled = ((long)clamped * virtualExtent + NormalizedMax / 2) / NormalizedMax;
-        return virtualOrigin + (int)scaled;
     }
 }

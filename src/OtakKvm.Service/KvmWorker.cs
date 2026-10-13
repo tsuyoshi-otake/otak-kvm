@@ -1,7 +1,6 @@
 #pragma warning disable CA2252   // System.Net.Quic preview APIs
 
 using System.Net;
-using System.Net.NetworkInformation;
 using System.Security.Cryptography.X509Certificates;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
@@ -20,6 +19,7 @@ using OtakKvm.Transport.Native.Crypto;
 using OtakKvm.Transport.Native.Discovery;
 using OtakKvm.Transport.Native.Pairing;
 using OtakKvm.Transport.Native.Quic;
+using OtakKvm.Transport.Native.Session;
 
 namespace OtakKvm.Service;
 
@@ -54,7 +54,7 @@ internal sealed class KvmWorker(
         var opts = options.Value;
         var uptime = System.Diagnostics.Stopwatch.StartNew();
         var agentProcess = AgentProcess.Current();
-        router.SelfId = ResolveSelfId();
+        router.SelfId = SelfIdStore.Resolve(logger);
         var selfName = !string.IsNullOrWhiteSpace(opts.SelfNameOverride)
             ? opts.SelfNameOverride
             : Environment.MachineName;
@@ -81,12 +81,22 @@ internal sealed class KvmWorker(
         var pinnedPeers = new PeerCertificateStore();
         try
         {
-            await pinnedPeers.LoadAsync(stoppingToken).ConfigureAwait(false);
-            logger.LogInformation("Loaded {Count} paired peers from {Path}",
-                pinnedPeers.Snapshot().Count, pinnedPeers.FilePath);
+            var movedAside = await pinnedPeers.LoadAsync(stoppingToken).ConfigureAwait(false);
+            if (movedAside is not null)
+            {
+                logger.LogWarning(
+                    "Paired peers file {Path} is not valid JSON; moved it to {MovedTo} and starting with no paired peers",
+                    pinnedPeers.FilePath, movedAside);
+            }
+            else
+            {
+                logger.LogInformation("Loaded {Count} paired peers from {Path}",
+                    pinnedPeers.Snapshot().Count, pinnedPeers.FilePath);
+            }
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
+            // The file stays; the first save keeps it as peers.json.bak.
             logger.LogWarning(ex, "Could not load paired peers from {Path}", pinnedPeers.FilePath);
         }
 
@@ -102,7 +112,8 @@ internal sealed class KvmWorker(
         var nativeEndpoint = new IPEndPoint(IPAddress.IPv6Any, opts.NativeListenPort);
         try
         {
-            nativeCert = SelfSignedCertificate.Generate();
+            // The persisted key keeps the pin peers hold across restarts (#29).
+            nativeCert = NativeIdentity.LoadOrCreate();
             nativeServer = new NativeQuicServer(
                 nativeCert, router.SelfId, selfName,
                 nativeEndpoint,
@@ -130,6 +141,50 @@ internal sealed class KvmWorker(
             nativeCert = null;
             nativeServer = null;
         }
+
+        // Keeps every inviter this host joined connected (#29); the peers
+        // that joined this host dial in instead.
+        NativeReconnectorSet? nativeReconnectors = null;
+        if (nativeCert is not null)
+        {
+            var dialCert = nativeCert;
+            nativeReconnectors = new NativeReconnectorSet(
+                async (pin, endpoint, ct) => await NativeQuicClient.ConnectAsync(
+                    endpoint, dialCert, router.SelfId, selfName, logger, ct,
+                    pinnedPeers: pinnedPeers,
+                    expectedFingerprint: pin.FingerprintHex).ConfigureAwait(false),
+                (peer, _) =>
+                {
+                    // Owned by the reconnector, which disposes it after the
+                    // drop; a session the bridge rejects throws back to it.
+                    attachment.AttachOutbound(peer);
+                    return Task.CompletedTask;
+                },
+                logger,
+                registry: connectionStatus);
+        }
+
+        // After a pairing or an unpairing, and at start.
+        async Task SyncNativeReconnectorsAsync(CancellationToken ct)
+        {
+            if (nativeReconnectors is null)
+            {
+                return;
+            }
+
+            try
+            {
+                await nativeReconnectors.SyncAsync(pinnedPeers.Snapshot(), ct).ConfigureAwait(false);
+                logger.LogInformation(
+                    "Native reconnectors running for {Count} paired peer(s)", nativeReconnectors.Fingerprints.Count);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                logger.LogWarning(ex, "Could not update the native reconnectors from the paired peers");
+            }
+        }
+
+        await SyncNativeReconnectorsAsync(stoppingToken).ConfigureAwait(false);
 
         LegacyTcpServer? legacyServer = null;
 
@@ -176,6 +231,7 @@ internal sealed class KvmWorker(
         }
 
         OtakKvm.Transport.Legacy.Clipboard.LegacyClipboardChannelServer? clipboardServer = null;
+        Task? clipboardRun = null;
         if (sharedCodeUsable)
         {
             var clipboardEndpoint = new IPEndPoint(IPAddress.IPv6Any, opts.LegacyClipboardPort);
@@ -184,9 +240,9 @@ internal sealed class KvmWorker(
                 var clipCtx = new OtakKvm.Transport.Legacy.Clipboard.LegacyPeerLite(
                     router.SelfId, selfName, opts.LegacySecurityCode!, opts.LegacyCompat);
                 clipboardServer = new OtakKvm.Transport.Legacy.Clipboard.LegacyClipboardChannelServer(
-                    clipCtx, clipboardEndpoint, logger);
+                    clipCtx, clipboardEndpoint, logger, inboundValidator);
                 clipboardServer.Start();
-                _ = RunClipboardAcceptLoopAsync(clipboardServer, stoppingToken);
+                clipboardRun = RunClipboardServerAsync(clipboardServer, stoppingToken);
                 logger.LogInformation(
                     "Legacy clipboard/file listener up on {Endpoint}",
                     clipboardServer.LocalEndPoint);
@@ -203,8 +259,12 @@ internal sealed class KvmWorker(
         MdnsAdvertiser? mdns = null;
         if (opts.AdvertiseMdns && nativeServer is not null)
         {
+            // A failure to advertise only costs discovery (#30).
             mdns = new MdnsAdvertiser(logger);
-            mdns.Start(router.SelfId, selfName, (ushort)opts.NativeListenPort);
+            if (!mdns.Start(router.SelfId, selfName, (ushort)opts.NativeListenPort))
+            {
+                mdns = null;
+            }
         }
 
         // ---- IPC ----
@@ -273,21 +333,31 @@ internal sealed class KvmWorker(
                     "native transport is not initialized");
             }
 
-            var host = p.Value.GetProperty("host").GetString() ?? string.Empty;
-            var port = p.Value.GetProperty("port").GetInt32();
-            var pin = p.Value.GetProperty("pin").GetString() ?? string.Empty;
-            var displayName = p.Value.GetProperty("displayName").GetString()
-                ?? selfName;
+            JoinRequest request;
+            try
+            {
+                request = IpcPayloadReader.ReadJoinRequest(p.Value, selfName);
+            }
+            catch (ArgumentException ex)
+            {
+                // A bad host or port is the caller's mistake, not a failed pairing (#30).
+                return new JoinResult(false, null, null, ex.Message);
+            }
 
             try
             {
                 var outcome = await NativeQuicClient.PairAsync(
-                    new IPEndPoint(IPAddress.Parse(host), port),
+                    request.Remote,
                     localNativeCert,
-                    router.SelfId, displayName,
-                    pin,
+                    router.SelfId, request.DisplayName,
+                    request.Pin,
                     localPinnedPeers,
                     innerCt).ConfigureAwait(false);
+                if (outcome.Paired)
+                {
+                    await SyncNativeReconnectorsAsync(stoppingToken).ConfigureAwait(false);
+                }
+
                 return new JoinResult(
                     outcome.Paired, outcome.RemoteName,
                     outcome.RemoteFingerprintHex, outcome.Reason);
@@ -304,6 +374,7 @@ internal sealed class KvmWorker(
             if (removed)
             {
                 await localPinnedPeers.SaveAsync(innerCt).ConfigureAwait(false);
+                await SyncNativeReconnectorsAsync(stoppingToken).ConfigureAwait(false);
             }
 
             return removed;
@@ -515,7 +586,8 @@ internal sealed class KvmWorker(
                 r.NotifyNetworkResume();
             }
 
-            return reconnectors.Count;
+            nativeReconnectors?.WakeAll();
+            return reconnectors.Count + (nativeReconnectors?.Fingerprints.Count ?? 0);
         }
 
         void OnPowerModeChanged(object? _, Microsoft.Win32.PowerModeChangedEventArgs args) =>
@@ -535,6 +607,11 @@ internal sealed class KvmWorker(
         var ownership = new OtakKvm.Input.State.CursorOwnership(router.SelfId);
         var easyMouse = new OtakKvm.Input.State.EasyMouseState(
             engine.Modifiers, opts.EasyMouseMode);
+        // A window of its own thread hides the cursor: ShowCursor only acts
+        // on a thread whose window is under the cursor (#21).
+        using var cursorCloak = opts.HideCursorWhenRemote
+            ? OtakKvm.Input.Switching.CursorCloak.TryStart(logger)
+            : null;
         var switcher = new OtakKvm.Input.Switching.MachineSwitcher(
             ownership,
             () => matrixStore.Current,
@@ -543,7 +620,10 @@ internal sealed class KvmWorker(
             parkLocalCursor: pos => OtakKvm.Input.Switching.CursorParker.SetCursorPosPx(pos.x, pos.y),
             logger: logger,
             easyMouse: easyMouse,
-            isReachable: router.HasPeer);
+            isReachable: router.HasPeer,
+            // No switch during a drag (#37).
+            isButtonHeld: engine.IsMouseButtonHeldOn,
+            setCursorHidden: cursorCloak is { } cloak ? cloak.SetHidden : null);
         switcher.HideCursorWhenRemote = opts.HideCursorWhenRemote;
         engine.AttachSwitcher(switcher);
         engine.AttachOwnership(ownership);
@@ -609,6 +689,7 @@ internal sealed class KvmWorker(
                     break;
                 case OtakKvm.Input.Hotkeys.HotkeyAction.ReconnectAll:
                     foreach (var r in reconnectors) r.NotifyNetworkResume();
+                    nativeReconnectors?.WakeAll();
                     logger.LogInformation("Reconnect-all requested via hotkey");
                     break;
                 case OtakKvm.Input.Hotkeys.HotkeyAction.SendCad:
@@ -714,6 +795,11 @@ internal sealed class KvmWorker(
             await r.DisposeAsync().ConfigureAwait(false);
         }
 
+        if (nativeReconnectors is not null)
+        {
+            await nativeReconnectors.DisposeAsync().ConfigureAwait(false);
+        }
+
         mdns?.Dispose();
         if (legacyServer is not null)
         {
@@ -723,6 +809,12 @@ internal sealed class KvmWorker(
         if (clipboardServer is not null)
         {
             await clipboardServer.DisposeAsync().ConfigureAwait(false);
+        }
+
+        if (clipboardRun is not null)
+        {
+            // Returns once the transfers in progress have seen the stop.
+            await clipboardRun.ConfigureAwait(false);
         }
 
         if (nativeServer is not null)
@@ -744,54 +836,18 @@ internal sealed class KvmWorker(
         nativeCert?.Dispose();
     }
 
-    private async Task RunClipboardAcceptLoopAsync(
+    private async Task RunClipboardServerAsync(
         OtakKvm.Transport.Legacy.Clipboard.LegacyClipboardChannelServer server,
         CancellationToken ct)
     {
-        var downloadsDir = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
-            "Downloads", "otak-kvm");
-
-        while (!ct.IsCancellationRequested)
+        var handler = new ReceivedTransferHandler(logger, IReceivedFilesLocation.ForThisProcess());
+        try
         {
-            try
-            {
-                var transfer = await server.AcceptOneAsync(ct).ConfigureAwait(false);
-                var label = transfer.Header.Label ?? string.Empty;
-
-                if (label.StartsWith("file:", StringComparison.Ordinal))
-                {
-                    var fileName = Path.GetFileName(label.Substring(5));
-                    if (string.IsNullOrWhiteSpace(fileName))
-                    {
-                        logger.LogWarning(
-                            "Clipboard file transfer from {Peer} had empty name; dropped",
-                            transfer.PeerName);
-                        continue;
-                    }
-
-                    Directory.CreateDirectory(downloadsDir);
-                    var path = Path.Combine(downloadsDir, fileName);
-                    await File.WriteAllBytesAsync(path, transfer.Payload, ct).ConfigureAwait(false);
-                    logger.LogInformation(
-                        "Received file from {Peer}: {Path} ({Bytes} bytes)",
-                        transfer.PeerName, path, transfer.Payload.Length);
-                }
-                else
-                {
-                    logger.LogInformation(
-                        "Received clipboard from {Peer}: label='{Label}' {Bytes} bytes (system-clipboard wiring pending)",
-                        transfer.PeerName, label, transfer.Payload.Length);
-                }
-            }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested)
-            {
-                return;
-            }
-            catch (Exception ex)
-            {
-                logger.LogWarning(ex, "Clipboard accept loop: one transfer failed");
-            }
+            await server.RunAsync(handler.HandleAsync, ct).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            logger.LogError(ex, "The legacy clipboard listener stopped");
         }
     }
 
@@ -852,13 +908,4 @@ internal sealed class KvmWorker(
     {
         MaxSilence = opts.LegacyMaxSilenceSeconds > 0 ? TimeSpan.FromSeconds(opts.LegacyMaxSilenceSeconds) : null,
     };
-
-    private static MachineId ResolveSelfId()
-    {
-        var mac = NetworkInterface.GetAllNetworkInterfaces()
-            .Where(n => n.OperationalStatus == OperationalStatus.Up)
-            .Select(n => n.GetPhysicalAddress())
-            .FirstOrDefault() ?? PhysicalAddress.None;
-        return MachineId.FromMachine(Environment.MachineName, mac);
-    }
 }

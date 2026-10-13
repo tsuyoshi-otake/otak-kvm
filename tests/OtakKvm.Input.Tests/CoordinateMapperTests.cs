@@ -33,19 +33,6 @@ public class CoordinateMapperTests
     }
 
     [Fact]
-    public void NormalizedToPixel_IsInverseOfPixelToNormalized()
-    {
-        var screen = new ScreenConfiguration(0, 0, 1920, 1080);
-        for (var i = 0; i <= 10; i++)
-        {
-            var (nx, ny) = CoordinateMapper.PixelToNormalized(i * 192, i * 108, screen);
-            var (px, py) = CoordinateMapper.NormalizedToPixel(nx, ny, screen);
-            px.ShouldBeInRange(i * 192 - 1, i * 192 + 1);
-            py.ShouldBeInRange(i * 108 - 1, i * 108 + 1);
-        }
-    }
-
-    [Fact]
     public void PixelToNormalized_OutOfBounds_IsClamped()
     {
         var screen = new ScreenConfiguration(0, 0, 1920, 1080);
@@ -60,6 +47,5 @@ public class CoordinateMapperTests
         // the mapper must not divide by zero.
         var screen = new ScreenConfiguration(0, 0, 0, 0);
         CoordinateMapper.PixelToNormalized(100, 100, screen).ShouldBe((0, 0));
-        CoordinateMapper.NormalizedToPixel(32000, 32000, screen).ShouldBe((0, 0));
     }
 }

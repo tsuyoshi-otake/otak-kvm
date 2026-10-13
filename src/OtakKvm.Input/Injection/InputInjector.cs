@@ -46,13 +46,6 @@ public sealed class InputInjector
     public long TotalFailures => _failures.TotalFailures;
 
     /// <summary>
-    /// Optional screen configuration cache. If <see langword="null"/>,
-    /// every injection samples <see cref="ScreenConfiguration.Snapshot"/>
-    /// — correct but cheap (a few GetSystemMetrics calls).
-    /// </summary>
-    public ScreenConfiguration? ScreenOverride { get; set; }
-
-    /// <summary>
     /// Translate the <paramref name="evt"/> into one or more
     /// <c>SendInput</c> calls. Events that don't map onto local input
     /// (peer lifecycle, matrix updates, clipboard) are ignored. Returns

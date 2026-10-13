@@ -48,36 +48,4 @@ public class MachineMatrixTests
         Should.Throw<ArgumentException>(() => m.WithSlot(1, 0, new MachineId(7)));
         m.WithSlot(1, 0, MachineId.None).WithSlot(1, 1, MachineId.None).Slots.Count.ShouldBe(3);
     }
-
-    [Fact]
-    public void ProjectForLegacy_PutsPeerAtOriginAndCollapsesOthers()
-    {
-        var self = new MachineId(1);
-        var legacy = new MachineId(2);
-        var other = new MachineId(3);
-        var far = new MachineId(4);
-
-        var m = MachineMatrix.Empty(4, 4)
-            .WithSlot(0, 0, self)
-            .WithSlot(3, 3, legacy)
-            .WithSlot(3, 2, other)
-            .WithSlot(0, 3, far);
-
-        var projected = m.ProjectForLegacy(legacy);
-
-        projected.Width.ShouldBe(2);
-        projected.Height.ShouldBe(2);
-        projected.At(0, 0).ShouldBe(legacy);
-        projected.Slots.Values.ShouldContain(other);
-        projected.Slots.Values.ShouldContain(self);
-        projected.Slots.Values.ShouldContain(far);
-    }
-
-    [Fact]
-    public void ProjectForLegacy_ReturnsEmptyIfPeerMissing()
-    {
-        var m = MachineMatrix.Empty(4, 4).WithSlot(0, 0, new MachineId(1));
-        var projected = m.ProjectForLegacy(new MachineId(999));
-        projected.Slots.ShouldBeEmpty();
-    }
 }

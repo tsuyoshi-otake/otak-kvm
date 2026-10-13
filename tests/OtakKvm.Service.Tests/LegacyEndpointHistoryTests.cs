@@ -1,5 +1,4 @@
 using System.Net;
-using System.Net.Sockets;
 using Microsoft.Extensions.Logging;
 using OtakKvm.Core;
 using OtakKvm.Core.Diagnostics;
@@ -168,9 +167,10 @@ public sealed class LegacyEndpointHistoryTests : IDisposable
             new IPEndPoint(IPAddress.Loopback, 0));
         server.Start();
         var livePort = server.LocalEndPoint.Port;
+        using var dead = new DeadPort();
         IReadOnlyList<LegacyConnectionCandidate> candidates =
         [
-            new(DeadPort(), MwbCompat.Garage),
+            new(dead.Port, MwbCompat.Garage),
             new(livePort, MwbCompat.Garage),
         ];
 
@@ -205,14 +205,5 @@ public sealed class LegacyEndpointHistoryTests : IDisposable
         reconnector.Start();
         await connected.Task.WaitAsync(TimeSpan.FromSeconds(60));
         return log;
-    }
-
-    private static int DeadPort()
-    {
-        using var probe = new TcpListener(IPAddress.Loopback, 0);
-        probe.Start();
-        var port = ((IPEndPoint)probe.LocalEndpoint).Port;
-        probe.Stop();
-        return port;
     }
 }

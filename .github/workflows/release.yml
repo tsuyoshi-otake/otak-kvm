@@ -7,7 +7,9 @@ name: Release
 # only build the MSI so a broken release is caught before tagging (#39).
 #
 # Tool and action versions are pinned: WiX 5.0.2 with its 5.0.2 extensions
-# (7.x side by side breaks v5), actions by commit SHA.
+# (7.x side by side breaks v5), actions by commit SHA (the same ones as
+# ci.yml; Dependabot proposes updates, #40). The payload is published from
+# the committed packages.lock.json files only (build-msi.ps1, #40).
 
 on:
   push:
@@ -27,13 +29,14 @@ jobs:
   msi:
     name: Build MSI (windows-latest)
     runs-on: windows-latest
+    timeout-minutes: 30
     steps:
-      # actions/checkout v4.4.0
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      # actions/checkout v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
 
-      # actions/setup-dotnet v4.3.1
+      # actions/setup-dotnet v6.0.0
       - name: Setup .NET (global.json)
-        uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9
+        uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68
         with:
           global-json-file: global.json
 

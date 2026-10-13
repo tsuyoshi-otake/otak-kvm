@@ -54,9 +54,24 @@ public static class FriendlyError
             return "ペアリングできませんでした（理由は不明です）。";
         }
 
-        if (reason.Contains("PIN is unknown or expired", StringComparison.OrdinalIgnoreCase))
+        if (reason.Contains("invitation code did not match", StringComparison.OrdinalIgnoreCase))
         {
-            return "PIN が違うか、有効期限が切れています。相手の PC に表示されている PIN を確認してください。";
+            return "PIN が一致しませんでした。相手の PC に表示されている PIN を確認してください。PIN が正しい場合は、通信が中継されている可能性があります。";
+        }
+
+        if (reason.Contains("no pairing invitation is open", StringComparison.OrdinalIgnoreCase))
+        {
+            return "相手の PC で有効な PIN がありません（有効期限切れか、使用済み）。相手の PC で「PIN を発行」を押し直してください。";
+        }
+
+        if (reason.Contains("too many pairing attempts", StringComparison.OrdinalIgnoreCase))
+        {
+            return "ペアリングの試行が多すぎたため、この PIN は無効になりました。相手の PC で「PIN を発行」を押し直してください。";
+        }
+
+        if (reason.Contains("invitation was closed before pairing finished", StringComparison.OrdinalIgnoreCase))
+        {
+            return "ペアリングの途中で PIN が無効になりました（発行し直されたか、期限切れ）。相手の PC で「PIN を発行」を押し直してください。";
         }
 
         if (reason.Contains("pairing is not enabled", StringComparison.OrdinalIgnoreCase))
@@ -80,9 +95,12 @@ public static class FriendlyError
             return "相手の PC に接続できませんでした。アドレス、ポート (UDP 15201)、相手側のファイアウォールを確認してください。";
         }
 
+        // The joiner accepts any certificate while pairing, so this is the
+        // inviter refusing ours at TLS: it has no invitation with attempts
+        // left (#28).
         if (reason.StartsWith("AuthenticationException", StringComparison.Ordinal))
         {
-            return "安全な接続を確立できませんでした（証明書の検証に失敗しました）。";
+            return "安全な接続を確立できませんでした（相手の PC が証明書を受け付けませんでした）。相手の PC に有効な PIN がない（有効期限切れ、使用済み、または試行回数の上限）可能性があります。相手の PC で「PIN を発行」を押し直してください。";
         }
 
         return $"ペアリングできませんでした: {StripExceptionPrefix(reason)}";

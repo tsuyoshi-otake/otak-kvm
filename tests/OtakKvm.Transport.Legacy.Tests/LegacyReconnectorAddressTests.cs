@@ -69,7 +69,8 @@ public class LegacyReconnectorAddressTests
     [Fact]
     public async Task OneLookupPerRound_HoweverManyCandidates()
     {
-        var deadPort = DeadPort();
+        using var dead = new DeadPort();
+        var deadPort = dead.Port;
         var lookups = 0;
         var log = new ListLogger();
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(60));
@@ -220,15 +221,6 @@ public class LegacyReconnectorAddressTests
         await cts.CancelAsync();
         listener.Stop();
         await Should.ThrowAsync<OperationCanceledException>(() => acceptLoop);
-    }
-
-    private static int DeadPort()
-    {
-        using var probe = new TcpListener(IPAddress.Loopback, 0);
-        probe.Start();
-        var port = ((IPEndPoint)probe.LocalEndpoint).Port;
-        probe.Stop();
-        return port;
     }
 
     private static async Task Until(Func<bool> condition, CancellationToken ct)

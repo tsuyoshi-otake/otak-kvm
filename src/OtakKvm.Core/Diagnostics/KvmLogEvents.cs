@@ -43,7 +43,12 @@ public static class KvmLogEvents
     /// <summary>Warning. The bridge rejected a new session (a live session with the same id is still attached), so it was closed instead of staying connected but unrouted. Kind, Direction, PeerId, Name, Outcome (Disposed: an inbound session was disposed | Redial: an outbound session went back to its reconnector, which closes it and dials again after its backoff), Error, Exception.</summary>
     public static readonly EventId PeerAttachFailed = new(1007, nameof(PeerAttachFailed));
 
-    /// <summary>Information (Trace for the quiet rounds of an outage: neither its first round nor the one after a wake). Reconnect round starting. Host, Attempt (1-based round number), Candidates.</summary>
+    // 1010, 1013-1019 and 1035 are logged by both reconnectors: LegacyReconnector
+    // (Host = the configured name) and NativeReconnector (#29; Host = the
+    // dialled endpoint, no Candidates / Address / Port / Compat, 1014 always
+    // Session). 1011 and 1012 are legacy only.
+
+    /// <summary>Information (Trace for the quiet rounds of an outage: neither its first round nor the one after a wake). Reconnect round starting. Host, Attempt (1-based round number), Candidates (legacy only).</summary>
     public static readonly EventId ReconnectAttemptStarted = new(1010, nameof(ReconnectAttemptStarted));
 
     /// <summary>Debug (Trace in the quiet rounds of an outage). Probing one candidate on one resolved address. Host, Address, Port, Compat.</summary>
@@ -52,7 +57,7 @@ public static class KvmLogEvents
     /// <summary>Debug (Trace in the quiet rounds of an outage). One candidate did not accept on one address. Host, Address, Port, Compat, Reason (Unreachable | Timeout | Refused | Handshake | Other); Exception only in the first round of an outage.</summary>
     public static readonly EventId ReconnectCandidateRejected = new(1012, nameof(ReconnectCandidateRejected));
 
-    /// <summary>Information. Connect succeeded. Host, Address, Port (the endpoint actually dialled), Attempt (1-based round it connected on; 1 = first try), PeerId, Name.</summary>
+    /// <summary>Information. Connect succeeded. Host, Address, Port (legacy only: the endpoint actually dialled), Attempt (1-based round it connected on; 1 = first try), PeerId, Name.</summary>
     public static readonly EventId ReconnectConnected = new(1013, nameof(ReconnectConnected));
 
     /// <summary>Information. A connected session dropped and the loop will redial. PeerId, DetectedBy (Session: the peer ended it, see its 1021 / 1022 Reason | SocketPoll: the socket was found closed before the read pump noticed).</summary>
@@ -76,7 +81,7 @@ public static class KvmLogEvents
     /// <summary>Debug. Peer state transition. PeerId, Kind, From, To.</summary>
     public static readonly EventId PeerStateChanged = new(1020, nameof(PeerStateChanged));
 
-    /// <summary>Information. A transport read pump ended because the remote closed the stream. PeerId, Kind, Pump (Read), Reason (StreamEnded). Debug for the legacy pumps that end after the session already ended for an earlier reason (Reason AfterSessionEnded) or when the owner disposed it first (Pump Session, Reason Disposed).</summary>
+    /// <summary>Information. A transport read pump ended because the remote closed the stream. PeerId, Kind, Pump (Read), Reason (StreamEnded). Debug for the legacy pumps that end after the session already ended for an earlier reason (Reason AfterSessionEnded) or when the owner disposed it first (Pump Session, Reason Disposed). Information with Pump Session, Reason PairingRemoved when the pairing that authenticated a native session is removed (#27).</summary>
     public static readonly EventId PumpEnded = new(1021, nameof(PumpEnded));
 
     /// <summary>Warning. A transport pump failed or gave up; for a legacy session this is the reason it ended. PeerId, Kind, Pump (Read | Write | KeepAlive | Liveness), Reason (Reset | Aborted | TcpTimeout | another SocketError name | WriteTimeout | IdleTimeout | InvalidPacketThreshold | Exception), SilenceMs / LimitMs / Steady for IdleTimeout, TimeoutMs for WriteTimeout, Exception when one was thrown.</summary>
@@ -97,10 +102,10 @@ public static class KvmLogEvents
     /// <summary>Warning. The remembered legacy endpoints (legacy-endpoints.json) could not be read or written, or had unusable entries; reconnects then probe every candidate. Path, Operation (read|written) or Count, Exception.</summary>
     public static readonly EventId ReconnectHistoryFailed = new(1027, nameof(ReconnectHistoryFailed));
 
-    /// <summary>Information (Warning when waking the reconnectors threw). A burst of network changes settled (1.5 s quiet, at most 5 s after its first change); the legacy reconnectors were woken unless no network is available. Changes, SpanMs (first to last change), Kinds (AddressChanged, Available, Unavailable), Available, Notified, Exception.</summary>
+    /// <summary>Information (Warning when waking the reconnectors threw). A burst of network changes settled (1.5 s quiet, at most 5 s after its first change); the legacy and native reconnectors were woken unless no network is available. Changes, SpanMs (first to last change), Kinds (AddressChanged, Available, Unavailable), Available, Notified, Exception.</summary>
     public static readonly EventId NetworkChanged = new(1028, nameof(NetworkChanged));
 
-    /// <summary>Information (Debug for StatusChange). The system suspended or resumed; a resume wakes the legacy reconnectors. Mode (Suspend|Resume|StatusChange), Notified.</summary>
+    /// <summary>Information (Debug for StatusChange). The system suspended or resumed; a resume wakes the legacy and native reconnectors. Mode (Suspend|Resume|StatusChange), Notified.</summary>
     public static readonly EventId PowerModeChanged = new(1029, nameof(PowerModeChanged));
 
     /// <summary>Warning (rate-limited per peer). Sending to a peer failed. PeerId, Type, Suppressed (failures since the last report), Exception.</summary>
@@ -112,14 +117,26 @@ public static class KvmLogEvents
     /// <summary>Warning. A peer's send queue is full (the connection is not keeping up): mouse moves merge into the last queued one until half the queue is written; keys and buttons are never dropped. Once per episode. PeerId, Kind, Capacity.</summary>
     public static readonly EventId SendQueueBackedUp = new(1032, nameof(SendQueueBackedUp));
 
-    /// <summary>Warning for SubnetPolicy and Error, Information otherwise. The legacy listener closed an inbound connection before it became a session. Endpoint, Reason (SubnetPolicy | DetectTimeout | UnknownScheme | ClosedDuringSetup | HandshakeTimeout | PeerClosed | NonceMismatch | TooManyInvalidPackets | Error), ElapsedMs, Exception (Error only).</summary>
+    /// <summary>Warning for SubnetPolicy and Error, Information otherwise. The legacy listener closed an inbound connection before it became a session. One line per source and 60 s. Endpoint, Reason (SubnetPolicy | SourceCoolingDown | SourceBusy | ServerBusy | DetectTimeout | UnknownScheme | ClosedDuringSetup | HandshakeTimeout | PeerClosed | NonceMismatch | TooManyInvalidPackets | Reflected | Error), ElapsedMs, NotLogged (that source's rejections left out since its previous line), Exception (Error only).</summary>
     public static readonly EventId InboundRejected = new(1033, nameof(InboundRejected));
 
     /// <summary>Information. The legacy listener finished the handshake with an inbound client; the session goes to the bridge next. Endpoint, PeerId, Name, Compat, ElapsedMs.</summary>
     public static readonly EventId InboundAccepted = new(1034, nameof(InboundAccepted));
 
-    /// <summary>Warning. A legacy reconnect outage is still going on; logged every 10 minutes of it while the quiet rounds log at Trace. Host, Attempt (failed rounds so far), DownForSeconds (since the outage's first failed round started), Reason (of the latest round), Error.</summary>
+    /// <summary>Warning. A reconnect outage (legacy or native) is still going on; logged every 10 minutes of it while the quiet rounds log at Trace. Host, Attempt (failed rounds so far), DownForSeconds (since the outage's first failed round started), Reason (of the latest round), Error.</summary>
     public static readonly EventId ReconnectStillFailing = new(1035, nameof(ReconnectStillFailing));
+
+    /// <summary>Warning for SubnetPolicy, NotPaired, IdentityMismatch and Error, Information otherwise. The native QUIC listener closed an inbound connection before it became a session. One line per Reason and 60 s. Endpoint (none when the handshake itself failed: HandshakeFailed, or an Error from the accept), Reason (SubnetPolicy | HandshakeFailed | NotPaired | IdentityMismatch | ServerBusy | HandshakeTimeout | ClosedDuringSetup | InvalidHello | Error), Error (HandshakeFailed: what failed), ElapsedMs (after the accept: the last four, and NotPaired / IdentityMismatch at the hello), NotLogged (rejections of that Reason left out since its previous line), Exception (Error only).</summary>
+    public static readonly EventId NativeInboundRejected = new(1036, nameof(NativeInboundRejected));
+
+    /// <summary>Warning, once per session. A native peer sent an event type this build does not know; it and later ones of any unknown type are skipped and the session goes on. PeerId, Kind, Type (at most 64 characters).</summary>
+    public static readonly EventId UnknownEventSkipped = new(1037, nameof(UnknownEventSkipped));
+
+    /// <summary>Information for Paired, Warning otherwise. A native pairing request on this host (the inviter) ended. Paired: Endpoint, Outcome, PeerId, Name (the joiner's, now pinned). Refused (one line per Reason and 60 s): Endpoint, Outcome, Reason (NotEnabled | NoCertificate | NoInvitation | AttemptsExhausted | InvalidShare | NotConfirmed | ConfirmationMismatch | InvitationEnded), AttemptsLeft (on the open invitation, 0 when none is open), NotLogged. Closed (once per invitation, when its last allowed attempt failed): Outcome, Attempts.</summary>
+    public static readonly EventId NativePairing = new(1038, nameof(NativePairing));
+
+    /// <summary>Information for WindowEnded, Warning otherwise. What a legacy session wrote and read in the first second after this PC switched to that peer (#6): packet types, wire sizes, destination kinds and timing, never coordinates, key codes or clipboard content. One line per trace; a switch during a running trace is counted in it. PeerId, Kind, Direction (Inbound|Outbound), Outcome (WindowEnded, or the reason the session ended: the 1021/1022 Reason), ElapsedMs (switch to outcome), Switches, SentPackets, SentBytes, ReceivedPackets, ReceivedBytes, Packets (the first 16 as "+ms Out|In Type[:mouse kind] sizeB Peer|Self|All|None|Other", then "and N more"), Counts (packets per direction and type).</summary>
+    public static readonly EventId SwitchTrace = new(1039, nameof(SwitchTrace));
 
     // ---- 2xxx: routing -----------------------------------------------------
 
@@ -161,7 +178,7 @@ public static class KvmLogEvents
     /// <summary>Information (Warning when reverted). A switch finished. Target, Previous, Trigger (Edge | RemoteEdge | Hotkey | Api | SessionLoss | Revert | Unspecified), Result (Committed | RevertedSessionDropped).</summary>
     public static readonly EventId SwitchDecision = new(3001, nameof(SwitchDecision));
 
-    /// <summary>Information for NoLiveSession, Debug for the other reasons (first of a streak, then at most once per window). A switch attempt did not happen. Target, Trigger, Reason (NoLiveSession | EasyMouseBlocked | NoNeighbour | NoMatrixSlot | NoLiveNeighbour: an edge with machines beyond it but none connected; Target is the nearest), Suppressed (refusals since the last report).</summary>
+    /// <summary>Information for NoLiveSession, Debug for the other reasons (first of a streak, then at most once per window). A switch attempt did not happen. Target, Trigger, Reason (NoLiveSession | EasyMouseBlocked | NoNeighbour | NoMatrixSlot | NoLiveNeighbour: an edge with machines beyond it but none connected; Target is the nearest | MouseButtonHeld: an edge push during a drag, a mouse button still held on the machine that owns the input, #37), Suppressed (refusals since the last report).</summary>
     public static readonly EventId SwitchRefused = new(3002, nameof(SwitchRefused));
 
     /// <summary>Same level as the matching <see cref="SwitchRefused"/>. Refusals counted but not logged before the streak ended (a switch committed, or the window elapsed). Target, Reason, Suppressed.</summary>
@@ -202,6 +219,15 @@ public static class KvmLogEvents
 
     /// <summary>Critical. Installing the hooks failed or did not finish within the deadline, so input capture did not start and the agent stops (the launcher starts it again). TimeoutMs, Exception.</summary>
     public static readonly EventId InputHooksStartFailed = new(3054, nameof(InputHooksStartFailed));
+
+    /// <summary>Information when the agent is PerMonitorV2 DPI aware, Warning otherwise (the hook reports physical points while GetSystemMetrics and SetCursorPos are scaled for the process, so at display scaling other than 100% the edges and the parked cursor are off, #37), Warning with the exception when the geometry could not be read. Logged once when input capture starts. DpiAwareness (PerMonitorV2 | PerMonitor | System | UnawareGdiScaled | Unaware | Invalid), MonitorCount, VirtualLeft, VirtualTop, VirtualWidth, VirtualHeight, PrimaryWidth, PrimaryHeight.</summary>
+    public static readonly EventId ScreenGeometry = new(3055, nameof(ScreenGeometry));
+
+    /// <summary>Warning. The window that hides the local cursor while another machine has the input (HideCursorWhenRemote) could not be created, so the cursor stays visible then; switching works as before (#21). Exception.</summary>
+    public static readonly EventId CursorHideUnavailable = new(3056, nameof(CursorHideUnavailable));
+
+    /// <summary>Warning. A request to hide or show the local cursor could not be applied, so the cursor stays as it was until the next request; the agent stopping always shows it (#21). Request (Hide | Show), Step (CursorPosition | SetWindowPos | WindowThread), Win32Error (0 for WindowThread); Exception for WindowThread.</summary>
+    public static readonly EventId CursorHideFailed = new(3057, nameof(CursorHideFailed));
 
     // ---- 4xxx: matrix ------------------------------------------------------
 
@@ -251,8 +277,17 @@ public static class KvmLogEvents
     /// <summary>Information. Local clipboard text from the user session was sent to the peers. Chars. Never the text.</summary>
     public static readonly EventId ClipboardPublished = new(6002, nameof(ClipboardPublished));
 
-    /// <summary>Warning. Clipboard text was not shared. Direction (Inbound | Outbound), Reason (Disabled | TooLarge | Undecodable | NoUserSession), Size (chars, or payload bytes for TooLarge / Undecodable on the wire). Never the text.</summary>
+    /// <summary>Warning. Clipboard text was not shared. Direction (Inbound | Outbound), Reason (Disabled | TooLarge | Undecodable | NoUserSession | Unsupported), Size (chars, or payload bytes for TooLarge / Undecodable on the wire and for Unsupported 15100 transfers). Never the text.</summary>
     public static readonly EventId ClipboardDropped = new(6003, nameof(ClipboardDropped));
+
+    /// <summary>Warning for SubnetPolicy, TooLarge and Error, Information otherwise. A connection to the MWB clipboard/file port (15100) ended without a transfer. One line per source and 60 s. Endpoint, Reason (SubnetPolicy | SourceCoolingDown | SourceBusy | ServerBusy | SetupTimeout | UnknownScheme | Malformed | TooLarge | IdleTimeout | TransferTimeout | PeerClosed | Error), ElapsedMs, NotLogged (that source's rejections left out since its previous line), Exception (Error only). Never the label.</summary>
+    public static readonly EventId ClipboardTransferRejected = new(6004, nameof(ClipboardTransferRejected));
+
+    /// <summary>Information. A complete transfer arrived on the MWB clipboard/file port (15100). Kind (Text | Image | File | Other), Bytes, PeerId, Name, Compat, ElapsedMs. Never the label, file name or content.</summary>
+    public static readonly EventId ClipboardTransferReceived = new(6005, nameof(ClipboardTransferReceived));
+
+    /// <summary>Information when saved, Warning otherwise. What happened to a file received on 15100; it is written as the user signed in to the agent's session, into their Downloads\otak-kvm. Outcome (Saved | UnsafeName | NoUserSession | WriteFailed), PeerId, Bytes, ExceptionType and ErrorCode (an HRESULT) for WriteFailed only (never the message, which names the path). Never the file name or path.</summary>
+    public static readonly EventId ReceivedFile = new(6006, nameof(ReceivedFile));
 
     // ---- 9xxx: health ------------------------------------------------------
 
@@ -276,4 +311,10 @@ public static class KvmLogEvents
 
     /// <summary>Information. The machine matrix, logged with the first health snapshot and again before the first snapshot that sees it changed. SlotCount, Matrix[] (X, Y, Id, Name).</summary>
     public static readonly EventId MatrixLayout = new(9007, nameof(MatrixLayout));
+
+    /// <summary>Information (Warning when it holds a privilege outside the kept set or cannot be read). The session agent's token privileges, logged once at startup like whoami /priv (#35): the launcher deletes all but SeChangeNotifyPrivilege, SeTcbPrivilege and SeImpersonatePrivilege. Privileges[] (Name, " (disabled)" appended when not enabled), Unneeded[], Win32Error.</summary>
+    public static readonly EventId SessionAgentToken = new(9008, nameof(SessionAgentToken));
+
+    /// <summary>Information (Warning when machine-id.json could not be read or written). This PC's own machine id, logged once at startup (#23). The first start derives it from the MAC of the first adapter that is up and the host name and keeps it in machine-id.json; later starts read it back, so an adapter added later (VPN, Hyper-V) does not change it. MachineId, Source (Stored, NewFile, HostRenamed, Unreadable), Path, Saved (the file holds this id), Exception.</summary>
+    public static readonly EventId SelfIdentity = new(9009, nameof(SelfIdentity));
 }

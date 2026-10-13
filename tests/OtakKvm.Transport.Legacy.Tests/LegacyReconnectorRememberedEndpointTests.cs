@@ -42,7 +42,8 @@ public sealed class LegacyReconnectorRememberedEndpointTests : IAsyncDisposable
     [Fact]
     public async Task RememberedWinner_LeadsTheFirstRound()
     {
-        var deadPort = DeadPort();
+        using var dead = new DeadPort();
+        var deadPort = dead.Port;
         var log = new ListLogger();
         var connected = new SemaphoreSlim(0);
 
@@ -68,7 +69,8 @@ public sealed class LegacyReconnectorRememberedEndpointTests : IAsyncDisposable
     [Fact]
     public async Task RememberedWinner_TheCandidatesNoLongerOffer_IsIgnored()
     {
-        var deadPort = DeadPort();
+        using var dead = new DeadPort();
+        var deadPort = dead.Port;
         var log = new ListLogger();
         var connected = new SemaphoreSlim(0);
 
@@ -223,14 +225,5 @@ public sealed class LegacyReconnectorRememberedEndpointTests : IAsyncDisposable
     {
         connected.Release();
         return Task.CompletedTask;
-    }
-
-    private static int DeadPort()
-    {
-        using var probe = new TcpListener(IPAddress.Loopback, 0);
-        probe.Start();
-        var port = ((IPEndPoint)probe.LocalEndpoint).Port;
-        probe.Stop();
-        return port;
     }
 }
