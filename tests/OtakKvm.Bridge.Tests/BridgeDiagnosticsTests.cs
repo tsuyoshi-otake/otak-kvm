@@ -159,6 +159,106 @@ public class BridgeDiagnosticsTests
         DetachReasons(log, 0xBAu).ShouldHaveSingleItem().ShouldBe("PumpCompleted");
     }
 
+    [Fact]
+    public async Task SecondLiveSession_IsLoggedAsStandby_WithItsEndpointAndDirection()
+    {
+        var log = new DiagnosticLogCapture<BridgeService>();
+        using var router = new PacketRouter();
+        await using var bridge = new BridgeService(router, log);
+        bridge.AttachPeer(new SessionPeer(new MachineId(0xC1u), "PC-L", PeerKind.Legacy, PeerDirection.Outbound, "10.0.0.3:15101"));
+
+        bridge.AttachPeer(
+            new SessionPeer(new MachineId(0xC1u), "PC-L", PeerKind.Legacy, PeerDirection.Inbound, "10.0.0.3:50123"),
+            disposeOnDetach: true);
+
+        log.WithId(KvmLogEvents.PeerAttached.Id).ShouldHaveSingleItem();
+        var standby = log.WithId(KvmLogEvents.PeerStandby.Id).ShouldHaveSingleItem();
+        standby.Level.ShouldBe(LogLevel.Information);
+        standby.Prop<MachineId>("PeerId").ShouldBe(new MachineId(0xC1u));
+        standby.Prop<string>("Name").ShouldBe("PC-L");
+        standby.Prop<PeerKind>("Kind").ShouldBe(PeerKind.Legacy);
+        standby.Prop<PeerDirection>("Direction").ShouldBe(PeerDirection.Inbound);
+        standby.Prop<string>("Endpoint").ShouldBe("10.0.0.3:50123");
+        standby.Prop<bool>("DisposeOnDetach").ShouldBeTrue();
+        DetachReasons(log, 0xC1u).ShouldBeEmpty();
+    }
+
+    [Fact]
+    public async Task PrimaryLoss_IsLoggedAsPumpCompleted_ThenThePromotion()
+    {
+        var log = new DiagnosticLogCapture<BridgeService>();
+        using var router = new PacketRouter();
+        await using var bridge = new BridgeService(router, log);
+        var primary = new SessionPeer(new MachineId(0xC2u), "PC-M", PeerKind.Legacy, PeerDirection.Outbound, "10.0.0.4:15101");
+        bridge.AttachPeer(primary);
+        bridge.AttachPeer(new SessionPeer(new MachineId(0xC2u), "PC-M", PeerKind.Legacy, PeerDirection.Inbound, "10.0.0.4:50124"));
+
+        primary.EndSession();
+
+        await WaitUntilAsync(() => log.WithId(KvmLogEvents.PeerPromoted.Id).Count == 1);
+        DetachReasons(log, 0xC2u).ShouldHaveSingleItem().ShouldBe("PumpCompleted");
+        var promoted = log.WithId(KvmLogEvents.PeerPromoted.Id).ShouldHaveSingleItem();
+        promoted.Level.ShouldBe(LogLevel.Information);
+        promoted.Prop<MachineId>("PeerId").ShouldBe(new MachineId(0xC2u));
+        promoted.Prop<PeerDirection>("Direction").ShouldBe(PeerDirection.Inbound);
+        promoted.Prop<string>("Endpoint").ShouldBe("10.0.0.4:50124");
+        promoted.Prop<object>("Reason").ToString().ShouldBe("PumpCompleted");
+    }
+
+    [Fact]
+    public async Task ALostPrimaryReplacedWhileAStandbyIsLive_IsLoggedAsReplaced_ThenThePromotion()
+    {
+        var log = new DiagnosticLogCapture<BridgeService>();
+        using var router = new PacketRouter();
+        await using var bridge = new BridgeService(router, log);
+        var primary = new SessionPeer(new MachineId(0xC3u), "PC-N", PeerKind.Legacy);
+        bridge.AttachPeer(primary);
+        bridge.AttachPeer(new SessionPeer(new MachineId(0xC3u), "PC-N", PeerKind.Legacy));
+        primary.MarkLost();
+
+        bridge.AttachPeer(new SessionPeer(new MachineId(0xC3u), "PC-N", PeerKind.Legacy));
+
+        DetachReasons(log, 0xC3u).ShouldHaveSingleItem().ShouldBe("Replaced");
+        log.WithId(KvmLogEvents.PeerPromoted.Id).ShouldHaveSingleItem()
+            .Prop<object>("Reason").ToString().ShouldBe("Replaced");
+        log.WithId(KvmLogEvents.PeerAttached.Id).ShouldHaveSingleItem();
+        log.WithId(KvmLogEvents.PeerStandby.Id).Count.ShouldBe(2);
+    }
+
+    [Fact]
+    public async Task StandbyLoss_IsLoggedAsStandbyLost()
+    {
+        var log = new DiagnosticLogCapture<BridgeService>();
+        using var router = new PacketRouter();
+        await using var bridge = new BridgeService(router, log);
+        bridge.AttachPeer(new SessionPeer(new MachineId(0xC4u), "PC-O", PeerKind.Legacy));
+        var standby = new SessionPeer(new MachineId(0xC4u), "PC-O", PeerKind.Legacy);
+        bridge.AttachPeer(standby);
+
+        standby.EndSession();
+
+        await WaitUntilAsync(() => DetachReasons(log, 0xC4u).Count == 1);
+        DetachReasons(log, 0xC4u).ShouldHaveSingleItem().ShouldBe("StandbyLost");
+        log.WithId(KvmLogEvents.PeerPromoted.Id).ShouldBeEmpty();
+    }
+
+    [Fact]
+    public async Task ALostStandbyReplaced_IsLoggedAsStandbyReplaced()
+    {
+        var log = new DiagnosticLogCapture<BridgeService>();
+        using var router = new PacketRouter();
+        await using var bridge = new BridgeService(router, log);
+        bridge.AttachPeer(new SessionPeer(new MachineId(0xC5u), "PC-P", PeerKind.Legacy));
+        var standby = new SessionPeer(new MachineId(0xC5u), "PC-P", PeerKind.Legacy);
+        bridge.AttachPeer(standby);
+        standby.MarkLost();
+
+        bridge.AttachPeer(new SessionPeer(new MachineId(0xC5u), "PC-P", PeerKind.Legacy));
+
+        DetachReasons(log, 0xC5u).ShouldHaveSingleItem().ShouldBe("StandbyReplaced");
+        log.WithId(KvmLogEvents.PeerStandby.Id).Count.ShouldBe(2);
+    }
+
     private static List<string> DetachReasons(DiagnosticLogCapture<BridgeService> log, uint peerId) =>
         [.. log.WithId(KvmLogEvents.PeerDetached.Id)
             .Where(e => e.Prop<MachineId>("PeerId") == new MachineId(peerId))

@@ -422,6 +422,11 @@ Purpose: mutual proof that both sides possess the same AES key. Uses four
 random 32-bit nonces (`Machine1..4` slots) that the server bit-inverts and
 returns; client verifies the inversion.
 
+MWB runs the same routine (`MainTCPRoutine`) on both ends: each side sends
+its 10 Handshakes, answers every Handshake it reads with a HandshakeAck,
+and trusts the connection on the first Ack that carries its own nonces
+inverted. 10.1 and 10.2 describe the two halves.
+
 ### 10.1 Client side (initiator)
 
 `Class/SocketStuff.cs:1089-1300`:
@@ -432,9 +437,12 @@ returns; client verifies the inversion.
    `NetworkStream`.
 4. Fill a `DATA` packet with:
    - `Type = Handshake (126)`
-   - `Src = my machine id`, `Des = ID.NONE (0)`
-   - `Machine1..4` = four freshly-generated cryptographically random
-     `uint`s (call these `N1..N4`)
+   - every other field random: the packet starts as
+     `RandomNumberGenerator.GetBytes(PACKAGE_SIZE_EX)`, so `Src`, `Des`,
+     `Id` and `Machine1..4` (call these `N1..N4`) are random. `TcpSend`
+     replaces `Src` only when it is `ID.NONE`, so **the Handshake's `Src` is
+     not the sender's machine id** (#46)
+   - `MachineName = this host's name`
 5. **Send the Handshake packet 10 times in a row** (MWB's belt-and-braces
    redundancy). Each send goes through `TcpSendData` which inserts magic
    and checksum bytes, then flushes.
@@ -460,7 +468,8 @@ returns; client verifies the inversion.
 2. Read frames until a `Type = Handshake (126)` arrives.
 3. Construct response:
    - `Type = HandshakeAck (127)`
-   - `Src = ID.NONE`
+   - `Src = ID.NONE`, which `TcpSend` replaces with the sender's own
+     `MachineID`: **the Ack's `Src` is the sender's machine id**
    - `Machine1..4 := ~received.Machine1..4`
    - `MachineName = this host's name`
 4. Send via `TcpSend` (magic + checksum filled in).
@@ -475,13 +484,13 @@ TcpClient.Connect(peer, 15101)
 (raw socket up)
 CryptoStream wrap                               Accept → CryptoStream wrap
 
-DATA{Type=Handshake(126), Src=me,
-     Des=NONE, Machine1..4=N1..N4}
+DATA{Type=Handshake(126), Src/Des/Id random,
+     Machine1..4=N1..N4}
 ──── encrypted 64B ───────────▶ (×10 times)
 
                                                 Read: DATA{Handshake, M1..4=N1..N4}
                                                 Reply DATA{Type=HandshakeAck(127),
-                                                           Src=NONE,
+                                                           Src=server id,
                                                            Machine1..4 = ~N1..~N4,
                                                            MachineName=server_host}
 ◀───────────── encrypted 64B ───
@@ -493,6 +502,50 @@ Read: Machine1..4 == ~N1..N4 ?
 ```
 
 ---
+
+### 10.4 Peer identity and packet Ids (#46)
+
+MWB learns a peer's machine id from the connection, not from the Handshake:
+
+- `MainTCPRoutine` sets `remoteID = package.Src` for every packet it reads;
+  on the trusted Ack it stores `currentTcp.MachineId = remoteID`, so the
+  peer's id is the `Src` of the HandshakeAck it accepted.
+- `SkSend` writes a packet only to the connected sockets whose `MachineId`
+  equals `Des` (or, for `ID.ALL`, the sockets of machines in its matrix).
+  `Receiver` handles Mouse and Keyboard only when `Des` is its own
+  `MachineID` or `ID.ALL`; Hello and Heartbeat add the sender to its
+  machine pool by `Src` and `MachineName` without looking at `Des`.
+
+So both ends must agree on the ids carried by the Acks. otak-kvm:
+
+- sends its HandshakeAck with `Src = self id` (an Ack with `Src = 0` makes
+  MWB store 0 as this host's id, and it never sends to it);
+- takes the peer's id from the `Src` of the peer's HandshakeAck, and its
+  name from the Ack's `MachineName`. Only an Ack with neither falls back to
+  the Handshake's values. A peer id equal to the self id is `Reflected`.
+
+Taking the id from the Handshake's random `Src` gave every connection a new
+id: input addressed to it was dropped by MWB while both ends showed
+Connected, and the matrix filled with ghost slots.
+
+**Packet Ids.** `SkSend` numbers every packet with
+`Interlocked.Increment(ref Package.PackageID)` and writes the same packet,
+with the same Id, to every matching socket, so a machine that holds two
+connections (the one it dialled and the one it accepted) sends each packet
+on both. `Receiver.PreProcess` drops a packet whose Id is among the last 50
+it processed from any connection (`RecentProcessedPackageIDs`, a ring that
+starts as zeros), except ClipboardText, ClipboardImage, Handshake and
+HandshakeAck. MWB saves `PackageID` when it closes its sockets and starts
+from the saved value.
+
+otak-kvm therefore numbers every packet it writes after the handshake
+(Hello, Heartbeat, input, clipboard framing) from one process-wide counter
+that starts at a random value and skips 0 (`LegacyPacketIds`). Id 0, or a
+counter that starts again at 1 for each session, gets packets dropped as
+repeats: the Hello that carries this host's name among them. On the
+receiving side the bridge keeps a machine's second connection as the
+standby of the first and drops the second copy of each event (DESIGN.md
+§6.3).
 
 ## 11. Reconnection and error handling
 
