@@ -130,6 +130,12 @@ public sealed class LegacyPeer : IPeer
     /// <summary>The connection's socket, for tests that check its options.</summary>
     internal Socket Socket => _tcp.Client;
 
+    /// <summary>
+    /// Whether the peer's heartbeats count as steady yet, so the idle
+    /// timeout applies; for tests that must not guess when that happens.
+    /// </summary>
+    internal bool HeartbeatsSteady => _watchdog.Check(Elapsed).Steady;
+
     private TimeSpan Elapsed => Stopwatch.GetElapsedTime(_startedAt);
 
     public MachineId Id { get; }

@@ -146,14 +146,25 @@ public class LegacyPeerLivenessTests
             ClientContext(LegacyLiveness.Default with { IdleTimeout = idle }), log, cts.Token);
         await using var serverSide = await server.AcceptedPeers.ReadAsync(cts.Token);
 
-        // 3 s of heartbeats every 100 ms: steady after 2 s, and three idle
-        // timeouts pass without the session ending.
+        // Heartbeats every 100 ms until the peer counts them as steady (2 s
+        // without a gap above 500 ms; one stall on a loaded runner starts
+        // that over, so a fixed 3 s window was not enough), then 1.5 s more:
+        // past one idle timeout with the limit applying, the session stays up.
         var sending = Stopwatch.StartNew();
-        while (sending.Elapsed < TimeSpan.FromSeconds(3))
+        TimeSpan? steadyAt = null;
+        while (steadyAt is not { } at || sending.Elapsed - at < TimeSpan.FromSeconds(1.5))
         {
             await serverSide.SendAsync(Heartbeat(), cts.Token);
             await Task.Delay(100, cts.Token);
+            if (steadyAt is null && peer.HeartbeatsSteady)
+            {
+                steadyAt = sending.Elapsed;
+            }
+
+            sending.Elapsed.ShouldBeLessThan(TimeSpan.FromSeconds(12), "the heartbeats never became steady");
         }
+
+        steadyAt!.Value.ShouldBeGreaterThanOrEqualTo(TimeSpan.FromSeconds(2));
 
         peer.State.ShouldBe(PeerState.Connected);
         log.WithId(1022).ShouldBeEmpty();
