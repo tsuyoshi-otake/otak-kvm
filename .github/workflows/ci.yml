@@ -13,19 +13,40 @@ jobs:
   build-and-test:
     name: Build + test (windows-latest)
     runs-on: windows-latest
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      # Actions are pinned to a commit; Dependabot proposes updates (#40).
+      # actions/checkout v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
 
-      - name: Setup .NET 10 (RC1)
-        uses: actions/setup-dotnet@v4
+      # actions/setup-dotnet v6.0.0; the SDK comes from global.json.
+      - name: Setup .NET (global.json)
+        uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68
         with:
           global-json-file: global.json
 
-      - name: Restore
-        run: dotnet restore
+      # Fails when a project's packages.lock.json is missing or out of date.
+      - name: Restore (locked)
+        run: dotnet restore --locked-mode
+
+      # --locked-mode writes a missing lock file instead of failing, so a project
+      # whose lock file was never committed only shows up as a new file here.
+      - name: Check lock files are committed
+        shell: pwsh
+        run: |
+          $changed = git status --porcelain --untracked-files=all -- '*packages.lock.json'
+          if ($changed) {
+            $changed
+            throw 'packages.lock.json missing or changed: run dotnet restore and commit the lock files'
+          }
+
+      - name: Audit packages
+        shell: pwsh
+        run: ./build/audit-packages.ps1
 
       - name: Build
         run: dotnet build --configuration Release --no-restore
 
+      # A hung test fails after 5 minutes with a dump instead of holding the job.
       - name: Test
-        run: dotnet test --configuration Release --no-build --verbosity normal
+        run: dotnet test --configuration Release --no-build --verbosity normal --blame-hang-timeout 5m

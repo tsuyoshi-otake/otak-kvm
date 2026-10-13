@@ -50,6 +50,23 @@ internal static class TrayIconRenderer
     }
 
     /// <summary>
+    /// Delete <paramref name="directory"/> and the icons
+    /// <see cref="WriteStateIcon"/> wrote there (#39). Best effort: a file
+    /// still in use or a directory already gone is left as it is.
+    /// </summary>
+    public static void DeleteStateIcons(string directory)
+    {
+        try
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // Next start writes the icons again; nothing to report.
+        }
+    }
+
+    /// <summary>
     /// Pack PNG frames into an .ico file (Windows Vista+ reads PNG frames).
     /// <paramref name="sizes"/>[i] is the square size of <paramref name="pngFrames"/>[i].
     /// </summary>

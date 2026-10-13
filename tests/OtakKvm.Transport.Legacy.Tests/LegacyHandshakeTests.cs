@@ -1,5 +1,6 @@
 using OtakKvm.Core;
 using OtakKvm.Transport.Legacy.Crypto;
+using OtakKvm.Transport.Legacy.Protocol;
 using OtakKvm.Transport.Legacy.Session;
 using OtakKvm.Transport.Legacy.Wire;
 
@@ -77,6 +78,141 @@ public class LegacyHandshakeTests
             HandshakeOutcome.TooManyInvalidPackets,
             HandshakeOutcome.Cancelled,
             HandshakeOutcome.PeerClosed);
+    }
+
+    [Theory]
+    [InlineData(0xAAAA1111u)]
+    [InlineData(0u)] // only the nonces give it away
+    public async Task AnEndpointThatEchoesThisHostsBytes_IsReflected(uint selfId)
+    {
+        // Both directions are keyed by the same code, so this host's own
+        // packets decrypt fine when they come back (#33).
+        var loop = new DuplexStream();
+        using var encrypting = MwbCipher.FromSecurityCode(Code);
+        using var decrypting = MwbCipher.FromSecurityCode(Code);
+        var magic = MwbMagicNumber.Compute(Code);
+        var writer = new LegacyFrameWriter(encrypting.CreateEncryptingStream(loop), magic);
+        var reader = new LegacyFrameReader(decrypting.CreateDecryptingStream(loop), magic);
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+
+        var result = await LegacyHandshake.PerformClientAsync(
+            reader, writer, new MachineId(selfId), "HOST-A", cts.Token);
+
+        result.Outcome.ShouldBe(HandshakeOutcome.Reflected);
+        result.RemoteId.ShouldBe(default);
+        result.RemoteName.ShouldBeNull();
+    }
+
+    [Fact]
+    public async Task APeerWithThisHostsMachineId_IsReflected_OnBothSides()
+    {
+        var (a, b) = Pair();
+        var self = new MachineId(0xAAAA1111);
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+
+        var client = LegacyHandshake.PerformClientAsync(a.Reader, a.Writer, self, "HOST-A", cts.Token);
+        var server = LegacyHandshake.PerformServerAsync(b.Reader, b.Writer, self, "HOST-B", cts.Token);
+
+        (await client).Outcome.ShouldBe(HandshakeOutcome.Reflected);
+        (await server).Outcome.ShouldBe(HandshakeOutcome.Reflected);
+    }
+
+    [Fact]
+    public async Task AHandshakeCarryingThisHostsMachineId_IsReflected_WithoutWaitingForAnAck()
+    {
+        var (a, b) = Pair();
+        var self = new MachineId(0xAAAA1111);
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var client = LegacyHandshake.PerformClientAsync(a.Reader, a.Writer, self, "HOST-A", cts.Token);
+
+        // A Handshake of its own under this host's id, with other nonces;
+        // no Ack follows.
+        var handshake = new LegacyDATA
+        {
+            Type = LegacyPackageType.Handshake,
+            Src = self.Value,
+            Machine1 = 1,
+            Machine2 = 2,
+            Machine3 = 3,
+            Machine4 = 4,
+        };
+        await b.Writer.WriteAsync(handshake, cts.Token);
+        await b.Writer.FlushAsync(cts.Token);
+
+        var result = await client;
+        result.Outcome.ShouldBe(HandshakeOutcome.Reflected);
+        result.RemoteId.ShouldBe(default);
+    }
+
+    [Fact]
+    public async Task AnAckAlone_CarryingThisHostsMachineId_IsReflected()
+    {
+        var (a, b) = Pair();
+        var self = new MachineId(0xAAAA1111);
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var client = LegacyHandshake.PerformClientAsync(a.Reader, a.Writer, self, "HOST-A", cts.Token);
+
+        // Answers the first Handshake with a correct Ack only, under this
+        // host's own id.
+        var handshake = await b.Reader.ReadAsync(cts.Token);
+        handshake.Outcome.ShouldBe(FrameReadOutcome.Valid);
+        var ack = new LegacyDATA
+        {
+            Type = LegacyPackageType.HandshakeAck,
+            Src = self.Value,
+            Machine1 = ~handshake.Packet.Machine1,
+            Machine2 = ~handshake.Packet.Machine2,
+            Machine3 = ~handshake.Packet.Machine3,
+            Machine4 = ~handshake.Packet.Machine4,
+        };
+        await b.Writer.WriteAsync(ack, cts.Token);
+        await b.Writer.FlushAsync(cts.Token);
+
+        (await client).Outcome.ShouldBe(HandshakeOutcome.Reflected);
+    }
+
+    [Fact]
+    public async Task AnAckAlone_CarryingAnotherMachineId_IsOk()
+    {
+        var (a, b) = Pair();
+        var peer = new MachineId(0xBBBB2222);
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var client = LegacyHandshake.PerformClientAsync(a.Reader, a.Writer, new MachineId(0xAAAA1111), "HOST-A", cts.Token);
+
+        var handshake = await b.Reader.ReadAsync(cts.Token);
+        var ack = new LegacyDATA
+        {
+            Type = LegacyPackageType.HandshakeAck,
+            Src = peer.Value,
+            Machine1 = ~handshake.Packet.Machine1,
+            Machine2 = ~handshake.Packet.Machine2,
+            Machine3 = ~handshake.Packet.Machine3,
+            Machine4 = ~handshake.Packet.Machine4,
+        };
+        ack.WriteMachineName("HOST-B");
+        await b.Writer.WriteAsync(ack, cts.Token);
+        await b.Writer.FlushAsync(cts.Token);
+
+        var result = await client;
+        result.Outcome.ShouldBe(HandshakeOutcome.Ok);
+        result.RemoteId.ShouldBe(peer);
+        result.RemoteName.ShouldBe("HOST-B");
+    }
+
+    // Two endpoints joined by a pipe each way, keyed by the same code.
+    private static ((LegacyFrameReader Reader, LegacyFrameWriter Writer) A,
+        (LegacyFrameReader Reader, LegacyFrameWriter Writer) B) Pair()
+    {
+        var aToB = new DuplexStream();
+        var bToA = new DuplexStream();
+        var magic = MwbMagicNumber.Compute(Code);
+        var a = (
+            new LegacyFrameReader(MwbCipher.FromSecurityCode(Code).CreateDecryptingStream(bToA), magic),
+            new LegacyFrameWriter(MwbCipher.FromSecurityCode(Code).CreateEncryptingStream(aToB), magic));
+        var b = (
+            new LegacyFrameReader(MwbCipher.FromSecurityCode(Code).CreateDecryptingStream(aToB), magic),
+            new LegacyFrameWriter(MwbCipher.FromSecurityCode(Code).CreateEncryptingStream(bToA), magic));
+        return (a, b);
     }
 
     /// <summary>

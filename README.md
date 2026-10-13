@@ -17,12 +17,14 @@ technical design.
   wire format (unchanged since 2008).
 - **Mixed mesh**: an otak-kvm host can simultaneously speak native QUIC to
   other otak-kvm peers and MWB TCP to XP/MWB peers, bridging both worlds.
-- **Self-updating** via Velopack, so the distribution does not go stale.
+- **One MSI per release**: the Service and the tray app ship together in
+  one per-machine MSI built by `release.yml`; updating means installing
+  the newer MSI over the old one, so the two never drift apart.
 
 ## Requirements
 
 - Windows 10 21H2 or later (x64 / ARM64)
-- .NET 10 SDK (RC1 or later) for building
+- .NET 10 SDK 10.0.303 or a later 10.0.3xx patch for building (`global.json`)
 - Administrative privilege to install the Windows Service
 - The physical console session. Input is captured and injected in the
   session at the console only; Remote Desktop sessions are not
@@ -35,6 +37,23 @@ technical design.
   *Services* or *Services and Ease of Access applications*. The installer
   does not change it; without it the keys arrive as ordinary input and no
   secure desktop appears (event 2012 in the diagnostics log says so).
+
+## Install
+
+Run the release MSI as an administrator (the machine needs the .NET 10
+Desktop Runtime):
+
+```
+msiexec /i otak-kvm-X.Y.Z.msi
+```
+
+- The tray app starts at every sign-in, icon only. `AUTOSTART=0` leaves
+  that out; the MSI does not remember it, so pass it with every update.
+- To update, install the newer MSI over the old one. No reboot is needed.
+- Uninstalling removes `%ProgramData%\otak-kvm` (settings, pairing keys,
+  logs). `msiexec /x otak-kvm-X.Y.Z.msi KEEPDATA=1` keeps it.
+
+See [docs/DESIGN.md](docs/DESIGN.md) section 12 for the details.
 
 ## Layout
 

@@ -4,8 +4,8 @@ namespace OtakKvm.Core;
 
 /// <summary>
 /// 2D arrangement of machines in screen-space. MWB supports at most four
-/// machines on a 2x2 layout; otak-kvm native allows larger grids and reduces
-/// to a 2x2 view when projecting for a legacy peer.
+/// machines on a 2x2 layout; otak-kvm native allows larger grids. The
+/// matrix is never sent to a legacy peer (MatrixUpdate has no MWB packet).
 /// </summary>
 /// <remarks>
 /// A machine holds at most one slot: with the same id in two slots its
@@ -62,45 +62,6 @@ public sealed record MachineMatrix
 
     public MachineMatrix WithoutSlot(int x, int y) =>
         new(Width, Height, Slots.Remove((x, y)));
-
-    /// <summary>
-    /// Produce a 2x2 projection for an MWB peer. The peer itself goes in the
-    /// slot closest to its native position; other machines collapse into the
-    /// remaining three slots by proximity. Empty matrix is returned if the
-    /// peer is not in this matrix.
-    /// </summary>
-    public MachineMatrix ProjectForLegacy(MachineId legacyPeer)
-    {
-        if (legacyPeer == MachineId.None)
-        {
-            throw new ArgumentException("Legacy peer id cannot be None.", nameof(legacyPeer));
-        }
-
-        var origin = FindSlot(legacyPeer);
-        if (origin is null)
-        {
-            return Empty(2, 2);
-        }
-
-        var anchor = origin.Value;
-        var builder = ImmutableDictionary.CreateBuilder<(int, int), MachineId>();
-        builder[(0, 0)] = legacyPeer;
-
-        var remaining = Slots
-            .Where(kvp => kvp.Value != legacyPeer)
-            .OrderBy(kvp =>
-                Math.Abs(kvp.Key.X - anchor.X) + Math.Abs(kvp.Key.Y - anchor.Y))
-            .Take(3)
-            .ToArray();
-
-        (int X, int Y)[] slots = [(1, 0), (0, 1), (1, 1)];
-        for (var i = 0; i < remaining.Length; i++)
-        {
-            builder[slots[i]] = remaining[i].Value;
-        }
-
-        return new MachineMatrix(2, 2, builder.ToImmutable());
-    }
 
     /// <summary>Direction of an edge transition.</summary>
     public enum Direction

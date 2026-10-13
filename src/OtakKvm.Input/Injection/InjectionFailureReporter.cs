@@ -33,7 +33,7 @@ public sealed class InjectionFailureReporter
     public long TotalFailures => Interlocked.Read(ref _totalFailures);
 
     /// <summary>True while injections have been failing since the last success.</summary>
-    public bool IsFailing => Interlocked.Read(ref _streakFailures) != 0;
+    internal bool IsFailing => Interlocked.Read(ref _streakFailures) != 0;
 
     /// <summary>
     /// Record one <c>SendInput</c> outcome. <paramref name="eventType"/> is

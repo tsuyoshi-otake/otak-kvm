@@ -261,6 +261,9 @@ internal sealed class TrayHost : IDisposable
 
     private static readonly Dictionary<TrayState, BitmapImage> _iconCache = new();
 
+    /// <summary>Where the state icons are written (per user: %TEMP%).</summary>
+    private static readonly string IconDirectory = Path.Combine(Path.GetTempPath(), "otak-kvm-tray");
+
     private static BitmapImage BuildStateIcon(TrayState state)
     {
         if (_iconCache.TryGetValue(state, out var cached))
@@ -272,8 +275,7 @@ internal sealed class TrayHost : IDisposable
         // so a pure StreamSource-backed BitmapImage NREs. Persist each
         // state variant as a real .ico file under %TEMP% and hand back
         // a URI-backed BitmapImage pointing at it.
-        var path = TrayIconRenderer.WriteStateIcon(
-            state, Path.Combine(Path.GetTempPath(), "otak-kvm-tray"));
+        var path = TrayIconRenderer.WriteStateIcon(state, IconDirectory);
 
         var img = new BitmapImage();
         img.BeginInit();
@@ -415,5 +417,9 @@ internal sealed class TrayHost : IDisposable
         _clipboardListener?.Dispose();
         _clipboardSync.Dispose();
         _icon.Dispose();
+
+        // The state icons exist only for the tray icon just disposed; do not
+        // leave them in %TEMP% after the app exits or is uninstalled (#39).
+        TrayIconRenderer.DeleteStateIcons(IconDirectory);
     }
 }

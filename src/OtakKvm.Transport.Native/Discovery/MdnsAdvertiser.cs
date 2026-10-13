@@ -21,41 +21,77 @@ public sealed class MdnsAdvertiser : IDisposable
     public const string ServiceType = "_otak-kvm._udp.local";
 
     private readonly ILogger _logger;
+    private readonly Func<MulticastService> _createService;
     private MulticastService? _mdns;
     private ServiceDiscovery? _sd;
 
     public MdnsAdvertiser(ILogger? logger = null)
+        : this(logger, static () => new MulticastService())
+    {
+    }
+
+    /// <param name="createService">Creates the multicast service; tests make it fail.</param>
+    internal MdnsAdvertiser(ILogger? logger, Func<MulticastService> createService)
     {
         _logger = logger ?? NullLogger.Instance;
+        _createService = createService ?? throw new ArgumentNullException(nameof(createService));
     }
 
     /// <summary>
     /// Begin announcing. Must be followed by <see cref="Dispose"/> to stop.
     /// </summary>
-    public void Start(MachineId selfId, string selfName, ushort port)
+    /// <returns>
+    /// False when mDNS could not start (no usable interface, the socket
+    /// refused, ...): the failure is logged, nothing is left running, and
+    /// the host goes on without being discoverable (#30). Peers can still
+    /// be added by address.
+    /// </returns>
+    public bool Start(MachineId selfId, string selfName, ushort port)
     {
-        _mdns = new MulticastService();
-        _sd = new ServiceDiscovery(_mdns);
-
         var instanceName = $"{selfName}-{selfId.Value:X8}";
-        var profile = new ServiceProfile(instanceName, ServiceType, port)
+        try
         {
-            HostName = $"{instanceName}.local",
-        };
-        profile.AddProperty("id", $"{selfId.Value:X8}");
-        profile.AddProperty("name", selfName);
-        profile.AddProperty("v", "otak-kvm/1");
+            _mdns = _createService();
+            _sd = new ServiceDiscovery(_mdns);
 
-        _sd.Advertise(profile);
-        _mdns.Start();
+            var profile = new ServiceProfile(instanceName, ServiceType, port)
+            {
+                HostName = $"{instanceName}.local",
+            };
+            profile.AddProperty("id", $"{selfId.Value:X8}");
+            profile.AddProperty("name", selfName);
+            profile.AddProperty("v", "otak-kvm/1");
+
+            _sd.Advertise(profile);
+            _mdns.Start();
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(
+                ex, "mDNS advertising as {Instance} could not start; this host is not discoverable", instanceName);
+            Dispose();
+            return false;
+        }
+
         _logger.LogInformation(
             "mDNS advertising as {Instance} on UDP port {Port}", instanceName, port);
+        return true;
     }
 
     public void Dispose()
     {
-        _sd?.Dispose();
-        _mdns?.Stop();
-        _mdns?.Dispose();
+        var sd = _sd;
+        var mdns = _mdns;
+        _sd = null;
+        _mdns = null;
+        try
+        {
+            sd?.Dispose();
+            mdns?.Stop();
+        }
+        finally
+        {
+            mdns?.Dispose();
+        }
     }
 }

@@ -207,7 +207,8 @@ public sealed class PeerAttachmentTests
         var clock = new SystemClock();
         var serverCtx = new LegacyPeerContext(new MachineId(0xBBBB2222u), "HOST-B", Code, clock);
         var clientCtx = new LegacyPeerContext(new MachineId(0xAAAA1111u), "HOST-A", Code, clock);
-        await using var server = new LegacyTcpServer(serverCtx, new IPEndPoint(IPAddress.Loopback, 0));
+        var serverLog = new DiagnosticLogCapture<LegacyTcpServer>();
+        await using var server = new LegacyTcpServer(serverCtx, new IPEndPoint(IPAddress.Loopback, 0), serverLog);
         server.Start();
 
         var attempts = 0;
@@ -236,16 +237,78 @@ public sealed class PeerAttachmentTests
             });
         reconnector.Start();
 
-        await using var rejected = await server.AcceptedPeers.ReadAsync(cts.Token);
-        await foreach (var _ in rejected.Incoming.ReadAllAsync(cts.Token))
+        // Released by the second attach only: the loop dialled again.
+        await attached.WaitAsync(cts.Token);
+
+        // Wait until the server has finished setting up both connections:
+        // 1034 handed over, or 1033 rejected during setup.
+        while (serverLog.WithId(1033).Count + serverLog.WithId(1034).Count < 2)
         {
+            await Task.Delay(20, cts.Token);
         }
 
-        await attached.WaitAsync(cts.Token);
-        await using var accepted = await server.AcceptedPeers.ReadAsync(cts.Token);
+        var handedOver = new List<LegacyPeer>();
+        try
+        {
+            for (var i = serverLog.WithId(1034).Count; i > 0; i--)
+            {
+                handedOver.Add(await server.AcceptedPeers.ReadAsync(cts.Token));
+            }
+
+            var open = new List<LegacyPeer>(handedOver);
+            if (open.Count == 1)
+            {
+                // The client closes the rejected session with the server's
+                // later handshake Acks still unread, which resets the
+                // connection. When the reset arrives before the server has
+                // read the client's last Ack, the server loses that Ack and
+                // ends the session during setup, without handing it over
+                // (9 of 120 rounds in a probe on a 16-core machine).
+                serverLog.WithId(1033).ShouldHaveSingleItem().Prop<string>("Reason").ShouldBe("ClosedDuringSetup");
+            }
+            else
+            {
+                // Both handed over: the one whose stream ends is the rejected
+                // session, whichever order they arrived in.
+                open.Count.ShouldBe(2);
+                using var stopDraining = CancellationTokenSource.CreateLinkedTokenSource(cts.Token);
+                var drains = open.Select(p => DrainAsync(p, stopDraining.Token)).ToArray();
+                var ended = await Task.WhenAny(drains);
+                stopDraining.Cancel();
+                (await ended).ShouldBeTrue("one session's stream must end within the deadline");
+                open.RemoveAt(Array.IndexOf(drains, ended));
+            }
+
+            // The redialled session is the one the bridge kept, still open.
+            open.ShouldHaveSingleItem().State.ShouldNotBe(PeerState.Lost);
+        }
+        finally
+        {
+            foreach (var peer in handedOver)
+            {
+                await peer.DisposeAsync();
+            }
+        }
 
         Volatile.Read(ref attempts).ShouldBe(2);
         _log.WithId(1007).ShouldHaveSingleItem().Prop<string>("Outcome").ShouldBe(PeerAttachment.Redial);
+    }
+
+    /// <summary>True when the stream ended, false when <paramref name="ct"/> stopped the wait.</summary>
+    private static async Task<bool> DrainAsync(IPeer peer, CancellationToken ct)
+    {
+        try
+        {
+            await foreach (var _ in peer.Incoming.ReadAllAsync(ct))
+            {
+            }
+
+            return true;
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            return false;
+        }
     }
 
     private sealed class StubPeer(PeerDirection direction = PeerDirection.Outbound) : IPeer

@@ -23,7 +23,7 @@ Microsoft Mouse Without Borders (以下 MWB) は 2008 年に Truong Do によっ
 
 1. **モダンなトランスポート** (QUIC + mDNS) により再接続/ローミングを構造的に解決
 2. **MWB 互換レイヤ** を同梱し、XP SP3 を含む既存 MWB マシンとも透過的にメッシュ参加
-3. **自動更新** (Velopack) によって継続配布
+3. **継続配布**: タグごとに GitHub Release へ MSI を出す (§12)
 4. **WinUI 3** によるモダン UI
 
 ## 2. スコープ
@@ -96,15 +96,13 @@ Microsoft Mouse Without Borders (以下 MWB) は 2008 年に Truong Do によっ
 | プロジェクト | 責務 | 主要依存 |
 |---|---|---|
 | `OtakKvm.Core` | `InputEvent`, `IPeer`, `MachineMatrix`, `PacketRouter` などプロトコル非依存の内部ドメイン | なし (純 netstandard) |
-| `OtakKvm.Transport.Native` | QUIC トランスポート、mDNS ディスカバリ、X25519 ハンドシェイク | `System.Net.Quic`, `Makaretu.Dns` |
+| `OtakKvm.Transport.Native` | QUIC トランスポート、mDNS 広告、X25519 ハンドシェイク | `System.Net.Quic`, `Makaretu.Dns` |
 | `OtakKvm.Transport.Legacy` | MWB 互換の TCP トランスポート。`DATA` 構造体 / `PackageType` / AES-CBC 暗号の移植 | なし (MWB コードを MIT ライセンス下で参考) |
 | `OtakKvm.Bridge` | Native ⇄ Legacy 間の `InputEvent` 変換、ルーティングループ防止 | Core, Transport.* |
 | `OtakKvm.Input` | Win32 低レベルフック (WH_MOUSE_LL / WH_KEYBOARD_LL) + `SendInput` 注入 | Core |
-| `OtakKvm.Clipboard` | Native 側クリップボード転送 + MWB 互換 (制御パケットは 15101、本体転送は 15100 の別 TCP) | Core |
 | `OtakKvm.Service` | Windows Service ホスト (SYSTEM) | `Microsoft.Extensions.Hosting.WindowsServices`, 上記全部 |
 | `OtakKvm.Ipc` | App ⇄ Service 間の named pipe プロトコル | Core |
 | `OtakKvm.App` | WinUI 3 設定/状態 UI (user) | WinUI 3, Ipc |
-| `OtakKvm.Updater` | Velopack 自己更新 | Velopack |
 
 ---
 
@@ -155,14 +153,14 @@ public sealed record MatrixUpdateEvent(...) : InputEvent(...);
 ```csharp
 public readonly record struct MachineId(uint Value)
 {
-    // MWB 互換: 下位 32bit を MAC 下位 + PC名ハッシュで生成
-    // otak-kvm native: ランダム 32bit (永続化)
-    public static MachineId FromMac(PhysicalAddress mac, string hostName) { ... }
-    public static MachineId NewRandom() { ... }
+    // MWB 互換の 32bit: SHA256(MAC || UTF-8 の PC 名) の先頭 4 バイト
+    public static MachineId FromMachine(string hostName, PhysicalAddress mac) { ... }
 }
 ```
 
 MWB のマシン ID は 4 バイト整数で、MAC 下位 + ホスト名ハッシュから生成される。otak-kvm はこれと衝突しないように生成ポリシーを分けるか、マシン定義をユーザが直接管理できるようにする。
+
+**自機 ID の保存 (#23)**: 自機 ID は、初回起動時に Up の最初の NIC の MAC と PC 名から `FromMachine` で導出し、`%ProgramData%\otak-kvm\machine-id.json` に保存する (`SelfIdStore`)。以後は保存した値を使うので、VPN や Hyper-V のアダプターが増えて最初の NIC が変わっても ID は変わらない (変わると `MatrixStore.EnsurePeer` が新しい ID を (0,0) に置いてしまう)。導出し直すのは、PC 名が変わったとき (イメージの複製など。ファイルには PC 名のハッシュだけを持つ) と、ファイルが読めない・壊れているときだけ。どの場合も起動時に 9009 SelfIdentity を 1 行出す。保存に失敗しても、その回は導出した ID で動く。
 
 ### 5.3 `IPeer`
 
@@ -189,7 +187,7 @@ public interface IPeer : IAsyncDisposable
 
 ### 5.4 `MachineMatrix`
 
-ピアの 2D レイアウト (MWB 互換: 最大 4 スロットの 2x2)。otak-kvm native は最大 16 スロット (4x4) まで拡張するが、Legacy ピアには 2x2 に投影したビューを見せる。
+ピアの 2D レイアウト (MWB 互換: 最大 4 スロットの 2x2)。otak-kvm native は最大 16 スロット (4x4) まで拡張する。Legacy ピアには行列を送らない (`MatrixUpdate` に当たる MWB パケットはなく、`LegacyEventConverter.FromInputEvent` は null を返す)。
 
 ```csharp
 public sealed class MachineMatrix
@@ -197,8 +195,6 @@ public sealed class MachineMatrix
     public Size Dimensions { get; }                      // 例: (4, 4) for native
     public ImmutableDictionary<(int X, int Y), MachineId> Slots { get; }
 
-    // Legacy ピア (MWB) に見せる時は 2x2 に圧縮
-    public MachineMatrix ProjectForLegacy(MachineId legacyPeer);
 }
 ```
 
@@ -232,7 +228,7 @@ public sealed class MachineMatrix
 
 **トランスポート**: QUIC (IETF RFC 9000, TLS 1.3 baked-in)。UDP ベースなので NIC 切替で connection migration が働く。
 
-**発見**: mDNS (`_otak-kvm._udp.local`). TXT レコードに以下を含める:
+**発見**: mDNS (`_otak-kvm._udp.local`). 現状は自分を広告する (`MdnsAdvertiser`) だけで、ブラウズ (発見) 側は実装していない (未使用だった `MdnsBrowser` は #23 で削除)。発信先はペアリングで覚えた endpoint (`PairedPeer.DialEndpoint`、下の再接続戦略)。TXT レコードに以下を含める:
 ```
 ver=1
 id=<MachineId hex>
@@ -242,6 +238,7 @@ pubkey=<X25519 public key, base64>
 
 **ハンドシェイク**:
 1. クライアントが QUIC ハンドシェイク開始 (TLS 1.3)。証明書は自己署名 + pinned by `pubkey` in mDNS TXT
+   - **実装 (#29)**: 証明書の鍵は CNG に保存した持ち出し不可の RSA-2048 (`NativeIdentity`)。再起動しても指紋は変わらず、ペアリング時にその指紋をピン留めする。接続する側は、ピン留めした指紋 (`expectedFingerprint`) 以外のサーバーには接続しない
 2. 初期ストリーム (bidirectional, id=0) で `Hello { version, machine_id, display_name, capabilities }` を交換
 3. `capabilities` に `clipboard`, `image`, `files`, `legacy-bridge` などを宣言
 4. 以降は目的別ストリームを開く:
@@ -269,11 +266,13 @@ message Envelope {
 }
 ```
 
+**実装上の上限 (#30)**: 現行 MVP の封筒は `[uint32-LE 長さ][JSON]` (`NativeEventCodec`)。1 フレームは 16 MiB 以内。最初の Hello / ペアリング要求は 4 KiB 以内で、accept から 10 秒以内に届かなければ切断する。ハンドシェイク待ちは同時 16 本まで (`NativeQuicServerLimits`)。知らない type のイベントは読み飛ばし、セッションは続ける (1037)。
+
 **再接続戦略**:
 - QUIC の connection migration で NIC 変更 / ローミングは透過
-- 相手側ピアが応答しなくなったら指数バックオフ (100ms → 200 → 400 → ... 上限 30s) で再接続
-- mDNS で再発見された場合は即時再試行
-- `SystemEvents.PowerModeChanged` で `Resume` 受信時に全ピアの即時 heartbeat 強制、応答なければ 5 秒で再接続
+- **実装 (#29)**: 参加側 (招待に応じた側) が、ペアリング時に接続した相手の endpoint (`PairedPeer.DialEndpoint`) へ発信する。招待側は待ち受けるだけ。ピンごとに `NativeReconnector` を 1 つ動かし (`NativeReconnectorSet` がピンの追加・削除・変更に追従)、セッションが終わるか接続に失敗すると 1 s から倍々で上限 30 s (±20 % ジッター) のバックオフ後に再接続する。60 s 続いたセッションの後と、`NotifyNetworkResume` (復帰・ネットワーク変化・再接続ホットキー) でバックオフは最初に戻り、200 ms 以内の通知は 1 回にまとめる
+- 死活監視は QUIC の keepalive (5 s ごとの PING) と idle timeout (15 s、`NativeQuicLiveness`)。相手が黙ると 15 s でセッションが終わり、再接続ループに戻る
+- 未実装: mDNS で再発見したときの即時再試行、同じ指紋の古いセッションの即時置き換え (idle timeout とバックオフに任せる)
 
 ### 6.2 Legacy プロトコル (otak-kvm ↔ MWB)
 
@@ -385,8 +384,9 @@ otak-kvm ホスト A が Native ピア B と Legacy ピア XP の両方に接続
 ### 7.1 プロセス構成
 
 - **`OtakKvm.Service`**: Windows Service として SYSTEM 権限で常駐。入力フックと注入、ネットワーク通信を担当。UAC プロンプト表示中も動作する必要があるため SYSTEM 必須。
+- インストール時の Service は session 0 のランチャーで、入力フック・注入・通信は、Service がコンソールセッションに起動するセッションエージェント (同じ exe、SYSTEM) が担う。エージェントのトークンからは使わない特権を削除する (§8.3、#35)
 - 対象は物理コンソールのセッションだけ。セッションエージェントはコンソールセッションに追従し、リモート デスクトップ (RDP) のセッションの入力はキャプチャしない。セキュアデスクトップ (UAC / ロック画面) の入力にも追従しない (#38)
-- **`OtakKvm.App`**: ユーザセッションで動く WinUI 3 設定 UI。Service の状態表示、ペアリング、Matrix 編集、自動更新の UI。
+- **`OtakKvm.App`**: ユーザセッションで動く WinUI 3 設定 UI。Service の状態表示、ペアリング、Matrix 編集の UI。
 
 ### 7.2 IPC
 
@@ -403,7 +403,7 @@ otak-kvm ホスト A が Native ピア B と Legacy ピア XP の両方に接続
 
 ### 7.3 接続状態 (#14)
 
-- 設定済みの接続先 (いまは Legacy の再接続先だけ。Native の発信ダイヤラはまだない) と待ち受け (Native / Legacy / LegacyClipboard) の状態は `OtakKvm.Core.Diagnostics.ConnectionStatusRegistry` が一か所で持つ。書き込むのは `LegacyReconnector` (`ILinkStatusSink` 経由) と `KvmWorker` の待ち受け起動処理だけ。
+- 設定済みの接続先 (Legacy の再接続先と、Native の再接続先 `(endpoint, "Native")`) と待ち受け (Native / Legacy / LegacyClipboard) の状態は `OtakKvm.Core.Diagnostics.ConnectionStatusRegistry` が一か所で持つ。書き込むのは `LegacyReconnector` / `NativeReconnector` (`ILinkStatusSink` 経由) と `KvmWorker` の待ち受け起動処理だけ。ペアリングを削除して止めた Native の再接続先は `Unregister` で消える (#29)。
 - 接続先ごとに `Phase` (Resolving / Connecting / Handshaking / Up / Backoff)、最後の失敗 (`LinkErrorKind`: NameResolution / Unreachable / Timeout / Refused / Handshake / Dropped / Other と原文)、`Since` (今の状態が始まった時刻。失敗が続く間は最初の失敗のまま)、`LastSuccess`、`NextRetryAt`、`Attempts` を持つ。
 - 外向き接続では、認証失敗やサブネット拒否と相手の切断を区別できない。どれも `Handshake` になる。
 - `getState` は `links` / `listeners` / `agentStartedAt` / `agentProcessId` を返す。enum は文字列なので、古い App は知らない値を「接続できません」と表示する。状態が変わると Service は `linkChanged` (データなし) を push し、トレイはすぐ `getState` を読み直す。
@@ -421,21 +421,25 @@ otak-kvm ホスト A が Native ピア B と Legacy ピア XP の両方に接続
 ## 8. セキュリティ
 
 ### 8.1 Native モード
-- トランスポート: QUIC + TLS 1.3、自己署名証明書 + mDNS TXT の公開鍵ピンニング
-- 鍵交換: X25519 ECDH、セッション毎に新規
-- 認証: 初回ペアリング時に **ペアリング PIN (6 桁数字)** を両端で入力、PIN からの PBKDF2 で派生した MAC で公開鍵を相互認証。以降は pinned key を信頼
+- トランスポート: QUIC + TLS 1.3、自己署名証明書 (鍵は CNG に保存して再起動後も同じ、#29) + ペアリング時の証明書指紋ピンニング
+- 鍵交換: QUIC (TLS 1.3) の ECDHE、セッション毎に新規
+- 認証 (#28): 初回ペアリングでは、招待側が表示した **ペアリング PIN (6 桁数字)** を参加側が入力し、PIN をパスワードにした SPAKE2 (RFC 9382、RFC 3526 の 2048 ビット MODP 群) を 1 往復半で行う (要求: 参加側の share → チャレンジ: 招待側の share と確認値 → 確認: 参加側の確認値 → 応答)。PIN は送らない。確認値は両方の MachineId・表示名と、それぞれが見た TLS 証明書の指紋を含むトランスクリプトから作るので、TLS を終端する中継が間に入ると、メッセージをそのまま転送しても一致せず、どちらもピン留めしない。1 回の試行で攻撃者が試せる PIN は 1 つだけで、オフラインの総当たりもできない。招待は 1 つだけ開き (新しい PIN の発行で前の招待は無効)、ペアリング要求が届くたびに 5 回の試行枠を 1 つ使い、5 回目が失敗すると閉じる (有効期限 2 分)。試行枠の残りがない間は、未ペアリングの証明書を TLS で断る。結果は 1038 NativePairing に出す (PIN・鍵・指紋は出さない)。以降は pinned key を信頼
+- セッションの認可 (#27): ペアリング済みピアのストアがあるとき、Hello はピン留めした証明書からだけ受け付け、その証明書をペアリングしたときの MachineId を名乗っていなければ拒否する (1036 IdentityMismatch)。招待中は未ペアリングの証明書も TLS を通るが、送れるのはペアリング要求だけで、Hello は拒否する (1036 NotPaired)。ペアリングを削除する・別の ID で再ペアリングする・読み込み直した peers.json から消えると、その証明書で始まったセッションは終わる (1021 PairingRemoved)。接続する側も、サーバーの Hello がピン留め時の ID と違えば `AuthenticationException` で接続しない。MachineId が変わった (別の NIC やホスト名) ピアは、再ペアリングが必要
 - パケット暗号: AES-128-GCM (QUIC 標準) + アプリレイヤでは平文 (二重暗号不要)
 
 ### 8.2 Legacy モード (MWB 互換)
 - MWB のセキュリティコード文字列を UI で入力させる
 - それ以上の強化はできない (プロトコル上 AES-CBC + 独自鍵導出)
 - UI では「Legacy 接続は暗号強度が弱い」旨の警告を表示
+- 待ち受け (15100 / 15101) は、鍵を証明する前の接続に使う手間を絞る (#33)。PowerToys 0.101 以降の方式は接続ごとに塩が変わり、PBKDF2-SHA512 10 万回を毎回走らせるため。準備中 (方式の判定とハンドシェイク) の接続は全体で 4、送信元ごとに 2 まで。30 秒以内に 3 回失敗した送信元は 30 秒断る。送信元は IPv4 アドレス、グローバル IPv6 の /64、リンクローカルはアドレス全体。拒否のログは送信元ごとに 60 秒に 1 行で、省いた数を添える。複数の送信元から全体の枠を埋められると正規の接続も断られる (ServerBusy) のは残る
+- 自分の machine id か自分の nonce が載ったハンドシェイクは Reflected として断る。同じ鍵で両方向を暗号化するので、送ったバイトをそのまま返す相手でも復号できてしまうため
 
 ### 8.3 プロセスセキュリティ
 - Service のバイナリは Authenticode 署名 (将来的に EV 証明書推奨)
 - App → Service の IPC は pipe ACL で制御。接続後、クライアントの Windows セッションがサーバーと同じかを確かめ、別のセッション (RDP、ユーザー切り替え) のクライアントは何も受け取らずに切断する (#22)。セッションエージェントだけは、自分を起動したランチャー (session 0 の Service) のプロセス ID も受け付ける。生存確認に使うため。ランチャーが終わるとエージェントも止まるので、その ID を別のプロセスが使うことはない
+- セッションエージェントは SYSTEM のまま (ACL と UIPI のため、ユーザー・グループ・整合性レベルは変えない) だが、ネットワークと IPC の入力を解析するので、ランチャーは自分のトークンを `CreateRestrictedToken` で複製し、SeChangeNotifyPrivilege・SeTcbPrivilege (受信ファイルの保存先を決める `WTSQueryUserToken`)・SeImpersonatePrivilege (そのファイルをユーザーとして書く) 以外の特権を削除してから起動する (#35、`AgentToken`)。削除した特権はエージェントの中から有効にできない。エージェントは起動時に自分の特権を 9008 に記録し、それ以外を持っていれば Warning にする。SeTcbPrivilege は残るので、ネットワーク解析を特権のないプロセスへ分ける案は未実施
 - `%ProgramData%\otak-kvm` は SYSTEM と Administrators だけが使える (logs は Users も読める) (#26)。それより前に作られた項目は、所有者を見て扱いを決める。SYSTEM・Administrators・自分のアカウントならそのまま使う。ローカル Administrators グループの直接のメンバー (開発時のコンソール実行など) なら、Service が所有者になり、項目自身のアクセス規則を消してフォルダーの規則だけを継承させてから使う。それ以外の所有者の項目とリンクは `*.untrusted` に改名し、読み込まない
-- ネットワーク listen 時は Windows Defender Firewall に自動登録 (インストーラで)
+- ネットワーク listen 時は Windows Defender Firewall に自動登録 (インストーラで)。Service の exe だけを、ドメインとプライベートのネットワークに限って許可する。パブリックは含めない (#33)。ローカルサブネットには絞らない (IP マッピングと SameSubnetOnly=false がサブネット外の相手を認めるため)
 - クリップボード履歴はディスクに落とさない (メモリのみ、受信後即 SetClipboardData)
 
 ---
@@ -481,7 +485,12 @@ otak-kvm ホスト A が Native ピア B と Legacy ピア XP の両方に接続
 ### 10.3 カーソル位置管理
 - 「今はどのマシンにフォーカスがある」という状態を Service が保持
 - 自マシンにフォーカスがある間は通常動作
-- 他マシンにフォーカスが移ったら自マシンのカーソルを画面外に飛ばし、マウスフック出力を全部ピア送信に回す (MWB と同じ方式)
+- 他マシンにフォーカスが移ったら、自マシンのカーソルをプライマリモニターの中央に置いて隠し、マウスフックの出力を全部ピア送信に回す (MWB と同じ方式)。移動量はその点からの差分で測る。仮想デスクトップの中央は、モニターのない場所になることがあるので使わない (#37)
+- 画面端は仮想デスクトップ（全モニターの外接矩形）の端のうち、モニターが接している部分だけ (#37)。L 字や段差の配置では外接矩形の一部にモニターがなく、カーソルはそこへ行かない。角の判定 (`BlockAtCorners`) には、その端に接しているモニターの角を使う。小さい方のモニターの外側の辺のように外接矩形の端にない辺は、端として扱わない（未対応）
+- カーソルを隠すのは `CursorCloak` (#21)。`ShowCursor` の表示カウンタは呼び出したスレッドのもので、カーソルがそのスレッドのウィンドウの上にあるときだけ効く。切替はフック、ブリッジ、IPC のスレッドで起き、どれもウィンドウを持たないので、以前の `ShowCursor` では見た目のカーソルが消えず、別のスレッドからの表示要求とも対にならなかった。`CursorCloak` は専用のスレッドに 64 px 四方の最前面ウィンドウを 1 つ持つ（レイヤード、不透明度 1/255、アクティブにならない、クラスのカーソルなし。不透明度 0 だとマウスが下のウィンドウへ抜ける）。隠すときは置いたカーソルを中心にそのウィンドウを表示し、`WM_SETCURSOR` にカーソルなしで答える。表示するときはウィンドウを隠す。要求はどのスレッドから出してもよく、ウィンドウのスレッドが出された順に適用する。エージェントが落ちるとウィンドウも消えるので、カーソルが隠れたまま残らない。`SetSystemCursor` で全カーソルを空にする方式は、SYSTEM で動くエージェントが利用者のカーソル設定を書き換え、落ちたときに戻らないので採らない。後から開いた最前面ウィンドウがカーソルの上に来たときと、カーソルがウィンドウの外へ出たとき（タッチやペン）は見える。ウィンドウを作れなかったときは 3056 CursorHideUnavailable、要求の失敗は 3057 CursorHideFailed に記録する
+- 相手から戻るときは、相手の端と同じ相対位置にある自マシンの反対側の端へ、その点に最も近いモニターの内側 10 px に置く (#37)
+- ドラッグ中（入力を持つマシンでマウスボタンが押されたまま）の端への押し込みでは切り替えない (#37)。切り替えるとそのマシンでボタンを離すことになり、ドラッグしていたものが端で落ちる。3002 SwitchRefused（Reason=MouseButtonHeld、Debug）に記録する。ボタンの解放をフックが見逃したときは、一度クリックすれば解ける。MWB 本体の挙動は未確認
+- 座標系: エージェントの exe は `app.manifest` で PerMonitorV2 を宣言する (#37)。低レベルフックの座標は常に物理ピクセルで、DPI 非対応のプロセスでは `GetSystemMetrics`、`SetCursorPos`、モニターの矩形がスケーリングされ、150% などで端とカーソルの位置がずれる。起動時に 3055 ScreenGeometry が実際の DPI 認識とモニター構成を記録する（PerMonitorV2 以外は Warning）
 
 ---
 
@@ -499,15 +508,17 @@ otak-kvm ホスト A が Native ピア B と Legacy ピア XP の両方に接続
 
 ---
 
-## 12. 自動更新
+## 12. 配布と更新
 
-- **Velopack** を採用
-- GitHub Releases にインストーラ + 差分更新パッケージを配置
-- App の起動時と Service の起動時に更新チェック
-- 更新は以下の手順で:
-  1. 新バージョンを Velopack が `%LocalAppData%\otak-kvm\update` にダウンロード
-  2. Service を一旦停止、新バイナリに差し替え、Service 再開
-  3. App はユーザに再起動を促す (自動再起動はしない)
+- 配布は per-machine の MSI 1 種類 (`build/installer/`、WiX v5)。`vX.Y.Z` タグで `release.yml` が MSI を作り、GitHub Release に添付する (docs/RELEASES.md)
+- 更新は新しい版の MSI を上書きインストールする (MajorUpgrade)。Service と App は同じ MSI に入るので、版がずれない
+- アプリ内の自動更新は持たない。以前の Velopack の Updater は、MSI でインストールした環境では動かず、動いても App だけを更新して Service と版がずれるため削除した (#39)
+- トレイ (App) は HKLM の Run キー (`"…\App\otak-kvm.exe" --autostart`) で、全利用者のサインイン時にトレイアイコンだけで起動する (`AppLaunch`)。スタートメニューからの起動は従来どおり設定画面を開き、2 つ目の自動起動は何もせずに終わる。`msiexec /i otak-kvm-X.Y.Z.msi AUTOSTART=0` で Run キーを作らない。MSI はこの値を覚えないので、更新のたびに渡す (#39)
+- 更新にトレイの再起動もサインインし直しも要らない。Restart Manager がトレイを閉じ (WPF の隠しウィンドウが WM_QUERYENDSESSION を受けて終了する)、トレイは起動時に `RegisterApplicationRestart("--autostart", RESTART_NO_CRASH | RESTART_NO_HANG | RESTART_NO_REBOOT)` で登録しているので、ファイルの置き換え後にトレイだけで起動し直す。この登録は v0.1.6 からなので、v0.1.5 以前からの更新では閉じたトレイは次のサインインまで起動しない。アイコンの一時ファイル (`%TEMP%\otak-kvm-tray`) は終了時に消す (#39)
+- Service は失敗すると 5 秒後に再起動する (util:ServiceConfig)。起動役 (`SessionAgentLauncher`) が例外で終わると .NET のホストは止まるが、終了コードは 0 で、SCM は正常な停止とみなして再起動しない。そこで起動役のタスクが停止の前に終わっていたら終了コードを ERROR_EXCEPTION_IN_SERVICE (1064) にし (`LauncherFaultExitCode`)、MSI は `sc.exe failureflag otak-kvm 1` でエラー終了も失敗として数えさせる。WiX の `ServiceConfig FailureActionsWhen` (MsiServiceConfig) は動かないと文書化されている (WIX1149) ので使わない (#39)
+- アンインストールは `%ProgramData%\otak-kvm` (設定、ペアの鍵、ログ) を消す。データフォルダーは SYSTEM と Administrators だけに限定している (#26) ので、コミット時に SYSTEM で `cmd /c rd /s /q` を実行する。メジャーアップグレードで旧版を消すときと、`msiexec /x … KEEPDATA=1` のときは消さない。パスの末尾に `\` を付けない: 付けると、フォルダー自体がジャンクションのとき `rd` がリンク先の中身を消す (フォルダーの内側のジャンクションはたどらない)。ロールバックをポリシーで無効にした環境ではコミット時のカスタムアクションが動かず、データは残る (#39)
+- 依存関係は固定する (#40)。SDK は `global.json` で GA 版 10.0.303 (`rollForward: latestPatch`)、パッケージは `Directory.Packages.props` で GA 版 10.0.12。全プロジェクトが `packages.lock.json` をコミットし (MSI の `-r win-x64` 発行は参照先のプロジェクトにも RID が伝わるので、`RuntimeIdentifiers=win-x64` の復元グラフも持つ)、CI は `dotnet restore --locked-mode`、`build-msi.ps1` は `RestoreLockedMode=true` で発行する。locked mode は lock ファイルが古いと失敗するが、無いときは作って成功するので、CI は復元のあと `git status` で lock ファイルの追加・変更がないことを確かめる。CI は続けて `build/audit-packages.ps1` を実行し、直接・推移的な依存に既知の脆弱性があれば失敗する (`dotnet list package --vulnerable` は検出しても終了コード 0 なので JSON を読む。復元はしない)。テストは `--blame-hang-timeout 5m` で、ハングしたら 5 分でダンプを残して失敗する。Actions はコミット SHA で固定する。Dependabot (`.github/dependabot.yml`) が NuGet、Actions、SDK の更新を週 1 回提案し、公開から 3 日たつまで提案しない (`cooldown`)。セキュリティ更新の PR はこの待ちがないので、3 日未満の版はマージ前に人が判断する。WiX 5.0.2 は `release.yml` で固定していて、Dependabot の対象外 (v5 の拡張と組み合わせるため上げない)
+- 署名は任意。`build-msi.ps1 -CertificateThumbprint <拇印> -TimestampUrl <URL>` で、ペイロードの otak-kvm の exe / dll と MSI を signtool で署名する (SHA-256、RFC 3161 タイムスタンプ)。証明書は CurrentUser\My、なければ LocalMachine\My から探す。2 つは対で指定し、どちらもなければ未署名のまま作る (#39)
 
 MSIX は採用しない (Service 動作の制約が強いため)。
 
@@ -540,18 +551,16 @@ otak-kvm/
 │  ├─ OtakKvm.Transport.Legacy/
 │  ├─ OtakKvm.Bridge/
 │  ├─ OtakKvm.Input/
-│  ├─ OtakKvm.Clipboard/
 │  ├─ OtakKvm.Service/
 │  ├─ OtakKvm.Ipc/
-│  ├─ OtakKvm.App/
-│  └─ OtakKvm.Updater/
+│  └─ OtakKvm.App/
 ├─ tests/
 │  ├─ OtakKvm.Core.Tests/
 │  ├─ OtakKvm.Transport.Native.Tests/
 │  ├─ OtakKvm.Transport.Legacy.Tests/
 │  └─ OtakKvm.Bridge.Tests/
 ├─ build/
-│  ├─ installer/                 (Velopack 設定)
+│  ├─ installer/                 (WiX v5 の MSI)
 │  └─ ci/                        (GitHub Actions)
 ├─ samples/
 │  └─ LegacyInterop/             (MWB 実機との相互運用試験用の小ツール)
@@ -601,8 +610,8 @@ otak-kvm/
 - [ ] Matrix 編集、ピア管理、PIN ペアリング、ログビューア
 - **成功基準**: 非エンジニアでもセットアップ可能
 
-### M8: 自動更新 + リリース (1w)
-- [ ] Velopack 統合
+### M8: 配布 + リリース (1w)
+- [ ] MSI インストーラ (Velopack は使わず MSI に一本化、#39)
 - [ ] GitHub Actions で CI/CD
 - [ ] 0.1.0 リリース
 
@@ -625,5 +634,4 @@ otak-kvm/
 - MWB ソース (PowerToys): https://github.com/microsoft/PowerToys/tree/main/src/modules/MouseWithoutBorders
 - QUIC in .NET 10: https://learn.microsoft.com/dotnet/fundamentals/networking/quic/quic-overview
 - WinUI 3: https://learn.microsoft.com/windows/apps/winui/winui3/
-- Velopack: https://github.com/velopack/velopack
 - Makaretu.Dns (mDNS): https://github.com/richardschneider/net-mdns

@@ -3,6 +3,16 @@ using System.Text;
 
 namespace OtakKvm.Transport.Legacy.Clipboard;
 
+/// <summary>What a 15100 transfer carries, read from its label. Logs use
+/// this instead of the label, which may be a file name.</summary>
+public enum LegacyClipboardKind
+{
+    Other,
+    Text,
+    Image,
+    File,
+}
+
 /// <summary>
 /// 1024-byte UTF-16LE header that precedes every big-payload clipboard
 /// transfer on the MWB port-15100 subconnection. Wire-compatible with
@@ -19,6 +29,34 @@ public sealed record LegacyClipboardHeader(long DataSize, string Label)
 {
     /// <summary>Total on-wire header size in bytes (always 1024).</summary>
     public const int WireSize = 1024;
+
+    /// <summary>
+    /// The largest payload either side accepts: MWB refuses to send a
+    /// dropped file over 100 MB, and the receiver refuses a header that
+    /// announces more (or a negative size) before allocating anything.
+    /// </summary>
+    public const long MaxDataSize = 100L * 1024 * 1024;
+
+    private const string FilePrefix = "file:";
+
+    /// <summary>The header of a file transfer: the label is <c>file:</c> and the name.</summary>
+    public static LegacyClipboardHeader ForFile(long dataSize, string fileName) =>
+        new(dataSize, FilePrefix + fileName);
+
+    public LegacyClipboardKind Kind =>
+        Label.StartsWith(FilePrefix, StringComparison.Ordinal) ? LegacyClipboardKind.File
+        : Label.StartsWith("image", StringComparison.Ordinal) ? LegacyClipboardKind.Image
+        : Label.StartsWith("text", StringComparison.Ordinal) ? LegacyClipboardKind.Text
+        : LegacyClipboardKind.Other;
+
+    /// <summary>
+    /// The name the sender gave a file transfer, exactly as sent (it may hold
+    /// a path or characters Windows does not allow); null for other kinds.
+    /// </summary>
+    public string? FileName => Kind == LegacyClipboardKind.File ? Label[FilePrefix.Length..] : null;
+
+    /// <summary>True when <see cref="DataSize"/> is between 0 and <see cref="MaxDataSize"/>.</summary>
+    public bool HasAcceptableSize => DataSize is >= 0 and <= MaxDataSize;
 
     /// <summary>Serialize to 1024 UTF-16LE bytes, zero-padded.</summary>
     public byte[] ToBytes()

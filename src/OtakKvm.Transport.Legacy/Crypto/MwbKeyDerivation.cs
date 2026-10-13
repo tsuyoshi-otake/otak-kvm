@@ -88,12 +88,6 @@ public static class MwbKeyDerivation
     private static readonly ConcurrentDictionary<(string Code, MwbCompat Compat), byte[]> FixedKeyCache = new();
 
     /// <summary>
-    /// Minimum security-code length MWB accepts (<c>Encryption.IsKeyValid</c>).
-    /// Shorter codes are rejected; longer codes are hashed just fine.
-    /// </summary>
-    public const int MinimumCodeLength = 16;
-
-    /// <summary>
     /// Derive the 32-byte AES-256 key of a fixed-salt scheme
     /// (<see cref="MwbCompat.Garage"/> or <see cref="MwbCompat.PowerToys"/>)
     /// from the user's security code. Returns a fresh copy each call.

@@ -63,6 +63,7 @@ internal sealed class FakeStatusService : IAsyncDisposable
         });
         server.Start();
         _server = server;
+        TestPipe.WaitUntilListening(Pipe);
     }
 
     public async Task StopAsync()

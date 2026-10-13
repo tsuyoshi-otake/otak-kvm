@@ -9,17 +9,18 @@ namespace OtakKvm.Service.SessionAgent;
 
 /// <summary>
 /// Starts the session agent the way Mouse Without Borders starts its user
-/// process: the Service duplicates its own LocalSystem token, sets the
-/// token's session id to the console session and calls
-/// <c>CreateProcessAsUser</c> on <c>winsta0\default</c>. The agent therefore
-/// runs as SYSTEM (input injection is not blocked by UIPI, the firewall rule
-/// for this executable still applies) but inside the user's session, where
-/// low-level hooks and <c>SendInput</c> work.
+/// process: the Service copies its own LocalSystem token, sets the token's
+/// session id to the console session and calls <c>CreateProcessAsUser</c>
+/// on <c>winsta0\default</c>. The agent therefore runs as SYSTEM (input
+/// injection is not blocked by UIPI, the firewall rule for this executable
+/// still applies) but inside the user's session, where low-level hooks and
+/// <c>SendInput</c> work. The copy lacks every privilege the agent does not
+/// use (<see cref="AgentToken"/>, #35).
 /// </summary>
 /// <remarks>
-/// Requires the caller to be LocalSystem (SeTcbPrivilege for the session id,
-/// SeAssignPrimaryTokenPrivilege for the process); any failure surfaces as a
-/// <see cref="Win32Exception"/> from <see cref="Launch"/>.
+/// Requires the caller to be LocalSystem (SeTcbPrivilege for the session
+/// id); any failure surfaces as a <see cref="Win32Exception"/> from
+/// <see cref="Launch"/>.
 /// </remarks>
 public sealed class WtsSessionAgentHost : ISessionAgentHost
 {
@@ -71,38 +72,71 @@ public sealed class WtsSessionAgentHost : ISessionAgentHost
 
     private static (SafeProcessHandle Process, int Pid) CreateInSession(uint sessionId, string exe, string commandLine)
     {
-        var self = IntPtr.Zero;
-        var token = IntPtr.Zero;
-        var environment = IntPtr.Zero;
-        var desktop = IntPtr.Zero;
-        var commandLineBuffer = IntPtr.Zero;
+        var token = OpenAgentToken();
         try
         {
-            if (!OpenProcessToken(
-                    GetCurrentProcess(),
-                    TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY | TOKEN_ADJUST_DEFAULT | TOKEN_ADJUST_SESSIONID,
-                    out self))
-            {
-                throw Failure("OpenProcessToken");
-            }
-
-            if (!DuplicateTokenEx(self, MAXIMUM_ALLOWED, IntPtr.Zero, SecurityImpersonation, TokenPrimary, out token))
-            {
-                throw Failure("DuplicateTokenEx");
-            }
-
             var session = sessionId;
             if (!SetTokenInformation(token, TokenSessionId, ref session, sizeof(uint)))
             {
                 throw Failure("SetTokenInformation(TokenSessionId)");
             }
 
+            return StartWithToken(token, exe, commandLine, Desktop);
+        }
+        finally
+        {
+            CloseHandle(token);
+        }
+    }
+
+    /// <summary>
+    /// A copy of this process's token without the privileges the agent does
+    /// not use (<see cref="AgentToken"/>), with the access the launch needs
+    /// on it. The handle belongs to the caller.
+    /// </summary>
+    /// <exception cref="Win32Exception">The token could not be opened or copied.</exception>
+    internal static IntPtr OpenAgentToken()
+    {
+        // The copy has only the access of the handle it is made from, so that
+        // handle carries what the launch does with the copy: TokenSessionId
+        // (ADJUST_DEFAULT, ADJUST_SESSIONID), CreateEnvironmentBlock and
+        // CreateProcessAsUser (QUERY, DUPLICATE, ASSIGN_PRIMARY).
+        const uint Access = TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY | TOKEN_ADJUST_DEFAULT | TOKEN_ADJUST_SESSIONID;
+        if (!OpenProcessToken(GetCurrentProcess(), Access, out var self))
+        {
+            throw Failure("OpenProcessToken");
+        }
+
+        try
+        {
+            return AgentToken.CreateRestricted(self, AgentToken.KeptPrivileges);
+        }
+        finally
+        {
+            CloseHandle(self);
+        }
+    }
+
+    /// <summary>
+    /// Starts <paramref name="exe"/> with <paramref name="token"/> on
+    /// <paramref name="desktopName"/> (<see langword="null"/>: this process's
+    /// desktop), with the token's own environment.
+    /// </summary>
+    /// <exception cref="Win32Exception">The environment or the process could not be created.</exception>
+    internal static (SafeProcessHandle Process, int Pid) StartWithToken(
+        IntPtr token, string exe, string commandLine, string? desktopName)
+    {
+        var environment = IntPtr.Zero;
+        var desktop = IntPtr.Zero;
+        var commandLineBuffer = IntPtr.Zero;
+        try
+        {
             if (!CreateEnvironmentBlock(out environment, token, inherit: false))
             {
                 throw Failure("CreateEnvironmentBlock");
             }
 
-            desktop = Marshal.StringToHGlobalUni(Desktop);
+            desktop = desktopName is null ? IntPtr.Zero : Marshal.StringToHGlobalUni(desktopName);
             commandLineBuffer = Marshal.StringToHGlobalUni(commandLine); // must be writable
             var startup = new STARTUPINFOW
             {
@@ -134,15 +168,7 @@ public sealed class WtsSessionAgentHost : ISessionAgentHost
             if (commandLineBuffer != IntPtr.Zero) Marshal.FreeHGlobal(commandLineBuffer);
             if (desktop != IntPtr.Zero) Marshal.FreeHGlobal(desktop);
             if (environment != IntPtr.Zero) DestroyEnvironmentBlock(environment);
-            if (token != IntPtr.Zero) CloseHandle(token);
-            if (self != IntPtr.Zero) CloseHandle(self);
         }
-    }
-
-    private static Win32Exception Failure(string call)
-    {
-        var error = Marshal.GetLastPInvokeError();
-        return new Win32Exception(error, $"{call} failed ({error}).");
     }
 
     private sealed class NativeAgentProcess : IAgentProcess

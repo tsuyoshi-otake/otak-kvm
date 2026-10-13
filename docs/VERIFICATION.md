@@ -313,11 +313,11 @@ M3 は第 2 ラウンドの結果（KILLED）で 1 回だけ数える。第 1 �
 
 | 箇所 | 内容 | 理由 | 代替の確認方法 |
 |---|---|---|---|
-| `KvmWorker`（合成ルート） | `router.DeliverLocal` の代入、`PeerDetached` 購読、`isReachable: router.HasPeer` の配線 | ホスト全体（トランスポート・Win32 フック）を起動しないと通らない | 実機手順（§6） |
+| `KvmWorker`（合成ルート） | `router.DeliverLocal` の代入、`PeerDetached` 購読、`isReachable: router.HasPeer` の配線、`CursorCloak` の生成と `setCursorHidden` の配線 | ホスト全体（トランスポート・Win32 フック）を起動しないと通らない | 実機手順（§6） |
 | `InputEngine` のリモート端経路 | `ForwardRemoteMouseMove` → `TryRemoteEdgeHit`（100 ms スロットル） | Win32 低レベルフックに依存 | 実機手順（§6） |
 | `InputInjector` | `SendInput` 呼び出し | Win32 依存 | 実機手順（§6） |
 | `MachineSwitcher._switchGate` のデッドロック非発生 | ロックはコールバック（`sendRemote` = 投げっぱなしの `DispatchLocalAsync`、`SetCursorPos`、`RemoteEntered`）をまたいで保持される | TLA+ はロック保持中のコールバックをモデル化していない。テストは単一ロックの直列化だけを確認 | コードレビュー: どのコールバックも、switcher を呼び返す他コンポーネントのロックを取らない（2026-10-07 時点。`ownership.Switched` の購読者 `InputEngine.OnOwnershipSwitched` も `Volatile` 書き込みのみ）。低レベルフックのスレッドは、他スレッドの切替（ログ書き込みを含む）が終わるまで待つことがある。待ち時間と `LowLevelHooksTimeout` の関係は未測定 |
-| `CursorParker` の実 Win32 `ShowCursor` | Win32 の表示カウンタは呼び出しスレッド単位の可能性がある。切替は複数スレッド（フック、ブリッジ、IPC）から呼ばれるため、隠した後に別スレッドから表示しても戻らない、またはウィンドウを持たないスレッドからでは見た目に効かない可能性がある（G7） | Win32 依存。テストは差し替え口（`setCursorHidden`）までしか見ていない | 実機手順（§6 手順 7） |
+| `CursorCloak` の見た目の効果（#21） | 隠すウィンドウの位置・スタイル・不透明度、`WM_SETCURSOR` への応答、スレッドをまたぐ要求の順序、失敗のログは `CursorCloakTests` で確認済み。実際のデスクトップでカーソルが消えることは、開発機の SYSTEM でないプロセスでの一時的な確認（2026-10-13）だけで、インストールしたエージェント（SYSTEM、`winsta0\default`）では未確認。後から開いた最前面ウィンドウに覆われると見える（未対応） | 実際の描画は Win32 とデスクトップに依存する。テストのウィンドウは利用者のカーソルを覆わないよう画面の外に置く | 実機手順（§6 手順 7） |
 
 ## 6. 実機確認手順（エージェントは未実施）
 

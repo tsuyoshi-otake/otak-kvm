@@ -1,5 +1,6 @@
 using OtakKvm.Core;
 using OtakKvm.Transport.Native.Codec;
+using OtakKvm.Transport.Native.Quic;
 
 namespace OtakKvm.Transport.Native.Tests;
 
@@ -100,6 +101,55 @@ public class NativeEventCodecTests
         (await NativeEventCodec.DecodeAsync(old))!.Sequence.ShouldBe(0);
     }
 
+    // #28: the SPAKE2 shares and confirmations survive the JSON envelope
+    // byte for byte, and each frame of a 63-character host name stays
+    // within the handshake frame limit.
+    [Fact]
+    public async Task PairingFrames_RoundTripTheirBytes_WithinTheHandshakeLimit()
+    {
+        var name = new string('N', 63);
+        var share = Enumerable.Range(0, 256).Select(i => (byte)i).ToArray();
+        var confirmation = Enumerable.Range(0, 32).Select(i => (byte)(255 - i)).ToArray();
+        InputEvent[] frames =
+        [
+            new PairingRequestEvent
+            {
+                Origin = new MachineId(2u), Target = MachineId.None, TimestampUnixNs = 1,
+                DisplayName = name, Share = share,
+            },
+            new PairingChallengeEvent
+            {
+                Origin = new MachineId(1u), Target = new MachineId(2u), TimestampUnixNs = 2,
+                DisplayName = name, Share = share, Confirmation = confirmation,
+            },
+            new PairingConfirmEvent
+            {
+                Origin = new MachineId(2u), Target = new MachineId(1u), TimestampUnixNs = 3,
+                Confirmation = confirmation,
+            },
+        ];
+
+        using var ms = new MemoryStream();
+        foreach (var frame in frames)
+        {
+            var bytes = NativeEventCodec.Encode(frame);
+            (bytes.Length - 4).ShouldBeLessThanOrEqualTo(NativeQuicConstants.MaxHandshakeFrameBytes);
+            ms.Write(bytes);
+        }
+
+        ms.Position = 0;
+        var request = (await NativeEventCodec.DecodeAsync(ms)).ShouldBeOfType<PairingRequestEvent>();
+        request.DisplayName.ShouldBe(name);
+        request.Share.ShouldBe(share);
+        var challenge = (await NativeEventCodec.DecodeAsync(ms)).ShouldBeOfType<PairingChallengeEvent>();
+        challenge.Target.ShouldBe(new MachineId(2u));
+        challenge.Share.ShouldBe(share);
+        challenge.Confirmation.ShouldBe(confirmation);
+        var confirm = (await NativeEventCodec.DecodeAsync(ms)).ShouldBeOfType<PairingConfirmEvent>();
+        confirm.Confirmation.ShouldBe(confirmation);
+        (await NativeEventCodec.DecodeAsync(ms)).ShouldBeNull();
+    }
+
     [Fact]
     public async Task EmptyStream_ReturnsNull()
     {
@@ -118,5 +168,130 @@ public class NativeEventCodecTests
         });
         using var ms = new MemoryStream(bytes, 0, bytes.Length - 2);
         await Should.ThrowAsync<EndOfStreamException>(async () => await NativeEventCodec.DecodeAsync(ms));
+    }
+
+    // #30: the length is checked before the payload is read, so a prefix
+    // with nothing behind it is refused as too long, not as truncated.
+    [Theory]
+    [InlineData(4097u, 4096)]
+    [InlineData((uint)NativeEventCodec.MaxFrameBytes + 1, NativeEventCodec.MaxFrameBytes)]
+    [InlineData(uint.MaxValue, NativeEventCodec.MaxFrameBytes)]
+    public async Task LengthOverTheLimit_IsRefusedBeforeThePayloadIsRead(uint length, int limit)
+    {
+        using var ms = new MemoryStream(LengthPrefix(length));
+
+        var ex = await Should.ThrowAsync<InvalidDataException>(async () =>
+            await NativeEventCodec.DecodeAsync(ms, limit, onUnknownType: null));
+
+        ex.Message.ShouldContain($"limit {limit}");
+    }
+
+    // An envelope is never empty: a zero length prefix is malformed, not a
+    // frame whose empty payload then fails as JSON.
+    [Theory]
+    [InlineData(4096)]
+    [InlineData(NativeEventCodec.MaxFrameBytes)]
+    public async Task ZeroLength_IsRefusedAsOutOfRange(int limit)
+    {
+        using var ms = new MemoryStream(LengthPrefix(0));
+
+        var ex = await Should.ThrowAsync<InvalidDataException>(async () =>
+            await NativeEventCodec.DecodeAsync(ms, limit, onUnknownType: null));
+
+        ex.Message.ShouldContain($"length 0 out of range (limit {limit})");
+    }
+
+    [Fact]
+    public async Task DefaultDecode_RefusesAFrameOverMaxFrameBytes()
+    {
+        using var ms = new MemoryStream(LengthPrefix((uint)NativeEventCodec.MaxFrameBytes + 1));
+
+        await Should.ThrowAsync<InvalidDataException>(async () => await NativeEventCodec.DecodeAsync(ms));
+    }
+
+    [Fact]
+    public async Task FrameAtTheLimit_IsRead()
+    {
+        var bytes = NativeEventCodec.Encode(Heartbeat(7u));
+        using var ms = new MemoryStream(bytes);
+
+        var decoded = await NativeEventCodec.DecodeAsync(ms, bytes.Length - 4, onUnknownType: null);
+
+        decoded.ShouldBeOfType<PeerHeartbeatEvent>().Origin.Value.ShouldBe(7u);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(NativeEventCodec.MaxFrameBytes + 1)]
+    public async Task LimitOutOfRange_Throws(int limit)
+    {
+        using var ms = new MemoryStream();
+
+        await Should.ThrowAsync<ArgumentOutOfRangeException>(async () =>
+            await NativeEventCodec.DecodeAsync(ms, limit, onUnknownType: null));
+    }
+
+    [Fact]
+    public async Task UnknownType_WithACallback_IsSkipped_AndTheNextEventIsReturned()
+    {
+        using var ms = new MemoryStream([.. RawFrame("""{"type":"FutureEvent","body":{"x":1}}"""), .. NativeEventCodec.Encode(Heartbeat(9u))]);
+        var skipped = new List<string>();
+
+        var decoded = await NativeEventCodec.DecodeAsync(ms, NativeEventCodec.MaxFrameBytes, skipped.Add);
+
+        decoded.ShouldBeOfType<PeerHeartbeatEvent>().Origin.Value.ShouldBe(9u);
+        skipped.ShouldBe(["FutureEvent"]);
+    }
+
+    [Fact]
+    public async Task UnknownTypeAtTheEnd_WithACallback_IsACleanEnd()
+    {
+        using var ms = new MemoryStream(RawFrame("""{"type":"FutureEvent","body":{}}"""));
+        var skipped = new List<string>();
+
+        (await NativeEventCodec.DecodeAsync(ms, NativeEventCodec.MaxFrameBytes, skipped.Add)).ShouldBeNull();
+        skipped.ShouldBe(["FutureEvent"]);
+    }
+
+    [Fact]
+    public async Task UnknownType_WithoutACallback_Throws()
+    {
+        using var ms = new MemoryStream(RawFrame("""{"type":"FutureEvent","body":{}}"""));
+
+        await Should.ThrowAsync<NotSupportedException>(async () => await NativeEventCodec.DecodeAsync(ms));
+    }
+
+    [Theory]
+    [InlineData("""{"body":{}}""")]
+    [InlineData("""{"type":null,"body":{}}""")]
+    [InlineData("""{"type":"","body":{}}""")]
+    public async Task EnvelopeWithoutAType_IsMalformed_EvenWithACallback(string json)
+    {
+        using var ms = new MemoryStream(RawFrame(json));
+        var skipped = new List<string>();
+
+        await Should.ThrowAsync<InvalidDataException>(async () =>
+            await NativeEventCodec.DecodeAsync(ms, NativeEventCodec.MaxFrameBytes, skipped.Add));
+        skipped.ShouldBeEmpty();
+    }
+
+    private static PeerHeartbeatEvent Heartbeat(uint origin) => new()
+    {
+        Origin = new MachineId(origin),
+        Target = MachineId.None,
+        TimestampUnixNs = 0,
+    };
+
+    private static byte[] LengthPrefix(uint length)
+    {
+        var prefix = new byte[4];
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(prefix, length);
+        return prefix;
+    }
+
+    private static byte[] RawFrame(string json)
+    {
+        var payload = System.Text.Encoding.UTF8.GetBytes(json);
+        return [.. LengthPrefix((uint)payload.Length), .. payload];
     }
 }

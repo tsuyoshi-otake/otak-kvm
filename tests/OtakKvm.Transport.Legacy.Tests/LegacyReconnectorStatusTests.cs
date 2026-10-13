@@ -57,9 +57,10 @@ public class LegacyReconnectorStatusTests
     {
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(60));
         var registry = new ConnectionStatusRegistry();
+        using var dead = new DeadPort();
 
         await using var reconnector = new LegacyReconnector(
-            "127.0.0.1", DeadPort(), ClientCtx, (_, _) => Task.CompletedTask, new ListLogger(),
+            "127.0.0.1", dead.Port, ClientCtx, (_, _) => Task.CompletedTask, new ListLogger(),
             new LegacyReconnectorOptions { Random = () => 0.5, Status = registry.Register("127.0.0.1", "Legacy") });
         reconnector.Start();
 
@@ -174,15 +175,6 @@ public class LegacyReconnectorStatusTests
     public void ToLinkError_KeepsTheStage(string reason, LinkErrorKind expected)
     {
         LegacyReconnector.ToLinkError(Enum.Parse<LegacyConnectFailure>(reason)).ShouldBe(expected);
-    }
-
-    private static int DeadPort()
-    {
-        using var probe = new TcpListener(IPAddress.Loopback, 0);
-        probe.Start();
-        var port = ((IPEndPoint)probe.LocalEndpoint).Port;
-        probe.Stop();
-        return port;
     }
 
     private static async Task Until(Func<bool> condition, CancellationToken ct)

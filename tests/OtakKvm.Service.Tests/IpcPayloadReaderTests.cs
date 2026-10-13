@@ -1,3 +1,4 @@
+using System.Net;
 using System.Text.Json;
 using OtakKvm.Core;
 using OtakKvm.Ipc;
@@ -19,6 +20,9 @@ public sealed class IpcPayloadReaderTests
 {
     // Test value only; not a real security code.
     private const string TestSecurityCode = "test-code-0123456789abcdef";
+
+    // Test value only; not a real invitation code.
+    private const string TestInvitationCode = "000000";
 
     [Fact]
     public async Task SaveProfile_OverTheWire_KeepsEveryField()
@@ -280,6 +284,59 @@ public sealed class IpcPayloadReaderTests
         using var doc = JsonDocument.Parse(json);
 
         IpcPayloadReader.ReadMatrixRevision(doc.RootElement).ShouldBe(0);
+    }
+
+    [Fact]
+    public async Task JoinPeer_OverTheWire_ReadsEveryField()
+    {
+        var request = await RoundTripAsync("joinPeer",
+            p => IpcPayloadReader.ReadJoinRequest(p, "SELF"),
+            client => client.JoinPeerAsync("192.0.2.10", 15201, TestInvitationCode, "JOINER"),
+            new JoinResult(false, null, null, "not paired (test)"));
+
+        request.Remote.ShouldBe(new IPEndPoint(IPAddress.Parse("192.0.2.10"), 15201));
+        request.Pin.ShouldBe(TestInvitationCode);
+        request.DisplayName.ShouldBe("JOINER");
+    }
+
+    // #30: these used to escape joinPeer's error handling (GetInt32 on a
+    // string, IPAddress.Parse on a name) instead of answering a JoinResult.
+    [Theory]
+    [InlineData("""{"host":"192.0.2.10","port":0,"pin":"000000"}""", "port")]
+    [InlineData("""{"host":"192.0.2.10","port":65536,"pin":"000000"}""", "port")]
+    [InlineData("""{"host":"192.0.2.10","port":"15201","pin":"000000"}""", "port")]
+    [InlineData("""{"host":"192.0.2.10","port":15201.5,"pin":"000000"}""", "port")]
+    [InlineData("""{"host":"192.0.2.10","pin":"000000"}""", "port")]
+    [InlineData("""{"host":"peer-pc","port":15201,"pin":"000000"}""", "host")]
+    [InlineData("""{"host":"","port":15201,"pin":"000000"}""", "host")]
+    [InlineData("""{"host":7,"port":15201,"pin":"000000"}""", "host")]
+    [InlineData("""{"port":15201,"pin":"000000"}""", "host")]
+    [InlineData("""{"host":"192.0.2.10","port":15201,"pin":""}""", "invitation code")]
+    [InlineData("""{"host":"192.0.2.10","port":15201,"pin":0}""", "invitation code")]
+    [InlineData("""{"host":"192.0.2.10","port":15201}""", "invitation code")]
+    public void ReadJoinRequest_BadInput_IsRefusedWithoutEchoingTheCode(string json, string named)
+    {
+        using var doc = JsonDocument.Parse(json);
+
+        var ex = Should.Throw<ArgumentException>(() => IpcPayloadReader.ReadJoinRequest(doc.RootElement, "SELF"));
+
+        ex.Message.ShouldStartWith("Refused joinPeer:");   // not a framework message from IPEndPoint
+        ex.Message.ShouldContain(named);
+        ex.Message.ShouldNotContain("000000");
+    }
+
+    [Fact]
+    public void ReadJoinRequest_NoDisplayName_UsesTheDefault_AndToStringLeavesTheCodeOut()
+    {
+        using var doc = JsonDocument.Parse(
+            """{"HOST":"192.0.2.10","Port":65535,"PIN":"000000","displayName":null}""");
+
+        var request = IpcPayloadReader.ReadJoinRequest(doc.RootElement, "SELF");
+
+        request.Remote.Port.ShouldBe(65535);
+        request.DisplayName.ShouldBe("SELF");
+        request.ToString().ShouldNotContain("000000");
+        request.ToString().ShouldContain("SELF");
     }
 
     [Fact]

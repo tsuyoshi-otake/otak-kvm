@@ -25,6 +25,13 @@ public enum HandshakeOutcome
     NonceMismatch,
     UnexpectedPackageType,
     Cancelled,
+
+    /// <summary>
+    /// The peer's Handshake carried this host's own machine id or nonces:
+    /// this host's own packets came back (an echoing endpoint, or a relay
+    /// between this host's client and server), not another machine (#33).
+    /// </summary>
+    Reflected,
 }
 
 /// <summary>
@@ -155,6 +162,17 @@ public static class LegacyHandshake
             // on our Ack to complete its side of the handshake.
             if (frame.Packet.Type == LegacyPackageType.Handshake)
             {
+                // Both directions are keyed by the same code, so an endpoint
+                // that echoes this host's bytes back (a salted header too)
+                // makes them decrypt fine; never take them for another machine.
+                if ((frame.Packet.Src != 0 && frame.Packet.Src == selfId.Value)
+                    || (frame.Packet.Machine1 == n1 && frame.Packet.Machine2 == n2
+                        && frame.Packet.Machine3 == n3 && frame.Packet.Machine4 == n4))
+                {
+                    return new HandshakeResult(HandshakeOutcome.Reflected, default, null,
+                        "peer Handshake carried this host's own machine id or nonces");
+                }
+
                 if (peerId.Value == 0 && frame.Packet.Src != 0)
                 {
                     peerId = new MachineId(frame.Packet.Src);
@@ -203,6 +221,12 @@ public static class LegacyHandshake
             {
                 peerId = new MachineId(frame.Packet.Src);
                 peerName ??= frame.Packet.ReadMachineName();
+            }
+
+            if (peerId.Value != 0 && peerId == selfId)
+            {
+                return new HandshakeResult(HandshakeOutcome.Reflected, default, null,
+                    "HandshakeAck carried this host's own machine id");
             }
 
             return new HandshakeResult(HandshakeOutcome.Ok, peerId, peerName, null);

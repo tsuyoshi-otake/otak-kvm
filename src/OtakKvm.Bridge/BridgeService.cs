@@ -25,7 +25,8 @@ namespace OtakKvm.Bridge;
 ///       completes (both transports complete it when the session dies).</item>
 /// <item>Replacement — a newer session with the same id attaches while the
 ///       old one is already <see cref="PeerState.Lost"/>.</item>
-/// <item>Explicit <see cref="DetachPeerAsync"/>.</item>
+/// <item>Explicit <see cref="DetachPeerAsync"/> (tests; the service relies
+///       on the first two).</item>
 /// </list>
 /// <para>Ownership: the bridge disposes a peer only when it was attached
 /// with <c>disposeOnDetach: true</c> (inbound sessions nobody else owns).
@@ -127,7 +128,7 @@ public sealed class BridgeService : IAsyncDisposable
     /// and raises <see cref="PeerDetached"/>; disposes it only if it was
     /// attached with <c>disposeOnDetach: true</c>.
     /// </summary>
-    public async ValueTask DetachPeerAsync(MachineId id)
+    internal async ValueTask DetachPeerAsync(MachineId id)
     {
         PeerPump? pump;
         lock (_membershipGate)

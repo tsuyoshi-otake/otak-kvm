@@ -565,6 +565,14 @@ public class LogViewModelTests
     private static string Entry(string level, string message) =>
         $"2026-10-08 12:00:00.000 +09:00 [{level}] {message}";
 
+    // Test classes run in parallel. Two STA threads creating WPF elements at the
+    // same time can deadlock inside WPF's type initializers and its shared BAML
+    // schema lock (ScrollViewer/ContentPresenter static constructors against
+    // WpfSharedBamlSchemaContext), which hung the whole test run. Every caller
+    // goes through this gate, so only one STA thread touches WPF at a time.
+    private static readonly Lock StaGate = new();
+
+    /// <summary>Runs <paramref name="work"/> on a fresh STA thread, one caller at a time.</summary>
     internal static T OnStaThread<T>(Func<T> work)
     {
         T result = default!;
@@ -581,8 +589,12 @@ public class LogViewModelTests
             }
         });
         thread.SetApartmentState(ApartmentState.STA);
-        thread.Start();
-        thread.Join();
+        lock (StaGate)
+        {
+            thread.Start();
+            thread.Join();
+        }
+
         if (failure is not null)
         {
             ExceptionDispatchInfo.Capture(failure).Throw();

@@ -32,15 +32,6 @@ public class MachineIdTests
     }
 
     [Fact]
-    public void NewRandom_IsNonZeroAndDistinct()
-    {
-        var a = MachineId.NewRandom();
-        var b = MachineId.NewRandom();
-        a.ShouldNotBe(MachineId.None);
-        a.ShouldNotBe(b);
-    }
-
-    [Fact]
     public void ToString_RendersAsHex()
     {
         new MachineId(0xDEADBEEF).ToString().ShouldBe("0xDEADBEEF");

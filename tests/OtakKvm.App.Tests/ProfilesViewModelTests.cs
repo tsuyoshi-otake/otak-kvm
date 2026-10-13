@@ -806,6 +806,7 @@ public class ProfilesViewModelTests
             Register(server);
             server.Start();
             _server = server;
+            TestPipe.WaitUntilListening(PipeName);
         }
 
         public async Task StopAsync()

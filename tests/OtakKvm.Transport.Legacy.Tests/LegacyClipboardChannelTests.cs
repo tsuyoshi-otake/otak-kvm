@@ -55,6 +55,42 @@ public sealed class LegacyClipboardHeaderTests
         var small = new byte[100];
         Assert.Null(LegacyClipboardHeader.TryParse(small));
     }
+
+    [Theory]
+    [InlineData("text", LegacyClipboardKind.Text, null)]
+    [InlineData("image", LegacyClipboardKind.Image, null)]
+    [InlineData("file:report.bin", LegacyClipboardKind.File, "report.bin")]
+    [InlineData(@"file:..\x", LegacyClipboardKind.File, @"..\x")]
+    [InlineData(@"C:\tmp\hello.txt", LegacyClipboardKind.Other, null)]
+    public void Kind_AndFileName_ComeFromTheLabel(string label, LegacyClipboardKind kind, string? fileName)
+    {
+        var header = new LegacyClipboardHeader(1, label);
+
+        header.Kind.ShouldBe(kind);
+        header.FileName.ShouldBe(fileName);
+    }
+
+    [Fact]
+    public void ForFile_RoundTripsTheName()
+    {
+        var parsed = LegacyClipboardHeader.TryParse(LegacyClipboardHeader.ForFile(7, "a b.txt").ToBytes());
+
+        parsed.ShouldNotBeNull().Kind.ShouldBe(LegacyClipboardKind.File);
+        parsed.FileName.ShouldBe("a b.txt");
+    }
+
+    [Theory]
+    [InlineData(-1, false)]
+    [InlineData(0, true)]
+    [InlineData(LegacyClipboardHeader.MaxDataSize, true)]
+    [InlineData(LegacyClipboardHeader.MaxDataSize + 1, false)]
+    [InlineData(long.MaxValue, false)]
+    public void HasAcceptableSize_AllowsZeroTo100MB(long size, bool acceptable)
+    {
+        var parsed = LegacyClipboardHeader.TryParse(new LegacyClipboardHeader(size, "file:x").ToBytes());
+
+        parsed.ShouldNotBeNull().HasAcceptableSize.ShouldBe(acceptable);
+    }
 }
 
 public sealed class LegacyClipboardChannelTests
@@ -68,21 +104,17 @@ public sealed class LegacyClipboardChannelTests
             "Test-Code\\123456",
             MwbCompat.Garage);
 
-        await using var server = new LegacyClipboardChannelServer(
-            ctx, new IPEndPoint(IPAddress.Loopback, 0));
-        server.Start();
-        var endpoint = server.LocalEndPoint;
+        await using var server = RunningClipboardServer.Start(ctx);
+        var endpoint = server.EndPoint;
 
         var payload = System.Text.Encoding.UTF8.GetBytes("hello clipboard");
         var header = new LegacyClipboardHeader(payload.Length, "text");
-
-        var acceptTask = server.AcceptOneAsync(TestContext.Current.CancellationToken);
 
         var client = new LegacyClipboardChannelClient(ctx);
         await client.SendAsync(endpoint, header, payload,
             push: true, ct: TestContext.Current.CancellationToken);
 
-        var transfer = await acceptTask;
+        var transfer = await server.NextAsync(TestContext.Current.CancellationToken);
         Assert.Equal(payload.Length, transfer.Header.DataSize);
         Assert.Equal("text", transfer.Header.Label);
         Assert.Equal(payload, transfer.Payload);
@@ -99,10 +131,8 @@ public sealed class LegacyClipboardChannelTests
             "Test-Code\\123456",
             MwbCompat.Garage);
 
-        await using var server = new LegacyClipboardChannelServer(
-            ctx, new IPEndPoint(IPAddress.Loopback, 0));
-        server.Start();
-        var endpoint = server.LocalEndPoint;
+        await using var server = RunningClipboardServer.Start(ctx);
+        var endpoint = server.EndPoint;
 
         // 2 MiB of deterministic bytes — above the 1MiB threshold where MWB
         // switches from ClipboardImage packets on 15101 to the 15100 channel.
@@ -113,13 +143,12 @@ public sealed class LegacyClipboardChannelTests
         }
 
         var header = new LegacyClipboardHeader(payload.Length, "image");
-        var acceptTask = server.AcceptOneAsync(TestContext.Current.CancellationToken);
 
         var client = new LegacyClipboardChannelClient(ctx);
         await client.SendAsync(endpoint, header, payload,
             push: true, ct: TestContext.Current.CancellationToken);
 
-        var transfer = await acceptTask;
+        var transfer = await server.NextAsync(TestContext.Current.CancellationToken);
         Assert.Equal(payload.Length, transfer.Header.DataSize);
         Assert.Equal("image", transfer.Header.Label);
         Assert.Equal(payload, transfer.Payload);
@@ -134,9 +163,7 @@ public sealed class LegacyClipboardChannelTests
 
         // Configured Garage: the PowerToys schemes are only reached by detection.
         var serverCtx = new LegacyPeerLite(new MachineId(0x0A0B0C0D), "receiver", code, MwbCompat.Garage);
-        await using var server = new LegacyClipboardChannelServer(
-            serverCtx, new IPEndPoint(IPAddress.Loopback, 0));
-        server.Start();
+        await using var server = RunningClipboardServer.Start(serverCtx);
 
         // An odd length, so the last cipher block carries zero padding.
         var payload = new byte[100_003];
@@ -148,13 +175,12 @@ public sealed class LegacyClipboardChannelTests
         foreach (var compat in Enum.GetValues<MwbCompat>())
         {
             var senderCtx = new LegacyPeerLite(new MachineId(0x55660000u + (uint)compat), $"sender-{compat}", code, compat);
-            var header = new LegacyClipboardHeader(payload.Length, "file:report.bin");
-            var acceptTask = server.AcceptOneAsync(ct);
+            var header = LegacyClipboardHeader.ForFile(payload.Length, "report.bin");
 
             await new LegacyClipboardChannelClient(senderCtx).SendAsync(
-                server.LocalEndPoint, header, payload, push: true, ct: ct);
+                server.EndPoint, header, payload, push: true, ct: ct);
 
-            var transfer = await acceptTask;
+            var transfer = await server.NextAsync(ct);
             transfer.Header.DataSize.ShouldBe(payload.Length, $"{compat}");
             transfer.Header.Label.ShouldBe("file:report.bin", $"{compat}");
             transfer.Payload.ShouldBe(payload, $"{compat}");

@@ -208,6 +208,49 @@ public sealed class CapturedInputGateTests
         h.InjectedLocal.ShouldBeEmpty();
     }
 
+    [Fact]
+    public void HoldsButton_IsTrueWhileAPressedMouseButtonIsDownOnThatMachine()
+    {
+        // #37: the switcher refuses edge pushes during a drag.
+        var tracker = new HeldInputTracker();
+        tracker.Route(Key(VK_A, KeyState.Down), Self);
+        tracker.HoldsButton(Self).ShouldBeFalse();     // a key is not a drag
+
+        tracker.Route(Button(MouseButton.Left, ButtonState.Down), PeerB);
+        tracker.HoldsButton(PeerB).ShouldBeTrue();
+        tracker.HoldsButton(Self).ShouldBeFalse();
+
+        tracker.Route(Button(MouseButton.Left, ButtonState.Up), Self);   // the release goes where the press went
+        tracker.HoldsButton(PeerB).ShouldBeFalse();
+    }
+
+    [Fact]
+    public void HoldsButton_EndsWhenASwitchOrADesktopChangeReleasesTheButton()
+    {
+        using var h = new Harness();
+        h.Physical(Button(MouseButton.Left, ButtonState.Down));
+        h.Gate.HoldsButton(Self).ShouldBeTrue();
+
+        h.Ownership.SwitchTo(PeerB);                 // a hotkey switch mid-drag
+        h.Gate.HoldsButton(Self).ShouldBeFalse();
+
+        h.Physical(Button(MouseButton.Right, ButtonState.Down));
+        h.Gate.HoldsButton(PeerB).ShouldBeTrue();
+        h.Gate.ReleaseAll("DesktopSwitch");           // its release would be lost on the secure desktop
+        h.Gate.HoldsButton(PeerB).ShouldBeFalse();
+    }
+
+    [Fact]
+    public void Engine_ReportsNoButtonHeld_UntilAButtonIsPressedThroughIt()
+    {
+        using var engine = new InputEngine();
+        engine.IsMouseButtonHeldOn(Self).ShouldBeFalse();   // no ownership attached yet
+
+        engine.AttachOwnership(new CursorOwnership(Self));
+
+        engine.IsMouseButtonHeldOn(Self).ShouldBeFalse();
+    }
+
     private static string Describe(InputEvent evt) => evt switch
     {
         KeyEvent k => $"{k.VirtualKey} {k.State}",

@@ -95,7 +95,19 @@ static async Task RunLauncherAsync(string[] args)
         Probe = AgentLivenessProbe.QueryAsync,
         StatusChanged = status => LauncherStatusFile.Write(LauncherStatusFile.DefaultPath, status),
     });
-    await builder.Build().RunAsync();
+    var host = builder.Build();
+
+    // A failed launcher must not look like a clean stop to SCM, or the
+    // service recovery never restarts it (#39).
+    if (host.Services.GetRequiredService<IHostLifetime>() is WindowsServiceLifetime service)
+    {
+        LauncherFaultExitCode.Register(
+            host.Services.GetRequiredService<IHostApplicationLifetime>(),
+            host.Services.GetServices<IHostedService>().OfType<SessionAgentLauncher>().Single(),
+            code => service.ExitCode = code);
+    }
+
+    await host.RunAsync();
 }
 
 static async Task RunKvmAsync(string[] args, AgentCommandLine? agent)
@@ -149,7 +161,13 @@ static async Task RunKvmAsync(string[] args, AgentCommandLine? agent)
         builder.Services.AddHostedService<AgentLifetimeWatcher>();
     }
 
-    await builder.Build().RunAsync();
+    var host = builder.Build();
+    if (agent is not null)
+    {
+        AgentToken.ReportCurrentProcess(host.Services.GetRequiredService<ILoggerFactory>().CreateLogger(typeof(AgentToken).FullName!));
+    }
+
+    await host.RunAsync();
 }
 
 // Before anything is read from %ProgramData%\otak-kvm: see ProgramDataAcl.
