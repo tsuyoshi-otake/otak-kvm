@@ -226,6 +226,14 @@ something already exists:
   IPv4 compared as IPv4, link-local only on the interface whose scope id
   it arrived with; the NIC list (`LocalAddressSnapshot`) is cached until
   `NetworkChange` reports a change
+- Tray after an MSI upgrade (#50): `OtakKvm.App/InstalledVersionWatch.cs`
+  (each new Service connection in `TrayHost` arms one check; it waits for
+  `Global\_MSIExecute`, then compares the informational version read from
+  the App's dll file itself with the one at start; `FileVersionInfo` would
+  answer from the loaded module and never see the new build) and
+  `AppLaunch.TryStartReplacement`
+  (`--replaces-running`, 15 s mutex hand-off). Restart Manager does not
+  restart the tray for an elevated `msiexec /qb` (event 10010)
 
 Style knobs: `Directory.Build.props` sets `TreatWarningsAsErrors=true` but
 relaxes style analyzers (`EnforceCodeStyleInBuild=false`). If you tighten

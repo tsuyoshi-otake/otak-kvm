@@ -34,6 +34,7 @@ internal sealed class TrayHost : IDisposable
     private CancellationTokenSource? _pushCts;
     private readonly ClipboardSync _clipboardSync;
     private ClipboardChangeListener? _clipboardListener;
+    private readonly InstalledVersionWatch _versionWatch = InstalledVersionWatch.ForThisApp();
 
     public TrayHost(App app)
     {
@@ -54,6 +55,7 @@ internal sealed class TrayHost : IDisposable
         {
             Interval = TimeSpan.FromSeconds(5),
         };
+        _poll.Tick += (_, _) => RelaunchIfUpdated();
         _poll.Tick += async (_, _) => await PollServiceStateAsync();
         _poll.Start();
         _ = PollServiceStateAsync();   // kick once at startup
@@ -95,6 +97,10 @@ internal sealed class TrayHost : IDisposable
                 _pushClient = client;
                 await client.PingAsync(ct);
                 backoff.Reset();
+
+                // An install stops and starts the Service, so a new
+                // connection is when a newer build may be on disk (#50).
+                _versionWatch.ServiceConnected();
 
                 while (!ct.IsCancellationRequested)
                 {
@@ -167,6 +173,16 @@ internal sealed class TrayHost : IDisposable
                     break;
             }
         });
+    }
+
+    private void RelaunchIfUpdated()
+    {
+        // Restart Manager neither closes nor restarts the tray in an
+        // elevated or silent install (#50): run the new build ourselves.
+        if (!_disposed && _versionWatch.ShouldRelaunch())
+        {
+            _app.RelaunchForUpdate();
+        }
     }
 
     private async Task PollServiceStateAsync()
