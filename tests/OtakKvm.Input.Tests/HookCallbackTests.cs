@@ -162,7 +162,7 @@ public sealed class HookCallbackTests
         using var move = Mouse(1, 1);
         using var key = Key(0x41);
         var before = health.LastSeenTick;
-        Thread.Sleep(30);
+        WaitForTickCountToPass(before, 20);
 
         mouse.Dispatch(WM_MOUSEMOVE, move.Pointer);
         keyboard.Dispatch(WM_KEYDOWN, key.Pointer);
@@ -176,12 +176,21 @@ public sealed class HookCallbackTests
     {
         var health = new HookHealth();
         var before = health.LastSeenTick;
-        Thread.Sleep(30);
+        WaitForTickCountToPass(before, 20);
 
         health.MarkInstalled();
 
         health.Events.ShouldBe(0);
         unchecked((int)(health.LastSeenTick - before)).ShouldBeGreaterThanOrEqualTo(20);
+    }
+
+    // HookHealth stamps Environment.TickCount, which moves in steps of about
+    // 15.6 ms, so a 30 ms sleep could advance it by only 16 (PR #51 CI).
+    // Wait on that clock itself instead.
+    private static void WaitForTickCountToPass(uint start, int milliseconds)
+    {
+        SpinWait.SpinUntil(() => unchecked(Environment.TickCount - (int)start) >= milliseconds, TimeSpan.FromSeconds(5))
+            .ShouldBeTrue();
     }
 
     [Fact]

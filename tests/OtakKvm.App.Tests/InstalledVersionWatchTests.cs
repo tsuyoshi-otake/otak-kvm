@@ -161,10 +161,14 @@ public sealed class InstalledVersionWatchTests
         // #50: the first real-machine run did not relaunch. FileVersionInfo
         // answered from the module this process had loaded from the path,
         // so the build an installer wrote there was never seen.
+        // The loaded build is not a copy of the App: a second assembly named
+        // otak-kvm in the process makes WPF look up /otak-kvm;component/
+        // XAML in the copy, and a view test running alongside failed with
+        // "does not have a resource identified by the URI" (PR #51 CI).
         var dir = Path.Combine(Path.GetTempPath(), "otak-kvm-app-tests", Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(dir);
-        var target = Path.Combine(dir, "otak-kvm.dll");
-        var loadedBuild = typeof(InstalledVersionWatch).Assembly;
+        var target = Path.Combine(dir, "installed.dll");
+        var loadedBuild = typeof(ShouldAssertException).Assembly;
         var newBuild = typeof(FactAttribute).Assembly;
         InformationalVersionOf(newBuild).ShouldNotBe(InformationalVersionOf(loadedBuild));
         File.Copy(loadedBuild.Location, target);
