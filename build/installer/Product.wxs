@@ -14,9 +14,15 @@
                  Not remembered: pass it again with every update.
     KEEPDATA=1   on uninstall, keep %ProgramData%\otak-kvm.
 
-  An update installs the newer MSI over the old one (MajorUpgrade). Restart
-  Manager closes the running tray app and starts it again afterwards (the
-  app registers itself for that), so no reboot is needed for it (#39).
+  An update installs the newer MSI over the old one (MajorUpgrade). The
+  running tray app replaces itself with the new build once the install is
+  over: the install stops and starts the Service (ServiceControl below), and
+  on the new connection the tray compares its file's version on disk with
+  the one it started from (#50). Restart Manager does not do it in an
+  elevated or silent install: it logged event 10010 ("Application SID does
+  not match Conductor SID") and left the old tray running over the new
+  files. The app still registers for a Restart Manager restart (#39) for
+  installs where Restart Manager does close it.
 
   Built by build-msi.ps1, which publishes both projects into
   $(PayloadDir)\service and $(PayloadDir)\app first. Both are
