@@ -47,7 +47,7 @@ internal sealed class TrayHost : IDisposable
             ContextMenu = BuildMenu(),
             IconSource = BuildStateIcon(TrayState.Disconnected),
         };
-        _icon.TrayLeftMouseUp += (_, _) => _app.ShowMainWindow();
+        TrayIconClicks.Attach(_icon, () => _app.ShowMainWindow());
 
         _icon.ForceCreate();
 
