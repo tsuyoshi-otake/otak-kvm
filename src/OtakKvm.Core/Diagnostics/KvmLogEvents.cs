@@ -335,4 +335,7 @@ public static class KvmLogEvents
 
     /// <summary>Information (Warning when machine-id.json could not be read or written). This PC's own machine id, logged once at startup (#23). The first start derives it from the MAC of the first adapter that is up and the host name and keeps it in machine-id.json; later starts read it back, so an adapter added later (VPN, Hyper-V) does not change it. MachineId, Source (Stored, NewFile, HostRenamed, Unreadable), Path, Saved (the file holds this id), Exception.</summary>
     public static readonly EventId SelfIdentity = new(9009, nameof(SelfIdentity));
+
+    /// <summary>Information (Warning when the class cannot be read or set). The KVM process's priority class, logged once at startup (#64): it raises itself to AboveNormal so a program that keeps every CPU busy at Normal does not starve the hooks, the transports and the IPC; a class already AboveNormal or higher is kept. PriorityClass, Outcome (Raised, Kept, Failed), Before, Wanted, Exception.</summary>
+    public static readonly EventId ProcessPriority = new(9010, nameof(ProcessPriority));
 }

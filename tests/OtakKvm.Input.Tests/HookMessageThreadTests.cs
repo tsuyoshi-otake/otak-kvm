@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using OtakKvm.Input.Hooks;
 using OtakKvm.Input.Interop;
 
@@ -178,4 +179,31 @@ public sealed class HookMessageThreadTests
         disposed.Dispose();
         (await disposed.RespondsAsync(TimeSpan.FromSeconds(5))).ShouldBeFalse();
     }
+
+    [Fact]
+    public void ThePumpThread_RunsAtHighestPriority()
+    {
+        // At Normal, a program that kept every CPU busy made a mouse callback
+        // wait 4 s for a time slice and Windows skipped the hook (#64).
+        using var pump = new HookMessageThread();
+        var managed = ThreadPriority.Normal;
+        var native = 0;
+
+        pump.Start(_ =>
+        {
+            managed = Thread.CurrentThread.Priority;
+            native = GetThreadPriority(GetCurrentThread());
+        });
+
+        managed.ShouldBe(ThreadPriority.Highest);
+        native.ShouldBe(ThreadPriorityHighest);
+    }
+
+    private const int ThreadPriorityHighest = 2;
+
+    [DllImport("kernel32.dll")]
+    private static extern IntPtr GetCurrentThread();
+
+    [DllImport("kernel32.dll")]
+    private static extern int GetThreadPriority(IntPtr thread);
 }

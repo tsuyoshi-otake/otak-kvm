@@ -16,6 +16,10 @@ namespace OtakKvm.Input.Hooks;
 /// uninstall the hook after 300ms for unresponsiveness. MWB does the same
 /// via <c>InputHook.Start</c> (see <c>Class/InputHook.cs:111-335</c>).
 /// <see cref="Switching.CursorCloak"/> runs its window on one as well (#21).
+/// The thread runs at <see cref="ThreadPriority.Highest"/>, as MWB's input
+/// callback thread does: at Normal, a program that keeps every CPU busy
+/// made a mouse callback wait 4 s for a time slice and Windows skipped the
+/// hook (#64).
 /// </summary>
 public sealed class HookMessageThread : IDisposable
 {
@@ -43,6 +47,7 @@ public sealed class HookMessageThread : IDisposable
         {
             IsBackground = true,
             Name = threadName,
+            Priority = ThreadPriority.Highest,
         };
     }
 

@@ -117,7 +117,10 @@ VPN or Hyper-V adapter added later does not change it.
     when the launcher signals or exits (`AgentLifetimeWatcher`); one at a
     time via `Global\otak-kvm-agent`;
   - plain console (`dotnet run`): the whole KVM directly, as before.
-  Secure desktop (UAC / Winlogon) input is not followed yet.
+  Secure desktop (UAC / Winlogon) input is not followed yet. Both KVM roles
+  raise the process to AboveNormal at start and run the hook thread at
+  Highest (`KvmProcessPriority`, 9010, #64), so a program that keeps every
+  CPU busy does not starve the hooks and the transports.
 - **`OtakKvm.App`** is the WPF tray/UI process that runs in the user session
   and talks to the service via `OtakKvm.Ipc`. It does not touch transports
   or input hooks directly.
