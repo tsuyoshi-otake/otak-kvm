@@ -696,4 +696,6 @@
 - Learning:
   - a test's own cancellation must not be tighter than the operation's documented deadline (rules.md [test]);
   - a short idle timeout without PINGs also covers the hello exchange (rules.md [QUIC test]).
+- Independent verification: a rubric-verifier in a fresh context graded .claude/goal-loop/native-quic-test-flakes/rubric.md overall=pass on C1-C8. It ran every injection, mutant, full build and full test itself, plus 10 runs pinned to 2 cores (10/10, 15/15).
+- Commits: 156817a (tests + rubric), ead2d28 (memory), and this line. PR #61 to master; not merged.
 - Follow-up candidate, not in this change: `PairingFlowTests` bounds `PairAsync` with a 15 s token too, and `PairingResponse_StaysReadable_WhenTheJoinerReadsLate(validPin: True)` took 13 s in run 38832927534.
