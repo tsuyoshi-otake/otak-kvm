@@ -69,12 +69,19 @@ public class LegacyReconnectorTests
         var log = new ListLogger();
         var clientCtx = new LegacyPeerContext(
             new MachineId(0xAAAA1111u), "HOST-A", Code, new SystemClock());
+
+        // The backoff sleeps and the coalescing window end only when the
+        // test fires them, so no round starts behind its back however late
+        // the test is scheduled (#56: on the real 1 s backoff a stalled
+        // poll saw the sleep count jump past 1).
+        var clock = new SteppingTimeProvider(autoFire: false);
+        var window = TimeSpan.FromMilliseconds(200);
         await using var reconnector = new LegacyReconnector(
             "127.0.0.1", port, clientCtx, (_, _) => Task.CompletedTask, log,
-            new LegacyReconnectorOptions { Random = () => 0.5 });
+            new LegacyReconnectorOptions { Random = () => 0.5, TimeProvider = clock, WakeCoalescingWindow = window });
         reconnector.Start();
 
-        // First round failed and the loop picked its 1 s sleep.
+        // First round failed and the loop sleeps its 1 s rung.
         await Until(() => log.WithId(1016).Count == 1, cts.Token);
         Volatile.Read(ref accepts).ShouldBe(1);
 
@@ -83,11 +90,16 @@ public class LegacyReconnectorTests
             reconnector.NotifyNetworkResume();
         }
 
+        // The first wake ended the sleep; the others arrived while the
+        // coalescing window was still open. Close it.
+        await Until(() => clock.HasPending(window), cts.Token);
+        clock.FirePending();
+
         await Until(() => Volatile.Read(ref accepts) >= 2 && log.WithId(1016).Count >= 2, cts.Token);
 
-        // The next sleep is a full rung (1 s): no further round may start
-        // inside this window. Without coalescing the 9 spare wakes ran 9
-        // more rounds back to back.
+        // The next sleep is a full rung (1 s) that the test never ends, so
+        // only a wake left over from the burst could start another round.
+        // Without the drain the spare wake ended that sleep at once.
         await Task.Delay(TimeSpan.FromMilliseconds(400), cts.Token);
         Volatile.Read(ref accepts).ShouldBe(2);
         log.WithId(1017).Count.ShouldBe(1);

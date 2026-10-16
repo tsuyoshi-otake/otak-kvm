@@ -43,6 +43,20 @@ internal sealed class SteppingTimeProvider(bool autoFire) : TimeProvider
         return timer;
     }
 
+    /// <summary>
+    /// Whether a timer for <paramref name="dueTime"/> waits for
+    /// <see cref="FirePending"/>. The reconnector logs a sleep before it
+    /// starts the sleep's timer, so a test that fires one particular sleep
+    /// waits for this rather than for the log line.
+    /// </summary>
+    public bool HasPending(TimeSpan dueTime)
+    {
+        lock (_gate)
+        {
+            return _pending.Exists(timer => timer.DueTime == dueTime);
+        }
+    }
+
     public void FirePending()
     {
         SteppingTimer[] due;
@@ -69,6 +83,8 @@ internal sealed class SteppingTimeProvider(bool autoFire) : TimeProvider
     private sealed class SteppingTimer(SteppingTimeProvider owner, TimerCallback callback, object? state, TimeSpan dueTime) : ITimer
     {
         private int _disposed;
+
+        public TimeSpan DueTime => dueTime;
 
         public void Fire()
         {
