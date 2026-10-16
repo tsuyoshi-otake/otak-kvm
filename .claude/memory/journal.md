@@ -654,3 +654,46 @@
 - Master CI 38856069784 on ec79582 (all three merged): success.
 - Not done: PR #59 (#58) is not merged (not requested). Its CI run 38832927534 failed in the Native test above and in `NativeQuicPairingAuthorizationTests.UnpairedClient_DuringAnInvitation_GetsNoSession_AndCanStillPair` (OperationCanceledException). Its memory files now need a rebase onto master.
 - Learning: `git rebase` needs the commit identity too; memory blobs are LF while the checkout is CRLF; a memory commit that edits a rule in place is not an append (rules.md [git]).
+
+## 2026-10-16 #60 Native QUIC tests flaked on the 2-core CI runner: a no-PING connection idled out during the hello, and a pairing was cancelled by the test's own 10 s token
+- Symptom:
+  - master CI 38855595917 (fcbb03d) and PR #59 CI 38832927534: `NativeReconnectLoopbackTests.IdleSession_StaysOpenOnlyWithKeepAlive(serverPings: False, clientPings: False, staysOpen: False)` failed with `QuicException: The connection timed out from inactivity`. The stack is inside `NativeQuicClient.ConnectAsync`, at `DecodeAsync` of the server's hello, not after the test's idle wait.
+  - PR #59 CI 38832927534: `NativeQuicPairingAuthorizationTests.UnpairedClient_DuringAnInvitation_GetsNoSession_AndCanStillPair` failed after 16 s with a raw `OperationCanceledException` from `SendAsync` (the confirm) inside `PairAsync`.
+  - Neither test had failed in CI before 2026-10-16.
+- Not reproduced: the full suite run 3 times pinned to 2 cores (`start /affinity 3`) had 0 failures.
+- Root cause (the tests, not the product):
+  - Idle test, no-PING case: with a 1.5 s `IdleTimeout` and no PINGs on either side, nothing crosses the connection while a pool thread on the server answers the hello. A stall over 1.5 s closes the connection before it becomes a session. `NativeQuicLiveness` documents exactly that close.
+  - In the same CI runs the PING cases took 7-9 s instead of about 5 s, so their setup stalled for seconds too. msquic's PINGs, which need no pool thread, carried them through.
+  - A second hidden assumption: the no-PING case read the client's `Incoming.Completion.IsCompleted` at one instant, 4.5 s after setup.
+  - Pairing test: its 10 s token covered the whole `PairAsync` (QUIC, then SPAKE2 over a 2048-bit group on both sides). That is tighter than `PairAsync`'s documented budget: the QUIC handshake, then `handshakeTimeout` (10 s) for the exchange.
+  - `Spake2Tests` cases took up to 10 s in that run, so the runner was CPU-starved.
+  - The test's token, not the product, gave up. That is why the exception was a raw `OperationCanceledException` and not the deadline's `TimeoutException`.
+- Fix (tests only, 156817a):
+  - `ConnectUnlessTheIdleTimeoutClosesItAsync` returns no session only in the no-PING case, and only for `QuicError.ConnectionIdle`.
+  - The no-PING case awaits both sides' `Incoming.Completion` with Patience.
+  - The PING cases keep their instant "still open" checks.
+  - `PairAsync` gets `handshakeTimeout: PairingDeadline` (60 s) and no test token.
+- Verification (pinned to 2 cores; the injections went into src, were reverted with `git checkout -- src`, and were never committed):
+  - I1, the server's hello reply delayed 2 s:
+    - the old idle test failed 2/2 in the no-PING case with the CI message, inside `ConnectAsync`;
+    - both PING cases passed;
+    - the new test passed 3/3 runs.
+  - I2, a `QuicPeer` read pump completing 3.5 s late:
+    - the old test failed 2/2 at `client.Incoming.Completion.IsCompleted`;
+    - the new test passed 2/2.
+  - I3, the joiner's SPAKE2 steps delayed 5 s + 5.5 s:
+    - the old pairing test failed 2/2 with the CI `OperationCanceledException` at `SendAsync` in `PairAsync`;
+    - the new test passed 3/3 (13 s each).
+  - I4, an inviter that never answers: the new test failed after 61 s with `TimeoutException: The peer did not answer within 60000 ms.`
+  - Mutants on the new idle test:
+    - Ma (the client ignores its liveness) failed (False, True, True);
+    - Mb (the server ignores its liveness) failed (True, False, True);
+    - Ma+Mb failed (False, False, False) with a `TimeoutException` at 24 s;
+    - Ma+I1 failed (False, True, True) with `ConnectionIdle`;
+    - Ma+I1+Md (the allowance without the `closesWhenSilent` guard) passed everything, so the guard is what keeps the PING cases strict.
+  - Full `dotnet build`: 0 warnings, 0 errors. Full `dotnet test`: 1824 passed, 0 failed.
+  - Both classes 10 runs pinned to 2 cores: 10/10, 15/15 each.
+- Learning:
+  - a test's own cancellation must not be tighter than the operation's documented deadline (rules.md [test]);
+  - a short idle timeout without PINGs also covers the hello exchange (rules.md [QUIC test]).
+- Follow-up candidate, not in this change: `PairingFlowTests` bounds `PairAsync` with a 15 s token too, and `PairingResponse_StaysReadable_WhenTheJoinerReadsLate(validPin: True)` took 13 s in run 38832927534.
