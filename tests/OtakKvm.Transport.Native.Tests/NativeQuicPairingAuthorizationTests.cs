@@ -24,6 +24,14 @@ namespace OtakKvm.Transport.Native.Tests;
 public sealed class NativeQuicPairingAuthorizationTests
 {
     private static readonly TimeSpan Patience = TimeSpan.FromSeconds(10);
+
+    // Pairing runs SPAKE2 over a 2048-bit group on both machines, which on a
+    // loaded 2-core CI runner has taken about as long as Patience (#60). The
+    // tests here are about authorization, not speed: a pairing gets this
+    // deadline for its exchange and no tighter one from the test, so a slow
+    // run still pairs and a hung one fails with the deadline's TimeoutException.
+    private static readonly TimeSpan PairingDeadline = TimeSpan.FromSeconds(60);
+
     private static readonly MachineId ServerId = new(0x1u);
     private static readonly MachineId ClientId = new(0x2u);
 
@@ -48,9 +56,9 @@ public sealed class NativeQuicPairingAuthorizationTests
         server.AcceptedPeers.TryRead(out _).ShouldBeFalse();
         pairing.AttemptsLeft.ShouldBe(PairingService.MaxAttempts, "a refused hello costs the invitation no attempt");
 
-        using var cts = new CancellationTokenSource(Patience);
         var outcome = await NativeQuicClient.PairAsync(
-            server.LocalEndPoint!, clientCert, ClientId, "CLIENT", invitation.Pin, clientStore, cts.Token);
+            server.LocalEndPoint!, clientCert, ClientId, "CLIENT", invitation.Pin, clientStore,
+            handshakeTimeout: PairingDeadline);
         outcome.Paired.ShouldBeTrue();
         await ExpectServedAsync(server, clientCert, clientStore);
     }

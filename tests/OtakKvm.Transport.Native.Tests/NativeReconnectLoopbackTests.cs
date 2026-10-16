@@ -1,6 +1,7 @@
 #pragma warning disable CA2252   // System.Net.Quic preview APIs
 
 using System.Net;
+using System.Net.Quic;
 using System.Security.Cryptography.X509Certificates;
 using OtakKvm.Core;
 using OtakKvm.Transport.Native.Crypto;
@@ -126,27 +127,55 @@ public class NativeReconnectLoopbackTests
             await using var server = await StartServerAsync(serverCert, serverStore, 0, Side(serverPings));
 
             using var cts = new CancellationTokenSource(Patience);
-            await using var client = await NativeQuicClient.ConnectAsync(
-                Loopback(server.LocalEndPoint!.Port), clientCert, JoinerId, "JOINER",
-                ct: cts.Token, liveness: Side(clientPings));
+            await using var client = await ConnectUnlessTheIdleTimeoutClosesItAsync(
+                server, clientCert, Side(clientPings), closesWhenSilent: !staysOpen, cts.Token);
+            if (client is null)
+            {
+                return;
+            }
+
             await using var accepted = await server.AcceptedPeers.ReadAsync(cts.Token);
 
             // Three idle timeouts with no input event either way.
             await Task.Delay(idle * 3);
 
-            client.Incoming.Completion.IsCompleted.ShouldBe(!staysOpen);
             if (!staysOpen)
             {
+                // Each side notices the close on a pool thread, which a
+                // loaded runner can hold back past the delay above (#60).
+                await client.Incoming.Completion.WaitAsync(Patience);
                 await accepted.Incoming.Completion.WaitAsync(Patience);
             }
             else
             {
+                client.Incoming.Completion.IsCompleted.ShouldBeFalse();
                 accepted.Incoming.Completion.IsCompleted.ShouldBeFalse();
             }
         }
         finally
         {
             DeleteStore(serverStore);
+        }
+    }
+
+    // Without PINGs nothing crosses the connection while the server answers
+    // the hello, and a loaded runner can hold that answer back for longer
+    // than the idle timeout (#60). The idle timeout then closes the
+    // connection before it becomes a session: null, for that case only.
+    // With PINGs on either side the hello must get through.
+    private static async Task<QuicPeer?> ConnectUnlessTheIdleTimeoutClosesItAsync(
+        NativeQuicServer server, X509Certificate2 clientCert, NativeQuicLiveness liveness,
+        bool closesWhenSilent, CancellationToken ct)
+    {
+        try
+        {
+            return await NativeQuicClient.ConnectAsync(
+                Loopback(server.LocalEndPoint!.Port), clientCert, JoinerId, "JOINER",
+                ct: ct, liveness: liveness);
+        }
+        catch (QuicException silent) when (closesWhenSilent && silent.QuicError == QuicError.ConnectionIdle)
+        {
+            return null;
         }
     }
 
