@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
@@ -162,6 +163,12 @@ static async Task RunKvmAsync(string[] args, AgentCommandLine? agent)
     }
 
     var host = builder.Build();
+    using (var self = Process.GetCurrentProcess())
+    {
+        // Before the hooks and the transports start (#64).
+        KvmProcessPriority.Raise(self, host.Services.GetRequiredService<ILoggerFactory>().CreateLogger(typeof(KvmProcessPriority).FullName!));
+    }
+
     if (agent is not null)
     {
         AgentToken.ReportCurrentProcess(host.Services.GetRequiredService<ILoggerFactory>().CreateLogger(typeof(AgentToken).FullName!));
