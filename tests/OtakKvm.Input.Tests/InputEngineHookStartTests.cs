@@ -50,12 +50,24 @@ public sealed class InputEngineHookStartTests
         var log = new DiagnosticLogCapture<InputEngine>();
         using var release = new ManualResetEventSlim();
         using var engine = new InputEngine(log);
-        var watch = Stopwatch.StartNew();
+        var installReturned = false;
         try
         {
-            Should.Throw<TimeoutException>(
-                () => engine.Start(Self, TimeSpan.FromMilliseconds(300), () => release.Wait()));
-            watch.Elapsed.ShouldBeLessThan(TimeSpan.FromSeconds(4));
+            // The install hangs until the test lets it go. The cap only turns
+            // a Start that waits for it into a failure instead of a hung run.
+            var timeout = Should.Throw<TimeoutException>(
+                () => engine.Start(Self, TimeSpan.FromMilliseconds(300), () =>
+                {
+                    release.Wait(TimeSpan.FromSeconds(60));
+                    Volatile.Write(ref installReturned, true);
+                }));
+
+            // Start gave up on the deadline it was given (not the 5 s
+            // default) while the install still hung. No wall-clock bound:
+            // Start also waits up to 2 s for the stuck hook thread, and a
+            // loaded 2-core run overran 4 s (#58).
+            timeout.Message.ShouldContain("within 300 ms");
+            Volatile.Read(ref installReturned).ShouldBeFalse();
         }
         finally
         {
