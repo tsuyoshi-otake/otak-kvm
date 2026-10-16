@@ -169,7 +169,9 @@ public sealed class LegacyReconnectorOutageLoggingTests : IAsyncDisposable
         woken.ShouldAllBe(e => e.Exception == null);
         woken[0].Prop<int>("Attempt").ShouldBe(2);
 
-        // The backoff sleep ends on its own: an ordinary quiet round.
+        // The backoff sleep ends on its own: an ordinary quiet round. Its
+        // timer starts just after the 1016 line, so wait for the timer.
+        await Until(() => clock.HasPending(TimeSpan.FromSeconds(1)), TimeSpan.FromSeconds(60));
         clock.FirePending();
         await Until(() => log.WithId(KvmLogEvents.ReconnectBackoff.Id).Count == 3, TimeSpan.FromSeconds(60));
         var quiet = RoundAfter(log, 2);
