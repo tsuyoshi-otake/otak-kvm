@@ -84,6 +84,11 @@ public class LegacyReconnectorAddressTests
             new LegacyReconnectorOptions
             {
                 Random = () => 0.5,
+                TimeProvider = HeldClock(),
+
+                // The wake below starts its round at once; the held clock
+                // would never end a coalescing window.
+                WakeCoalescingWindow = TimeSpan.Zero,
                 Resolver = (_, _) =>
                 {
                     Interlocked.Increment(ref lookups);
@@ -140,6 +145,7 @@ public class LegacyReconnectorAddressTests
             new LegacyReconnectorOptions
             {
                 Random = () => 0.5,
+                TimeProvider = HeldClock(),
                 Resolver = (_, _) => Task.FromException<IPAddress[]>(new SocketException((int)SocketError.HostNotFound)),
             });
         reconnector.Start();
@@ -163,6 +169,7 @@ public class LegacyReconnectorAddressTests
             new LegacyReconnectorOptions
             {
                 Random = () => 0.5,
+                TimeProvider = HeldClock(),
                 ResolveTimeout = TimeSpan.FromMilliseconds(100),
                 Resolver = (_, _) => neverAnswers.Task,
             });
@@ -210,7 +217,7 @@ public class LegacyReconnectorAddressTests
         var log = new ListLogger();
         await using (var reconnector = new LegacyReconnector(
             "127.0.0.1", port, ClientCtx, (_, _) => Task.CompletedTask, log,
-            new LegacyReconnectorOptions { Random = () => 0.5 }))
+            new LegacyReconnectorOptions { Random = () => 0.5, TimeProvider = HeldClock() }))
         {
             reconnector.Start();
             await Until(() => log.WithId(1015).Count == 1, cts.Token);
@@ -222,6 +229,15 @@ public class LegacyReconnectorAddressTests
         listener.Stop();
         await Should.ThrowAsync<OperationCanceledException>(() => acceptLoop);
     }
+
+    /// <summary>
+    /// A clock whose timers fire only when a test fires them: after a failed
+    /// round the reconnector sleeps until it is woken, so the log count a
+    /// test waits for cannot run past it while the test is not scheduled
+    /// (#54: with the real 1 s backoff, a stalled poll saw the count jump
+    /// from 0 to 2 and waited for == 1 until its 60 s deadline).
+    /// </summary>
+    private static SteppingTimeProvider HeldClock() => new(autoFire: false);
 
     private static async Task Until(Func<bool> condition, CancellationToken ct)
     {
