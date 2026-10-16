@@ -278,6 +278,14 @@ to `%TEMP%\otak-kvm-tray\*.ico` first (via `Bitmap.GetHicon` +
 `Icon.Save`) and the `BitmapImage` points at `UriSource`. Respect
 that constraint if you add more dynamic icons.
 
+H.NotifyIcon raises the tray events (`TrayLeftMouseUp` and the rest)
+inside its message window's window procedure, which catches nothing: an
+exception there ends the App with `0xc000041d` and no log entry (#52).
+Tray icon clicks therefore go through `TrayIconClicks`, which only queues
+each action on the dispatcher and opens the menu itself
+(`MenuActivation = None`). Never subscribe a tray event that does real
+work directly; add it there.
+
 ## Estimates are ~350x inflated vs. Agentic Coding
 
 The per-milestone durations in `docs/DESIGN.md` §15 were sized for a
