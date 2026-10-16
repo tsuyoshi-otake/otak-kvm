@@ -18,6 +18,11 @@ namespace OtakKvm.Transport.Native.Tests;
 public class NativeReconnectLoopbackTests
 {
     private static readonly TimeSpan Patience = TimeSpan.FromSeconds(20);
+
+    // A pairing runs SPAKE2 on both machines, which on a loaded 2-core CI
+    // runner has taken about 10 s (#60): it gets this deadline and no
+    // tighter token from the test (#62).
+    private static readonly TimeSpan PairingDeadline = TimeSpan.FromSeconds(60);
     private static readonly MachineId InviterId = new(0x1111u);
     private static readonly MachineId JoinerId = new(0x2222u);
     private static readonly MachineId OtherId = new(0x3333u);
@@ -271,9 +276,9 @@ public class NativeReconnectLoopbackTests
                 await server.StartAsync();
                 port = server.LocalEndPoint!.Port;
 
-                using var cts = new CancellationTokenSource(Patience);
                 var outcome = await NativeQuicClient.PairAsync(
-                    Loopback(port), joinerCert, JoinerId, "JOINER", invitation.Pin, joinerStore, cts.Token);
+                    Loopback(port), joinerCert, JoinerId, "JOINER", invitation.Pin, joinerStore,
+                    handshakeTimeout: PairingDeadline);
                 outcome.Paired.ShouldBeTrue(outcome.Reason);
             }
 
