@@ -26,6 +26,14 @@ namespace OtakKvm.Transport.Native.Tests;
 public class PairingFlowTests
 {
     private static readonly TimeSpan Patience = TimeSpan.FromSeconds(15);
+
+    // A pairing runs SPAKE2 over a 2048-bit group on both machines, which on
+    // a loaded 2-core CI runner has taken about 10 s (#60). The tests here
+    // are about what a pairing grants, not how fast it is: each pairing gets
+    // this deadline (PairAsync's handshakeTimeout, a raw joiner's patience)
+    // and no tighter token from the test (#62), so a slow run still pairs and
+    // a hung one still fails. Patience is for the waits that run no SPAKE2.
+    private static readonly TimeSpan PairingDeadline = TimeSpan.FromSeconds(60);
     private static readonly MachineId InviterId = new(0x1111u);
     private static readonly MachineId JoinerId = new(0x2222u);
 
@@ -43,9 +51,9 @@ public class PairingFlowTests
         var log = new DiagnosticLogCapture();
         await using var server = await StartInviterAsync(serverCert, serverStore, pairing, log);
 
-        using var cts = new CancellationTokenSource(Patience);
         var outcome = await NativeQuicClient.PairAsync(
-            Loopback(server), clientCert, JoinerId, "JOINER", invitation.Pin, clientStore, cts.Token);
+            Loopback(server), clientCert, JoinerId, "JOINER", invitation.Pin, clientStore,
+            handshakeTimeout: PairingDeadline);
 
         outcome.Paired.ShouldBeTrue(outcome.Reason);
         outcome.RemoteName.ShouldBe("INVITER");
@@ -81,9 +89,9 @@ public class PairingFlowTests
         var log = new DiagnosticLogCapture();
         await using var server = await StartInviterAsync(serverCert, serverStore, pairing, log);
 
-        using var cts = new CancellationTokenSource(Patience);
         var outcome = await NativeQuicClient.PairAsync(
-            Loopback(server), clientCert, JoinerId, "JOINER", OtherCode(invitation.Pin), clientStore, cts.Token);
+            Loopback(server), clientCert, JoinerId, "JOINER", OtherCode(invitation.Pin), clientStore,
+            handshakeTimeout: PairingDeadline);
 
         outcome.Paired.ShouldBeFalse();
         outcome.Reason.ShouldBe(PairingReasons.CodeMismatch);
@@ -115,7 +123,7 @@ public class PairingFlowTests
         var invitation = pairing.CreateInvitation("INVITER");
         var log = new DiagnosticLogCapture();
         await using var server = await StartInviterAsync(serverCert, serverStore, pairing, log);
-        using var cts = new CancellationTokenSource(Patience);
+        using var cts = new CancellationTokenSource(PairingDeadline);
 
         // The joiner's side of NativeQuicClient.PairAsync, except that a
         // joiner with the wrong code confirms anyway, and with a pause
@@ -169,9 +177,9 @@ public class PairingFlowTests
         await using var relay = await TlsRelay.StartAsync(Loopback(server), relayServerCert, relayClientCert);
 
         // The user typed the right code; the relay forwards every byte as is.
-        using var cts = new CancellationTokenSource(Patience);
         var outcome = await NativeQuicClient.PairAsync(
-            relay.LocalEndPoint, clientCert, JoinerId, "JOINER", invitation.Pin, clientStore, cts.Token);
+            relay.LocalEndPoint, clientCert, JoinerId, "JOINER", invitation.Pin, clientStore,
+            handshakeTimeout: PairingDeadline);
 
         outcome.Paired.ShouldBeFalse();
         outcome.Reason.ShouldBe(PairingReasons.CodeMismatch);
@@ -217,15 +225,21 @@ public class PairingFlowTests
         var invitation = pairing.CreateInvitation("INVITER");
         var log = new DiagnosticLogCapture();
         await using var server = await StartInviterAsync(serverCert, serverStore, pairing, log);
-        using var cts = new CancellationTokenSource(Patience * 2);
 
+        // The single Refused line asserted below needs the five refusals to
+        // fall within one refusal-log window (the server's 60 s, real time):
+        // that window, not a test token, is how slow the attempts may be (#62).
+        var attempts = Stopwatch.StartNew();
         for (var attempt = 0; attempt < PairingService.MaxAttempts; attempt++)
         {
             var guess = await NativeQuicClient.PairAsync(
-                Loopback(server), clientCert, JoinerId, "JOINER", OtherCode(invitation.Pin, attempt), clientStore, cts.Token);
+                Loopback(server), clientCert, JoinerId, "JOINER", OtherCode(invitation.Pin, attempt), clientStore,
+                handshakeTimeout: PairingDeadline);
             guess.Paired.ShouldBeFalse();
             guess.Reason.ShouldBe(PairingReasons.CodeMismatch);
         }
+
+        attempts.Stop();
 
         var closed = await WaitForPairingAsync(log, "Closed");
         closed.Level.ShouldBe(LogLevel.Warning);
@@ -236,12 +250,14 @@ public class PairingFlowTests
         // refused at TLS, before any share is exchanged.
         var refused = await Should.ThrowAsync<Exception>(async () =>
             await NativeQuicClient.PairAsync(
-                Loopback(server), clientCert, JoinerId, "JOINER", invitation.Pin, clientStore, cts.Token));
+                Loopback(server), clientCert, JoinerId, "JOINER", invitation.Pin, clientStore,
+                handshakeTimeout: PairingDeadline));
         refused.ShouldBeOfType<AuthenticationException>(refused.ToString());
         clientStore.Snapshot().ShouldBeEmpty();
         serverStore.Snapshot().ShouldBeEmpty();
         Pairings(log).Count(e => e.Prop<string>("Outcome") == "Closed").ShouldBe(1);
-        Pairings(log).Count(e => e.Prop<string>("Outcome") == "Refused").ShouldBe(1, "refusals of one Reason are rate-limited");
+        Pairings(log).Count(e => e.Prop<string>("Outcome") == "Refused").ShouldBe(
+            1, $"refusals of one Reason are rate-limited (the five attempts took {attempts.Elapsed.TotalSeconds:0} s of the 60 s window)");
         ShouldNotLeak(log, invitation.Pin, serverCert, clientCert);
     }
 
@@ -259,10 +275,13 @@ public class PairingFlowTests
         var pairing = new PairingService();
         var invitation = pairing.CreateInvitation("INVITER");
         var log = new DiagnosticLogCapture();
+        // The holders below keep their attempts for as long as the test
+        // waits: the inviter waits as long for each one's confirmation as the
+        // test waits in all, five SPAKE2 runs included.
         await using var server = await StartInviterAsync(
             serverCert, serverStore, pairing, log,
-            NativeQuicServerLimits.Default with { HandshakeTimeout = TimeSpan.FromSeconds(30) });
-        using var cts = new CancellationTokenSource(Patience * 2);
+            NativeQuicServerLimits.Default with { HandshakeTimeout = PairingDeadline });
+        using var cts = new CancellationTokenSource(PairingDeadline);
 
         // Five joiners that never confirm hold all five attempts.
         var holders = new List<RawJoiner>();
@@ -282,7 +301,8 @@ public class PairingFlowTests
             // Even the right code from an unpaired certificate is refused at TLS.
             await Should.ThrowAsync<Exception>(async () =>
                 await NativeQuicClient.PairAsync(
-                    Loopback(server), clientCert, JoinerId, "JOINER", invitation.Pin, NewStore("client"), cts.Token));
+                    Loopback(server), clientCert, JoinerId, "JOINER", invitation.Pin, NewStore("client"),
+                    handshakeTimeout: PairingDeadline));
 
             // A paired certificate passes TLS and is refused by the handler.
             (await PairAsPinnedAsync(server, pinnedCert, pinnedId, invitation.Pin, cts.Token))
@@ -318,7 +338,7 @@ public class PairingFlowTests
         pairing.CreateInvitation("INVITER");
         var log = new DiagnosticLogCapture();
         await using var server = await StartInviterAsync(serverCert, serverStore, pairing, log);
-        using var cts = new CancellationTokenSource(Patience);
+        using var cts = new CancellationTokenSource(PairingDeadline);
 
         await using var joiner = await RawJoiner.ConnectAsync(server, clientCert, cts.Token);
         await joiner.SendAsync(Request(new byte[Spake2.ElementBytes]), cts.Token);
@@ -343,7 +363,7 @@ public class PairingFlowTests
         var invitation = pairing.CreateInvitation("INVITER");
         var log = new DiagnosticLogCapture();
         await using var server = await StartInviterAsync(serverCert, serverStore, pairing, log);
-        using var cts = new CancellationTokenSource(Patience);
+        using var cts = new CancellationTokenSource(PairingDeadline);
 
         await using var joiner = await RawJoiner.ConnectAsync(server, clientCert, cts.Token);
         var spake = Spake2.Start(Spake2Role.Joiner, invitation.Pin);
@@ -374,10 +394,10 @@ public class PairingFlowTests
         var clientStore = NewStore("client");
         var log = new DiagnosticLogCapture();
         await using var server = await StartInviterAsync(serverCert, store: null, pairing: null, log);
-        using var cts = new CancellationTokenSource(Patience);
 
         var outcome = await NativeQuicClient.PairAsync(
-            Loopback(server), clientCert, JoinerId, "JOINER", "123456", clientStore, cts.Token);
+            Loopback(server), clientCert, JoinerId, "JOINER", "123456", clientStore,
+            handshakeTimeout: PairingDeadline);
 
         outcome.Paired.ShouldBeFalse();
         outcome.Reason.ShouldBe(PairingReasons.NotEnabled);
