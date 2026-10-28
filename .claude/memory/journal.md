@@ -761,3 +761,4 @@
 - Learning: Git Bash's sed and awk printed no `\r` in journal.md while `git ls-files --eol` said w/crlf and `tail -c` showed `\r\n`; rules.md [tooling] now names `git ls-files --eol` and says the text tools are wrong both ways.
 - Still not seen on GitHub: `gh pr ready` starting the one run, a docs-only PR skipping CI, the cancel, and the monthly grouped Dependabot PR (November's minutes).
 - Next: after the minutes reset, `gh pr ready 70`, read its CI result once, then squash-merge.
+- Update after 981b11e: that push changed only `.claude/memory/**`, which paths-ignore lists, and still started CI run 40774259799 and Release run 40774259821 (both skipped as a draft). So pull_request path filters read the whole PR's files (ci.yml and release.yml are in it), as CLAUDE.md says; observed now, not only from GitHub's docs.
