@@ -1,19 +1,52 @@
 name: CI
 
+# GitHub Free gives the account 2,000 Actions minutes a month, shared by all
+# of its private repositories. Once they are used up GitHub starts no job
+# until the next month, and the account does not buy more (#69). A run of
+# this workflow takes ~5 minutes of a Windows runner, so CI runs once per pull
+# request that is ready for review:
+# - A push to master starts nothing. A squash merge was tested by its PR's run
+#   (a pull_request run checks out the PR merged into master as of that run),
+#   and a memory-only commit changes no code. `gh workflow run ci.yml --ref
+#   <branch>` starts a run by hand.
+# - A draft PR creates a run whose job is skipped (no runner, no minutes);
+#   `gh pr ready` starts the real run.
+# - A PR that changes only the paths below starts nothing. paths-ignore is
+#   matched against the files of the whole PR; never list a file a test reads
+#   (docs/LOGGING.md, build/installer/**, src/**).
+# - A new push to the PR cancels the run it supersedes.
+
 on:
-  push:
-    branches: [master, main]
   pull_request:
     branches: [master, main]
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths-ignore:
+      - '.claude/**'
+      - '*.md'
+      - 'docs/DESIGN.md'
+      - 'docs/PROTOCOL-LEGACY.md'
+      - 'docs/RELEASES.md'
+      - 'docs/VERIFICATION.md'
+      - 'specs/**'
+      - 'LICENSE'
+      - '.github/dependabot.yml'
+  workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build-and-test:
     name: Build + test (windows-latest)
+    # Triggers cannot leave drafts out, so the job does. True for
+    # workflow_dispatch, which has no pull_request.
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 15
     steps:
       # Actions are pinned to a commit; Dependabot proposes updates (#40).
       # actions/checkout v7.0.1

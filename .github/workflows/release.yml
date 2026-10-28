@@ -10,6 +10,12 @@ name: Release
 # (7.x side by side breaks v5), actions by commit SHA (the same ones as
 # ci.yml; Dependabot proposes updates, #40). The payload is published from
 # the committed packages.lock.json files only (build-msi.ps1, #40).
+#
+# Pull request builds follow ci.yml's Actions budget (#69): a draft skips the
+# job, `gh pr ready` builds once, and a new push cancels the build it
+# supersedes; a tag's run is never cancelled. When Actions starts no job (the
+# month's minutes are used up), release from a local build with these same
+# steps (.claude/memory/rules.md [release]).
 
 on:
   push:
@@ -17,6 +23,7 @@ on:
       - 'v*.*.*'
   pull_request:
     branches: [master, main]
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - '.github/workflows/release.yml'
       - 'build/installer/**'
@@ -25,11 +32,17 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   msi:
     name: Build MSI (windows-latest)
+    # True for tags and workflow_dispatch, which have no pull_request.
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 15
     steps:
       # actions/checkout v7.0.1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
