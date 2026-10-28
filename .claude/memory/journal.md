@@ -762,3 +762,40 @@
 - Still not seen on GitHub: `gh pr ready` starting the one run, a docs-only PR skipping CI, the cancel, and the monthly grouped Dependabot PR (November's minutes).
 - Next: after the minutes reset, `gh pr ready 70`, read its CI result once, then squash-merge.
 - Update after 981b11e: that push changed only `.claude/memory/**`, which paths-ignore lists, and still started CI run 40774259799 and Release run 40774259821 (both skipped as a draft). So pull_request path filters read the whole PR's files (ci.yml and release.yml are in it), as CLAUDE.md says; observed now, not only from GitHub's docs.
+
+## 2026-10-29 v0.1.13 release from a local build (#69, PR #70): CI changes only, the app is the same code as v0.1.12
+- Request: 「さっさとマージしてリリースして」 for PR #70, while GitHub Actions starts no job (October's minutes are used up). So the plan in the entry above (wait for November, then `gh pr ready 70`) was not followed.
+- Release notes: bc3c0f3 adds `## v0.1.13` to docs/RELEASES.md on the PR branch. It says the app and the Service are the same code as v0.1.12, so there is no need to replace v0.1.12; only CI and Dependabot changed (#69).
+- Pre-release checks (global rule, run in parallel):
+  - The 201 lines added since v0.1.12 have 1 hit, the repo commit identity in the v0.1.12 journal entry (the same kind as before). No token in the whole tree.
+  - Identities since v0.1.12: only `tsuyoshi-otake <otak@odangoo.com>` (5 commits).
+  - Repo PRIVATE; tags v0.1.3, v0.1.5 and v0.1.7-v0.1.12; releases up to v0.1.12; LICENSE MIT with the MWB attribution.
+- Local CI, the ci.yml steps on bc3c0f3 (64 s in all):
+  - locked restore, and no lock file changed;
+  - audit: 0 vulnerable packages in 17 projects;
+  - Release build `--no-incremental`: 0 warnings, 0 errors;
+  - tests: 8 assemblies, 1,866 passed, 0 failed;
+  - no build or test process left.
+- Merge:
+  - `gh pr ready 70` started CI run 40775477213 and Release run 40775477141. Neither started a job (billing, 0 steps).
+  - Squash-merged as 495f99b with `--match-head-commit bc3c0f3`. Tree 5c055db equals bc3c0f3's, and #69 was closed by the merge.
+  - The branch was deleted on origin and locally; master fast-forwarded with `git fetch origin master:master`.
+- On GitHub after the merge:
+  - The push of 495f99b to master started no CI run. This is the #69 change, seen on master for the first time.
+  - The changed dependabot.yml on master started 3 `Dependabot Updates` runs at once (event dynamic). They ran although no other job starts, closed #66 and opened #71 (dotnet-sdk 10.0.403, not merged).
+- MSI from 495f99b: 9,363,456 bytes in 17.9 s, SHA-256 23f8a5d4…; the .sha256 file is 87 bytes.
+- Local install (elevated `msiexec /qb`, 06:53:47-06:53:53, exit 0):
+  - DisplayVersion 0.1.13. The Service and App files are 0.1.13+495f99b.
+  - Launcher pid 57940 and agent pid 48208 (session 1) started at 06:53:51. The log shows the runtime watch (Watching NETCore.App 10.0.14), the priority raised to AboveNormal, the 3 agent privileges and the stored machine id.
+  - The tray replaced itself: pid 49284 started at 06:53:57 with `--replaces-running --autostart`, parent the old tray 9512, which exited.
+  - SCM recovery: RESTART after 5 s, 3 times; the non-crash failure flag is TRUE.
+  - Service log since the install: 40 INF, 1 WRN (the reconnect timeout to the user's other PC, which is off), no ERR or FTL.
+- Tag: annotated v0.1.13 on 495f99b, pushed by the repo identity. Its Release run 40775829392 was not started (billing, 0 steps).
+- Release: made by hand with release.yml's own steps (rules.md [release]) at https://github.com/tsuyoshi-otake/otak-kvm/releases/tag/v0.1.13. It is Latest, published 21:55:12 UTC; author and uploader are `tsuyoshi-otake`. The MSI asset's digest equals the local SHA-256, and the notes are the 11 non-empty lines of the section.
+- rubric-verifier (sonnet, fresh context): overall pass, C1-C7 on the first iteration (.claude/goal-loop/release-0.1.13/rubric.md).
+- Learning: rules.md [TKW]. Without `DOTNET_CLI_UI_LANGUAGE=en`, dotnet's summary lines on this box are Japanese (テストの合計数: / 成功: / 失敗:, 0 個の警告), so the local-CI script's greps for `Total tests:` and `Warning(s)` found nothing. The totals came from the Japanese lines.
+- Not verified: a real CI or Release run on GitHub; it needs November's minutes.
+- Cleanup:
+  - Scratchpad emptied: the local-CI script and logs, the squash message, the notes, the msiexec log and the check scripts.
+  - The verifier's cmp_notes.ps1 was deleted with them.
+  - build/installer/output/otak-kvm-0.1.13.msi and its .sha256 are kept: the build installed here and released.
