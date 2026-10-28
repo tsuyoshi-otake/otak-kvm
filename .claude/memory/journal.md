@@ -754,3 +754,10 @@
 - Estimate: otak-kvm ~230 billed minutes in a month like October, from ~600. The account would still be at about 2,000, so the other repositories need savings too (tkw's daily scheduled run ~478, jev-cli's push and PR CI ~470, disk-manage's Release on push ~222). Not done here: they are other repositories.
 - Not verified: a real run on GitHub (draft skip, paths-ignore, concurrency, the grouped monthly Dependabot PR) needs next month's minutes. No local build or test run, since no code or test input changed.
 - Cleanup: the scratchpad (usage script, Issue body, repository list, static-check script) and the task venv `~/tmp/otak-kvm-69-venv` deleted.
+
+## 2026-10-29 Draft PR #70 for #69: its CI and Release jobs skipped on GitHub while the account's minutes are used up (commit 2dd8d00)
+- Commit 2dd8d00 on fix/69-ci-free-minutes, pushed and opened as draft PR #70 (Closes #69).
+- Opening the draft started CI run 40773886456 and Release run 40773887361 (the PR changes release.yml). Both completed with conclusion skipped, their jobs skipped with no runner: the job-level `if: ${{ !github.event.pull_request.draft }}` works on GitHub, and since a skipped job needs no runner the runs end as skipped, not with the billing failure.
+- Learning: Git Bash's sed and awk printed no `\r` in journal.md while `git ls-files --eol` said w/crlf and `tail -c` showed `\r\n`; rules.md [tooling] now names `git ls-files --eol` and says the text tools are wrong both ways.
+- Still not seen on GitHub: `gh pr ready` starting the one run, a docs-only PR skipping CI, the cancel, and the monthly grouped Dependabot PR (November's minutes).
+- Next: after the minutes reset, `gh pr ready 70`, read its CI result once, then squash-merge.
