@@ -229,6 +229,13 @@ something already exists:
   IPv4 compared as IPv4, link-local only on the interface whose scope id
   it arrived with; the NIC list (`LocalAddressSnapshot`) is cached until
   `NetworkChange` reports a change
+- .NET runtime removed by Microsoft Update (#67):
+  `OtakKvm.Core/Runtime/SharedFrameworkWatch.cs` (a framework's deps.json
+  from `APP_CONTEXT_DEPS_FILES` that is gone = uninstalled; waits while
+  `WindowsInstallerActivity` sees `Global\_MSIExecute`), then the tray
+  relaunches (`OtakKvm.App/RuntimeRemovalRelaunch.cs`, the #50 path) and the
+  installed Service stops with 1157 for SCM recovery
+  (`OtakKvm.Service/SharedFrameworkMonitor.cs`, 9011)
 - Tray after an MSI upgrade (#50): `OtakKvm.App/InstalledVersionWatch.cs`
   (each new Service connection in `TrayHost` arms one check; it waits for
   `Global\_MSIExecute`, then compares the informational version read from

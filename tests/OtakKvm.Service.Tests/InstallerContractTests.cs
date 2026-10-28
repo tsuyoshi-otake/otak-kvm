@@ -26,6 +26,7 @@ public sealed class InstallerContractTests
         var recovery = install.Elements(Util + "ServiceConfig").ShouldHaveSingleItem();
         recovery.Attribute("FirstFailureActionType")!.Value.ShouldBe("restart");
         LauncherFaultExitCode.ExceptionInService.ShouldNotBe(0);
+        SharedFrameworkMonitor.RuntimeRemovedExitCode.ShouldNotBe(0);
 
         // MsiServiceConfig is documented as not working (WIX1149): sc.exe
         // sets the non-crash failure flag instead, on every install and repair.
