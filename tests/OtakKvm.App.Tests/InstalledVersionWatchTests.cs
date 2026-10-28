@@ -2,7 +2,6 @@ using System.Diagnostics;
 using System.IO;
 using System.Reflection;
 using System.Runtime.CompilerServices;
-using System.Runtime.InteropServices;
 using System.Runtime.Loader;
 
 namespace OtakKvm.App.Tests;
@@ -232,37 +231,6 @@ public sealed class InstalledVersionWatchTests
         }
     }
 
-    [Fact]
-    public void NamedMutexExists_WhileTheMutexExists()
-    {
-        var name = @"Local\otak-kvm-test-" + Guid.NewGuid().ToString("N");
-        InstalledVersionWatch.NamedMutexExists(name).ShouldBeFalse();
-
-        using (new Mutex(initiallyOwned: false, name))
-        {
-            InstalledVersionWatch.NamedMutexExists(name).ShouldBeTrue();
-        }
-
-        InstalledVersionWatch.NamedMutexExists(name).ShouldBeFalse();
-    }
-
-    [Fact]
-    public void NamedMutexExists_WhenThisUserMayNotOpenIt()
-    {
-        // Windows Installer's mutex need not admit the signed-in user;
-        // access denied still means an installation is running.
-        var name = @"Local\otak-kvm-test-" + Guid.NewGuid().ToString("N");
-        using var denied = CreateMutexNobodyMayOpen(name);
-
-        InstalledVersionWatch.NamedMutexExists(name).ShouldBeTrue();
-    }
-
-    [Fact]
-    public void TheInstallerMutex_IsWindowsInstallersExecuteMutex()
-    {
-        InstalledVersionWatch.InstallerMutexName.ShouldBe(@"Global\_MSIExecute");
-    }
-
     private static string InformationalVersionOf(Assembly assembly) =>
         assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()!.InformationalVersion;
 
@@ -304,51 +272,4 @@ public sealed class InstalledVersionWatchTests
             // Left in the test temp folder; it is not part of what is tested.
         }
     }
-
-    private static Microsoft.Win32.SafeHandles.SafeWaitHandle CreateMutexNobodyMayOpen(string name)
-    {
-        // "D:" is an empty DACL: no access for anyone, the creator included.
-        if (!ConvertStringSecurityDescriptorToSecurityDescriptor("D:", 1, out var descriptor, IntPtr.Zero))
-        {
-            throw new InvalidOperationException("descriptor", Marshal.GetExceptionForHR(Marshal.GetHRForLastWin32Error()));
-        }
-
-        try
-        {
-            var attributes = new SecurityAttributes
-            {
-                Length = Marshal.SizeOf<SecurityAttributes>(),
-                SecurityDescriptor = descriptor,
-                InheritHandle = false,
-            };
-            var handle = CreateMutex(ref attributes, false, name);
-            if (handle.IsInvalid)
-            {
-                throw new InvalidOperationException("mutex", Marshal.GetExceptionForHR(Marshal.GetHRForLastWin32Error()));
-            }
-
-            return handle;
-        }
-        finally
-        {
-            LocalFree(descriptor);
-        }
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct SecurityAttributes
-    {
-        public int Length;
-        public IntPtr SecurityDescriptor;
-        public bool InheritHandle;
-    }
-
-    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true, EntryPoint = "ConvertStringSecurityDescriptorToSecurityDescriptorW")]
-    private static extern bool ConvertStringSecurityDescriptorToSecurityDescriptor(string stringSecurityDescriptor, uint revision, out IntPtr securityDescriptor, IntPtr securityDescriptorSize);
-
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true, EntryPoint = "CreateMutexW")]
-    private static extern Microsoft.Win32.SafeHandles.SafeWaitHandle CreateMutex(ref SecurityAttributes attributes, bool initialOwner, string name);
-
-    [DllImport("kernel32.dll")]
-    private static extern IntPtr LocalFree(IntPtr memory);
 }

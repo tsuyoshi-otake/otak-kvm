@@ -338,4 +338,7 @@ public static class KvmLogEvents
 
     /// <summary>Information (Warning when the class cannot be read or set). The KVM process's priority class, logged once at startup (#64): it raises itself to AboveNormal so a program that keeps every CPU busy at Normal does not starve the hooks, the transports and the IPC; a class already AboveNormal or higher is kept. PriorityClass, Outcome (Raised, Kept, Failed), Before, Wanted, Exception.</summary>
     public static readonly EventId ProcessPriority = new(9010, nameof(ProcessPriority));
+
+    /// <summary>Information (Warning when the runtime was uninstalled and no installer runs any more). The installed Service's watch on the .NET runtime it runs on (#67): the frameworks it started on, logged at start, then each change. A framework whose deps.json is gone was uninstalled (Microsoft Update removes the previous patch); the Service then stops with 1157 so SCM starts it, and a new session agent, on the installed runtime. Outcome (Watching, Waiting: an installer still runs, Restarting, NoReplacement: no release of that major version is left, so it keeps running, Restored: the uninstall rolled back), Frameworks[] ("Name Version"), Removed ("Name Version"), ExitCode.</summary>
+    public static readonly EventId SharedFramework = new(9011, nameof(SharedFramework));
 }
