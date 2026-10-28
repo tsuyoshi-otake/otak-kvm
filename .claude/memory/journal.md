@@ -714,3 +714,24 @@
 - Verification of the code meanwhile: build 0 warnings and 1,866 tests passed locally on the PR's code (two full runs by the independent verifier).
 - Learning: rules.md [CI] entry.
 - Update after 7f77a31: pushing that memory commit started run 40695463819, not started for the same reason, and `gh pr checks 68` links it instead of 40695152856. Every push starts a new run and the PR shows the head commit's, so the rerun after the billing fix is the newest run on the PR head, not 40695152856.
+
+## 2026-10-28 v0.1.12 release from a local build (#67, PR #68): GitHub Actions starts no job (billing)
+- Request: the user asked for a local build and the release (「ローカルビルドしてリリース」) while GitHub Actions started no job for this account (billing).
+- Release notes: 8a36573 adds `## v0.1.12` to docs/RELEASES.md on the PR branch (#67). The version comes from the tag (`build-msi.ps1 -Version`), no source bump.
+- Pre-release checks (global rule, run in parallel):
+  - Lines added since v0.1.11: 4 leak-scan hits, none new in kind. The new rubric's `Workdir:` line names the checkout path (8 rubrics in v0.1.11 have the same line). The v0.1.11 journal entry (on master since d78acc6) has the repo commit identity, the release URL and the host name of the user's other PC. No secrets in the whole tree.
+  - History identities: `tsuyoshi-otake <otak@odangoo.com>`, `Tsuyoshi Otake <otak@odangoo.com>`, dependabot, committer GitHub; since v0.1.11 only the first.
+  - Repo PRIVATE; tags v0.1.3, v0.1.5, v0.1.7-v0.1.11; releases v0.1.5, v0.1.7-v0.1.11; no v0.1.12 yet. LICENSE MIT with the MWB attribution.
+- Local CI, the ci.yml steps on 8a36573 (the tree that was merged): `dotnet restore --locked-mode`; no lock file changed or new; `build/audit-packages.ps1` 0 vulnerable packages in 17 projects; `dotnet build -c Release --no-restore --no-incremental` 0 warnings; `dotnet test -c Release --no-build --blame-hang-timeout 5m` 8 assemblies, 1,866 passed, 0 failed; no runner process left.
+- Merge: PR #68 squash-merged as 3ac2400 (`--match-head-commit 8a36573`). Its only check had never started, so the PR was UNSTABLE, not BLOCKED. Tree 0cc1ef3 equal to 8a36573's; #67 closed by the merge ("Closes #67."). Branch deleted on origin and locally; local master fast-forwarded with `git fetch origin master:master`.
+- MSI: built from master 3ac2400 after the merge (9,367,552 bytes, 18 s, SHA-256 56f9525a...), so the released asset is the build installed here.
+- Local install (rules.md [release]): elevated `msiexec /qb` 22:37:32-22:37:41, exit 0; DisplayVersion 0.1.12; App and Service files 0.1.12+3ac2400.
+  - Launcher pid 64160 started 22:37:38 and logged 9011 Watching ["Microsoft.NETCore.App 10.0.14"]. Agent pid 12920 at 22:37:39: 9010 Raised to AboveNormal, 9008 privileges, 9009 Stored. The Service and agent that had run on the removed 10.0.13 since 2026-10-26 are gone.
+  - The tray replaced itself: pid 9512 started 22:37:42 with `--replaces-running --autostart`, parent the old tray 69052; its framework folders are NETCore.App and WindowsDesktop.App 10.0.14.
+  - SCM failure actions RESTART after 5 s x3, non-crash failure flag TRUE.
+  - Since the install: service log 37 INF and 1 WRN (the reconnect to the user's other PC, which is off), no ERR/FTL; nothing new in the app log.
+- Tag: annotated v0.1.12 (37d6250) on 3ac2400, pushed by the repo identity. Its release run 40698470726 was not started (billing), and neither was the master push run 40697988953.
+- Release: created by hand as release.yml would (rules.md [release]): notes extracted with the workflow's PowerShell, `gh release create v0.1.12 <msi> <msi>.sha256 --title "otak-kvm v0.1.12" --notes-file <notes> --verify-tag`. Published 13:39:55 UTC (https://github.com/tsuyoshi-otake/otak-kvm/releases/tag/v0.1.12), Latest, not a draft or prerelease. Assets otak-kvm-0.1.12.msi (9,367,552 bytes; GitHub's digest equals the local SHA-256) and its .sha256 (87 bytes). Notes equal to the 15 non-empty lines of `## v0.1.12`.
+- Learning: rules.md [release] (a release without Actions) and [TKW] (where a long test output is).
+- Not verified: GitHub CI never ran on 3ac2400 (the PR runs, the master push run and the release run were all not started); the #67 Service path on a real runtime removal; the "応答なし" stall from the investigation. A rerun of release run 40698470726 after the billing fix is expected to fail at `gh release create` because the release exists; not tried.
+- Cleanup: scratchpad emptied (squash message, notes, build and test logs, msiexec log). The #67 E2E tree `~/tmp/otak-kvm-67-e2e` (214 MB) deleted with `[System.IO.Directory]::Delete` (rules.md; `rm -rf` had been refused). build/installer/output/otak-kvm-0.1.12.msi and its .sha256 kept (the build installed here and released).
