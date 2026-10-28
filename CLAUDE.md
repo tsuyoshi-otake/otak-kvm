@@ -61,6 +61,29 @@ The service installs as a real Windows Service via
 `Microsoft.Extensions.Hosting.WindowsServices`; during development just run it
 from the console. Logs go to `%ProgramData%\otak-kvm\logs\service-*.log`.
 
+## CI and the Actions budget (#69)
+
+The account is on GitHub Free: 2,000 Actions minutes a month, shared by all
+of its private repositories. Once they are used up GitHub starts no job
+until the next month (a run fails in seconds with a billing annotation),
+and the owner does not pay for more. So CI runs once per pull request:
+
+- Open the PR as a draft (`gh pr create --draft`); drafts skip the CI and
+  Release jobs. Push everything the PR will hold, memory notes included,
+  then `gh pr ready` once the local verification passed: that starts the
+  one run. `paths-ignore` looks at the whole PR, so a later memory-only
+  push still runs CI again.
+- A push to master runs no CI. A PR run tests the PR merged into master as
+  of that run, so when another PR merged since, `gh pr update-branch <pr>`
+  before merging. `gh workflow run ci.yml --ref <branch>` starts a run by
+  hand.
+- A PR that changes only `.claude/**`, root `*.md`, the docs no test reads,
+  `specs/**`, `LICENSE` or `.github/dependabot.yml` runs no CI (the list is
+  in `ci.yml`; tests read `docs/LOGGING.md` and the installer files).
+  Dependabot proposes monthly, one PR per ecosystem.
+- When Actions starts no job, run the `ci.yml` steps locally on the PR head
+  and release from a local build (`.claude/memory/rules.md` [release]).
+
 ## Architecture (big picture)
 
 Three facts make this codebase unusual and should inform every change:
