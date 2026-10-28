@@ -713,3 +713,4 @@
 - Fix: nothing in the code. The owner checks GitHub Billing & plans (payment method or the Actions spending limit), then `gh run rerun 40695152856`.
 - Verification of the code meanwhile: build 0 warnings and 1,866 tests passed locally on the PR's code (two full runs by the independent verifier).
 - Learning: rules.md [CI] entry.
+- Update after 7f77a31: pushing that memory commit started run 40695463819, not started for the same reason, and `gh pr checks 68` links it instead of 40695152856. Every push starts a new run and the PR shows the head commit's, so the rerun after the billing fix is the newest run on the PR head, not 40695152856.
