@@ -6,6 +6,7 @@ using System.Windows.Threading;
 using H.NotifyIcon;
 using OtakKvm.App.ClipboardSharing;
 using OtakKvm.App.ViewModels;
+using OtakKvm.Core.Runtime;
 using OtakKvm.Ipc;
 
 namespace OtakKvm.App;
@@ -35,10 +36,14 @@ internal sealed class TrayHost : IDisposable
     private readonly ClipboardSync _clipboardSync;
     private ClipboardChangeListener? _clipboardListener;
     private readonly InstalledVersionWatch _versionWatch = InstalledVersionWatch.ForThisApp();
+    private readonly RuntimeRemovalRelaunch _runtimeRelaunch;
 
     public TrayHost(App app)
     {
         _app = app;
+        _runtimeRelaunch = new RuntimeRemovalRelaunch(
+            SharedFrameworkWatch.ForThisProcess(WindowsInstallerActivity.IsRunning).Check,
+            () => app.Dispatcher.BeginInvoke(app.RelaunchOnInstalledRuntime));
 
         _icon = new TaskbarIcon
         {
@@ -177,13 +182,29 @@ internal sealed class TrayHost : IDisposable
 
     private void RelaunchIfUpdated()
     {
+        if (_disposed)
+        {
+            return;
+        }
+
         // Restart Manager neither closes nor restarts the tray in an
         // elevated or silent install (#50): run the new build ourselves.
-        if (!_disposed && _versionWatch.ShouldRelaunch())
+        if (_versionWatch.ShouldRelaunch())
         {
             _app.RelaunchForUpdate();
+            return;
         }
+
+        // Microsoft Update removed the runtime this process started on (#67).
+        _runtimeRelaunch.OnPoll();
     }
+
+    /// <summary>
+    /// An unexpected exception reached the dispatcher: true when the runtime
+    /// this process started on was uninstalled (#67), so no message box may
+    /// be shown (see <see cref="RuntimeRemovalRelaunch.OnUnexpectedException"/>).
+    /// </summary>
+    internal bool RuntimeWasRemoved() => _runtimeRelaunch.OnUnexpectedException();
 
     private async Task PollServiceStateAsync()
     {

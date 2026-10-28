@@ -172,6 +172,22 @@ internal static class AppLaunch
         }
     }
 
+    /// <summary>
+    /// Ends this process now with <paramref name="exitCode"/>: no ProcessExit
+    /// handlers, finalizers or DLL detach run. Only for a tray whose runtime
+    /// was uninstalled (#67), whose own shutdown would need files the
+    /// uninstall deleted.
+    /// </summary>
+    public static void TerminateThisProcess(int exitCode) =>
+        TerminateProcess(GetCurrentProcess(), unchecked((uint)exitCode));
+
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
     private static extern int RegisterApplicationRestart(string pwzCommandline, uint dwFlags);
+
+    [DllImport("kernel32.dll")]
+    private static extern IntPtr GetCurrentProcess();
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool TerminateProcess(IntPtr process, uint exitCode);
 }

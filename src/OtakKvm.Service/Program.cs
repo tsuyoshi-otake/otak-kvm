@@ -5,6 +5,7 @@ using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Hosting.WindowsServices;
 using Microsoft.Extensions.Logging;
 using OtakKvm.Core;
+using OtakKvm.Core.Runtime;
 using OtakKvm.Ipc;
 using OtakKvm.Service;
 using OtakKvm.Service.SessionAgent;
@@ -96,6 +97,19 @@ static async Task RunLauncherAsync(string[] args)
         Probe = AgentLivenessProbe.QueryAsync,
         StatusChanged = status => LauncherStatusFile.Write(LauncherStatusFile.DefaultPath, status),
     });
+    var runtime = SharedFrameworkWatch.ForThisProcess(WindowsInstallerActivity.IsRunning);
+    builder.Services.AddHostedService(services => new SharedFrameworkMonitor(
+        runtime.Check,
+        runtime.Watched,
+        services.GetRequiredService<IHostApplicationLifetime>(),
+        code =>
+        {
+            if (services.GetRequiredService<IHostLifetime>() is WindowsServiceLifetime service)
+            {
+                service.ExitCode = code;
+            }
+        },
+        services.GetRequiredService<ILogger<SharedFrameworkMonitor>>()));
     var host = builder.Build();
 
     // A failed launcher must not look like a clean stop to SCM, or the

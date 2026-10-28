@@ -1,8 +1,7 @@
 using System.IO;
 using System.Reflection.Metadata;
 using System.Reflection.PortableExecutable;
-using System.Runtime.InteropServices;
-using Microsoft.Win32.SafeHandles;
+using OtakKvm.Core.Runtime;
 
 namespace OtakKvm.App;
 
@@ -25,9 +24,6 @@ namespace OtakKvm.App;
 /// </summary>
 internal sealed class InstalledVersionWatch
 {
-    /// <summary>Held by Windows Installer while it executes an installation.</summary>
-    internal const string InstallerMutexName = @"Global\_MSIExecute";
-
     private readonly Func<string?> _readInstalledVersion;
     private readonly Func<bool> _isInstallerBusy;
     private readonly string? _startupVersion;
@@ -44,7 +40,7 @@ internal sealed class InstalledVersionWatch
     /// <summary>The watch for this process: its own assembly file and the installer mutex.</summary>
     public static InstalledVersionWatch ForThisApp() =>
         new(() => ReadInformationalVersion(typeof(InstalledVersionWatch).Assembly.Location),
-            () => NamedMutexExists(InstallerMutexName));
+            WindowsInstallerActivity.IsRunning);
 
     /// <summary>The Service answered on a new connection: check on the next <see cref="ShouldRelaunch"/>.</summary>
     public void ServiceConnected() => _checkPending = true;
@@ -159,25 +155,4 @@ internal sealed class InstalledVersionWatch
         return metadata.StringComparer.Equals(type.Namespace, "System.Reflection")
             && metadata.StringComparer.Equals(type.Name, "AssemblyInformationalVersionAttribute");
     }
-
-    /// <summary>
-    /// True when a mutex named <paramref name="name"/> exists, including one
-    /// this user may not open (access denied still means it exists).
-    /// </summary>
-    internal static bool NamedMutexExists(string name)
-    {
-        using var handle = OpenMutex(Synchronize, false, name);
-        if (!handle.IsInvalid)
-        {
-            return true;
-        }
-
-        return Marshal.GetLastPInvokeError() == ErrorAccessDenied;
-    }
-
-    private const uint Synchronize = 0x00100000;
-    private const int ErrorAccessDenied = 5;
-
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true, EntryPoint = "OpenMutexW")]
-    private static extern SafeWaitHandle OpenMutex(uint dwDesiredAccess, bool bInheritHandle, string lpName);
 }

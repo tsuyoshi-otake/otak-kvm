@@ -18,6 +18,7 @@ public partial class App : Application
     private Mutex? _instanceMutex;
     private EventWaitHandle? _showSignal;
     private RegisteredWaitHandle? _showWait;
+    private bool _endWithoutRuntimeShutdown;
 
     protected override void OnStartup(StartupEventArgs e)
     {
@@ -145,6 +146,21 @@ public partial class App : Application
         }
     }
 
+    /// <summary>
+    /// Replace this process with one on the installed .NET runtime after the
+    /// runtime it started on was uninstalled (#67), as
+    /// <see cref="RelaunchForUpdate"/> does, but end without the runtime's own
+    /// shutdown (see <see cref="OnExit"/>).
+    /// </summary>
+    internal void RelaunchOnInstalledRuntime()
+    {
+        if (AppLaunch.TryStartReplacement(showWindow: _mainWindow is not null))
+        {
+            _endWithoutRuntimeShutdown = true;
+            ExitApplication();
+        }
+    }
+
     internal void ExitApplication()
     {
         _tray?.Dispose();
@@ -169,10 +185,33 @@ public partial class App : Application
         }
 
         base.OnExit(e);
+
+        if (_endWithoutRuntimeShutdown)
+        {
+            // The runtime's shutdown runs the module uninitializer of WPF's
+            // C++/CLI assemblies, which loads vcruntime140_cor3.dll from the
+            // uninstalled runtime: an unhandled DllNotFoundException ends
+            // the process with 0xe0434352 and a crash report, after the
+            // replacement already started. The icon, the window and the
+            // mutex are released above, so nothing is left to clean up.
+            AppLaunch.TerminateThisProcess(e.ApplicationExitCode);
+        }
     }
 
     private void OnUnhandledException(object sender, DispatcherUnhandledExceptionEventArgs e)
     {
+        // With the runtime this process started on uninstalled (#67), what
+        // failed is most likely an assembly that can no longer load, and a
+        // message box would fail the same way inside a window procedure,
+        // which ends the process (0xc000041d). The tray starts a new process
+        // on the installed runtime instead.
+        if (_tray?.RuntimeWasRemoved() == true)
+        {
+            AppErrorLog.Write("unhandled (UI thread) on a removed .NET runtime; not shown", e.Exception);
+            e.Handled = true;
+            return;
+        }
+
         // Known IPC failures get their own sentence; FriendlyError logs any
         // other exception itself, so log here only when it did not.
         var text = FriendlyError.Describe(e.Exception);
