@@ -706,3 +706,10 @@
 - Independent verifier, second pass (C4, C8 and C9; C9 was added to the rubric for this race): all pass. Build 0 warnings, also with `--no-incremental`; two full runs of 1,866 passed each; no runner process left; the test with the 100 ms delay injected passed 4 times, and the file was restored byte for byte.
 - Not verified: the Service path on a real machine (it needs an MSI from this branch installed elevated); the "応答なし" stall from the investigation.
 - Learning: rules.md entries [.NET runtime] (the deps.json marker), [WPF] (exit crash on a removed runtime), the runtime-uninstall E2E recipe, and two mutation rules: assert an effect right after the call that must cause it, and do not mutate the only write of a private field into nothing.
+
+## 2026-10-28 PR #68 for #67 opened; its CI job did not start (GitHub Actions billing)
+- Symptom: PR #68 (c198f42 code, ccb4bb1 memory) got "Build + test (windows-latest)" failed after 3 s, and `gh run view --log-failed` printed no error lines.
+- Root cause: the job never started. The run's annotation (`gh run view 40695152856`): "The job was not started because recent account payments have failed or your spending limit needs to be increased". The runs before it had started and passed (master 2026-10-27, the Dependabot PR 2026-10-20); this is the first one blocked.
+- Fix: nothing in the code. The owner checks GitHub Billing & plans (payment method or the Actions spending limit), then `gh run rerun 40695152856`.
+- Verification of the code meanwhile: build 0 warnings and 1,866 tests passed locally on the PR's code (two full runs by the independent verifier).
+- Learning: rules.md [CI] entry.
