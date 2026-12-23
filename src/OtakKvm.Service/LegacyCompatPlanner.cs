@@ -21,9 +21,10 @@ public static class LegacyCompatPlanner
     private const int MwbControlPort = MwbBasePort + 1;
 
     // Fallback order after the preferred scheme: newest first, which is
-    // also strongest first (PowerToys 0.101+ derives a per-connection key).
+    // also strongest first (0.103 authenticates every record, 0.101 derives a
+    // per-connection key).
     private static readonly MwbCompat[] FallbackOrder =
-        [MwbCompat.PowerToysSalted, MwbCompat.PowerToys, MwbCompat.Garage];
+        [MwbCompat.PowerToysAuthenticated, MwbCompat.PowerToysSalted, MwbCompat.PowerToys, MwbCompat.Garage];
 
     /// <summary>
     /// The (port, scheme) pairs to try, in order, for an outbound peer.

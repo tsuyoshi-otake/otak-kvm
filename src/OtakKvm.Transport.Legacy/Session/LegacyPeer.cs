@@ -106,8 +106,8 @@ public sealed class LegacyPeer : IPeer
         Direction = direction;
         RemoteEndpoint = TryFormatRemoteEndpoint(tcp);
 
-        // CryptoStream state from the handshake must be preserved — CBC
-        // chaining depends on it. Do not create fresh wrappers here.
+        // Stream state from the handshake must be preserved: CBC chaining and
+        // record numbers depend on it. Do not set up new streams here.
         _reader = new LegacyFrameReader(streams.DecryptStream, streams.Magic);
         _writer = new LegacyFrameWriter(streams.EncryptStream, streams.Magic);
 
@@ -318,14 +318,12 @@ public sealed class LegacyPeer : IPeer
         try
         {
             var streams = await MwbSecureStreams.OpenAsync(
-                tcp.GetStream(), context.SecurityCode, context.Compat, ct).ConfigureAwait(false);
+                tcp.GetStream(), context.SecurityCode, context.Compat, LegacyHandshake.Channel, ct).ConfigureAwait(false);
             HandshakeResult result;
             try
             {
-                result = await LegacyHandshake.PerformClientAsync(
-                    new LegacyFrameReader(streams.DecryptStream, streams.Magic),
-                    new LegacyFrameWriter(streams.EncryptStream, streams.Magic),
-                    context.SelfId, context.SelfMachineName, ct).ConfigureAwait(false);
+                result = await LegacyHandshake.PerformAsync(
+                    streams, context.SelfId, context.SelfMachineName, PeerDirection.Outbound, ct).ConfigureAwait(false);
             }
             catch
             {
@@ -355,8 +353,8 @@ public sealed class LegacyPeer : IPeer
     /// <summary>
     /// Wrap an already-connected and handshake-complete TCP socket, reusing
     /// the same encrypt/decrypt streams that performed the handshake (so
-    /// the CBC state stays in sync with the peer). Used by the server side
-    /// after <see cref="LegacyHandshake.PerformServerAsync"/> has run. The
+    /// the cipher state stays in sync with the peer). Used by the server side
+    /// after <see cref="LegacyHandshake.PerformAsync"/> has run. The
     /// peer owns <paramref name="tcp"/> and <paramref name="streams"/> from
     /// here on; dispose the peer, not them.
     /// </summary>

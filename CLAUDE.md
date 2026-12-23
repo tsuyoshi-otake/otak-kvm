@@ -212,8 +212,9 @@ for input hook / tray UX behaviour. Expect to consult it often.
   (57 packet types), `App/Core/Encryption.cs` (AES-CBC + magic number),
   `App/Class/SocketStuff.cs` (connect/reconnect loop), `App/Class/InputHook.cs`
   (WH_MOUSE_LL / WH_KEYBOARD_LL), `App/Form/frmScreen.cs` (NotifyIcon usage).
-- The on-wire format has been stable since 2008, so MWB 1.x (XP SP3) is
-  still a supported interop target — see `docs/DESIGN.md` §6.2.
+- The packet format has been stable since 2008, so MWB 1.x (XP SP3) is
+  still a supported interop target — see `docs/DESIGN.md` §6.2. PowerToys
+  0.103 (tag v0.103.3551) replaced the encryption and the handshake.
 - When porting MWB code, preserve the MIT attribution in `LICENSE`
   (already present).
 
@@ -254,9 +255,16 @@ something already exists:
   writes it as that user through `ReceivedFilesLocation.cs`
   (`WTSQueryUserToken` + impersonation). MWB receives only on a handshake
   of type 79 (`push: true`); `FileUploadHandler` still sends 69, so files
-  reach otak-kvm peers but not MWB. Text and files over the pull path,
+  reach otak-kvm peers but not MWB; towards a PowerToys 0.103 peer the send
+  fails with an error before it connects. Text and files over the pull path,
   sending our own announcement, and answering `ClipboardAsk` are not
   implemented.
+- MWB encryption schemes (#76): the four `MwbCompat` values (versions in
+  `docs/PROTOCOL-LEGACY.md` §16.1). `Crypto/MwbSecureStreams.cs` is the only
+  place that picks one: the listeners accept all four and never change scheme
+  within a connection, `OtakKvm.Service/LegacyCompatPlanner.cs` orders the
+  dials. PowerToys 0.103+ (`Crypto/MwbAuthenticatedStream.cs`, §7.5) also has
+  its own control handshake (§10.5) and an end-of-writing rule on 15100 (§12).
 - Clipboard image write-back (App): `OtakKvm.App/ClipboardSharing/UserClipboard.cs`
   sets `CF_DIB` (`DataFormats.Dib`) and the registered `PNG` format itself
   rather than `Clipboard.SetImage`, because WPF puts empty bitmap entries on

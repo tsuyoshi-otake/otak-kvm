@@ -418,7 +418,7 @@ public sealed class LegacyClipboardImageTests
         {
             var tcp = new TcpClient { NoDelay = true };
             await tcp.ConnectAsync(IPAddress.Loopback, server.LocalEndPoint.Port, ct);
-            var streams = await MwbSecureStreams.OpenAsync(tcp.GetStream(), Code, MwbCompat.Garage, ct);
+            var streams = await MwbSecureStreams.OpenAsync(tcp.GetStream(), Code, MwbCompat.Garage, LegacyHandshake.Channel, ct);
             var writer = new LegacyFrameWriter(streams.EncryptStream, streams.Magic);
             var result = await LegacyHandshake.PerformClientAsync(
                 new LegacyFrameReader(streams.DecryptStream, streams.Magic), writer, Mwb, "MWB", ct);
@@ -486,7 +486,7 @@ public sealed class LegacyClipboardImageTests
                 try
                 {
                     await using var streams = await MwbSecureStreams.AcceptAsync(
-                        tcp.GetStream(), Code, MwbCompat.Garage, LegacyClipboardHandshake.IsHandshakePacketHead,
+                        tcp.GetStream(), Code, MwbCompat.Garage, LegacyClipboardHandshake.Channel,
                         TimeSpan.FromSeconds(10), _stop.Token);
                     var asked = await LegacyClipboardHandshake.ExchangeAsync(
                         streams.EncryptStream, streams.DecryptStream, LegacyClipboardHandshake.Build(Mwb, "MWB"), _stop.Token);

@@ -6,9 +6,11 @@ namespace OtakKvm.Transport.Legacy.Crypto;
 
 /// <summary>
 /// Which Mouse-Without-Borders encryption generation the far end speaks.
-/// Packet layout, magic-number packing and the random priming block are
-/// shared by all three; the key derivation, the IV and (for
-/// <see cref="PowerToysSalted"/>) a cleartext stream header differ.
+/// Packet layout and magic-number packing are shared by all four. The first
+/// three encrypt with AES-CBC behind a random priming block and differ in the
+/// key derivation, the IV and (for <see cref="PowerToysSalted"/>) a cleartext
+/// stream header; <see cref="PowerToysAuthenticated"/> replaces all of that
+/// and the control handshake.
 /// </summary>
 /// <remarks>
 /// Values are appended only — profiles persist the name, but the numeric
@@ -31,7 +33,7 @@ public enum MwbCompat
     PowerToys,
 
     /// <summary>
-    /// PowerToys' Mouse Without Borders module, v0.101 and later
+    /// PowerToys' Mouse Without Borders module, v0.101 and v0.102
     /// (PowerToys #48742 / #49600). Each direction of every TCP stream
     /// starts with a <see cref="MwbKeyDerivation.SaltedHeaderSize"/>-byte
     /// cleartext header — a random salt, then a random IV — and that
@@ -39,6 +41,14 @@ public enum MwbCompat
     /// <see cref="MwbSecureStreams"/>.
     /// </summary>
     PowerToysSalted,
+
+    /// <summary>
+    /// PowerToys' Mouse Without Borders module, v0.103 (0.103.3551) and later
+    /// (PowerToys #52944), which accepts no older scheme. Both sides
+    /// contribute to the connection's keys and AES-256-GCM authenticates every
+    /// record. See <see cref="MwbAuthenticatedStream"/>.
+    /// </summary>
+    PowerToysAuthenticated,
 }
 
 /// <summary>
@@ -79,7 +89,7 @@ public static class MwbKeyDerivation
 
     private const int PbkdfIterations = 50_000;
 
-    /// <summary>PowerToys <c>Encryption.KeyDerivationIterations</c> (v0.101+).</summary>
+    /// <summary>PowerToys <c>Encryption.KeyDerivationIterations</c> (v0.101 and v0.102).</summary>
     private const int SaltedPbkdfIterations = 100_000;
 
     // The fixed-salt keys are a pure function of (code, compat); MWB caches

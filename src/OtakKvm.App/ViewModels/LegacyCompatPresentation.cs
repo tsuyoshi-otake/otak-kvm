@@ -14,6 +14,7 @@ public static class LegacyCompatPresentation
     public const string Garage = "Garage";
     public const string PowerToys = "PowerToys";
     public const string PowerToysSalted = "PowerToysSalted";
+    public const string PowerToysAuthenticated = "PowerToysAuthenticated";
 
     /// <summary>Choices for the profile-wide compat mode.</summary>
     public static IReadOnlyList<LegacyCompatOption> Options { get; } =
@@ -21,6 +22,7 @@ public static class LegacyCompatPresentation
         new(Garage, Label(Garage)),
         new(PowerToys, Label(PowerToys)),
         new(PowerToysSalted, Label(PowerToysSalted)),
+        new(PowerToysAuthenticated, Label(PowerToysAuthenticated)),
     ];
 
     /// <summary>
@@ -38,7 +40,8 @@ public static class LegacyCompatPresentation
     {
         Garage => "Garage 2.2.1",
         PowerToys => "PowerToys 0.100 以前",
-        PowerToysSalted => "PowerToys 0.101 以降",
+        PowerToysSalted => "PowerToys 0.101〜0.102",
+        PowerToysAuthenticated => "PowerToys 0.103 以降",
         null or "" => "—",
         _ => compat,
     };

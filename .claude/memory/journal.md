@@ -840,3 +840,20 @@
 - Verification: `AuthenticatedStream.cs` of the release tag, compiled unchanged in a throwaway project, against the built `OtakKvm.Transport.Legacy.dll` over loopback. otak dialling as Garage / PowerToys / PowerToysSalted was cut within 50-60 ms (`UnsupportedProtocolVersionException`); 0.103 dialling otak waited 10 s (1033 DetectTimeout). A 60-line sketch of the new scheme written from the description exchanged 20,000 bytes and the end marker in both directions for both purposes, and a wrong code failed on both sides. The layers above the stream (identification, clipboard end markers) were only read, and no machine with 0.103 was involved.
 - Decision: a fourth `MwbCompat` value beside the three old ones; nothing implemented until the user agrees with the design, because it is encryption and authentication. The machine this was done on has PowerToys 0.101.2362 installed, which still connects.
 - Learning: a claim read from two sources ("the peer cuts on the first 4 bytes") was only half right: that is the outbound case, inbound both sides wait for each other. Running the released file against our own server took one minute and showed it.
+
+## 2026-12-23 PowerToys 0.103 scheme implemented (#76, branch feat/76-powertoys-103, on top of fa2f9c6)
+- Request: 「この設計で作る」, then 「リリースまで頼むぞ」 and 「再インストールしてな」.
+- Design: a fourth `MwbCompat` value, `PowerToysAuthenticated`, next to the three older ones; no new package.
+  - `Crypto/MwbAuthenticatedStream.cs` is the record layer. `Crypto/MwbSecureStreams.cs` picks the scheme and owns "end of writing" (`CompleteWritingAsync` / `ReadEndAsync`, nothing to do in the older schemes).
+  - `LegacyHandshake.PerformAsync` runs the 0.103 identification or the old Handshake / HandshakeAck; `LegacyClipboardChannel` keeps 0.103's order on 15100.
+  - Dial order after the configured scheme: newest first. An inbound `MWB\x01` is never continued in an older scheme.
+  - A peer set to 「PowerToys 0.103 以降」 is dialled in that scheme only, so nobody in between can push it down to an older one.
+- Verification:
+  - Microsoft's `AuthenticatedStream.cs` (release tag, unchanged) against the built DLL over loopback: control in both directions, 3 MB clipboard push both ways and a pull, wrong code reported on both sides as `SecurityCodeMismatch`.
+  - 28 planted faults: every one caught, and the run without a fault passed.
+  - rubric-verifier (fresh context): C1-C10 pass on the first iteration (.claude/goal-loop/powertoys-103/rubric.md). It rebuilt the recorded session from Microsoft's file itself. 2,059 tests in 8 assemblies passed, build 0 warnings.
+  - A separate adversarial review named 5 points; none needed a change after checking each in the code. Two of its claims were wrong (that 0.103 is dialled last, and that a deeper failure could hide a wrong code).
+- Found on the way: the compat selectors in the profile page cut off their labels, the old ones too; the column widths and the padding were corrected and checked by drawing the row at its real width.
+- Not verified: no machine with PowerToys 0.103 installed and no second PC took part.
+- Limits: a file sent to a 0.103 peer is refused with an error before it connects (older MWB peers still report "sent" without receiving it); the older schemes are still accepted, so someone able to disturb the connection can force one unless the peer is fixed to 0.103.
+- Learning: `dotnet test -v q` writes the failing test names to stderr, so a fault-injection script that reads only stdout shows a failure without a name; check that it is a test failure and not a build error.

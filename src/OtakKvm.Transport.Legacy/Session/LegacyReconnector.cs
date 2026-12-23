@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Sockets;
+using System.Security.Cryptography;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using OtakKvm.Core;
@@ -342,8 +343,10 @@ public sealed class LegacyReconnector : IAsyncDisposable
                 "Legacy reconnector candidate {Host} at {Address} port {Port} [{Compat}] did not accept ({Reason})",
                 _host, address.ToString(), cand.Port, cand.Compat, reason);
 
-            // The round reports the furthest stage any attempt reached.
-            if (reason >= furthest)
+            // The round reports the furthest stage any attempt reached. Of the
+            // schemes tried, only PowerToys 0.103's can tell a wrong security
+            // code from a wrong scheme, so that answer is not overwritten.
+            if (reason > furthest || (reason == furthest && furthestError is not AuthenticationTagMismatchException))
             {
                 furthest = reason;
                 furthestError = ex;

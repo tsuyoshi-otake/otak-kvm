@@ -1,9 +1,11 @@
 using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
+using System.Security.Cryptography;
 using System.Threading.Channels;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
+using OtakKvm.Core;
 using OtakKvm.Core.Diagnostics;
 using OtakKvm.Transport.Legacy.Crypto;
 using OtakKvm.Transport.Legacy.Session;
@@ -18,7 +20,7 @@ namespace OtakKvm.Transport.Legacy.Server;
 /// channel.
 /// </summary>
 /// <remarks>
-/// Each client's encryption scheme (Garage, PowerToys, PowerToys 0.101+)
+/// Each client's encryption scheme (any <see cref="MwbCompat"/>)
 /// is detected from its first bytes, so one listener serves all of them;
 /// <see cref="LegacyPeerContext.Compat"/> only sets which scheme is tried
 /// first. <see cref="LegacyPeer.Compat"/> reports what was detected.
@@ -164,7 +166,7 @@ public sealed class LegacyTcpServer : IAsyncDisposable
                 tcp.GetStream(),
                 _context.SecurityCode,
                 _context.Compat,
-                LegacyHandshake.IsHandshakeFrameHead,
+                LegacyHandshake.Channel,
                 _detectTimeout,
                 ct).ConfigureAwait(false);
         }
@@ -224,6 +226,13 @@ public sealed class LegacyTcpServer : IAsyncDisposable
             tcp.Dispose();
             return;
         }
+        catch (Exception ex) when (ex is InvalidDataException or AuthenticationTagMismatchException)
+        {
+            LogRejected(LogLevel.Information, address, endpoint, "Malformed", startedAt);
+            await DisposeQuietlyAsync(streams).ConfigureAwait(false);
+            tcp.Dispose();
+            return;
+        }
         catch (Exception ex)
         {
             LogRejected(LogLevel.Warning, address, endpoint, "Error", startedAt, ex);
@@ -260,10 +269,8 @@ public sealed class LegacyTcpServer : IAsyncDisposable
         deadline.CancelAfter(_handshakeTimeout);
         try
         {
-            return await LegacyHandshake.PerformServerAsync(
-                new LegacyFrameReader(streams.DecryptStream, streams.Magic),
-                new LegacyFrameWriter(streams.EncryptStream, streams.Magic),
-                _context.SelfId, _context.SelfMachineName, deadline.Token).ConfigureAwait(false);
+            return await LegacyHandshake.PerformAsync(
+                streams, _context.SelfId, _context.SelfMachineName, PeerDirection.Inbound, deadline.Token).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (deadline.IsCancellationRequested)
         {
@@ -274,6 +281,7 @@ public sealed class LegacyTcpServer : IAsyncDisposable
     private static string? DetectionRejectReason(Exception ex, CancellationToken ct) => ex switch
     {
         TimeoutException when !ct.IsCancellationRequested => "DetectTimeout",
+        AuthenticationTagMismatchException => "SecurityCodeMismatch",
         InvalidDataException => "UnknownScheme",
         EndOfStreamException or IOException => "ClosedDuringSetup",
         _ => null,

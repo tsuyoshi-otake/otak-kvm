@@ -1,11 +1,13 @@
 using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
+using System.Security.Cryptography;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using OtakKvm.Core;
 using OtakKvm.Core.Diagnostics;
 using OtakKvm.Transport.Legacy.Crypto;
+using OtakKvm.Transport.Legacy.Protocol;
 using OtakKvm.Transport.Legacy.Server;
 
 namespace OtakKvm.Transport.Legacy.Clipboard;
@@ -52,6 +54,13 @@ public sealed class LegacyClipboardChannelClient
     }
 
     /// <summary>Dial <paramref name="endpoint"/> and push one payload.</summary>
+    /// <param name="push">Whether the handshake says that a payload follows.
+    /// MWB takes one only then. Without it an otak-kvm peer still does, except
+    /// under <see cref="MwbCompat.PowerToysAuthenticated"/>, where the
+    /// handshake settles which side sends.</param>
+    /// <exception cref="NotSupportedException">No <paramref name="push"/>
+    /// towards a <see cref="MwbCompat.PowerToysAuthenticated"/> peer: it would
+    /// wait for this host to ask for something.</exception>
     public async Task SendAsync(
         IPEndPoint endpoint,
         LegacyClipboardHeader header,
@@ -68,14 +77,21 @@ public sealed class LegacyClipboardChannelClient
                 nameof(payload));
         }
 
+        if (!push && _context.Compat == MwbCompat.PowerToysAuthenticated)
+        {
+            throw new NotSupportedException(
+                "Files cannot be sent to a peer that uses the PowerToys 0.103 encryption scheme yet.");
+        }
+
         await ConnectAsync(endpoint, SendOverAsync, ct).ConfigureAwait(false);
 
         async Task<bool> SendOverAsync(TcpClient tcp)
         {
-            // Disposal flushes the final zero-padded block, so the payload is
-            // only complete on the wire once this scope ends without error.
+            // Disposal flushes the final zero-padded CBC block, so the payload
+            // is only complete on the wire once this scope ends without error.
             await using var streams = await OpenAsync(tcp, ct).ConfigureAwait(false);
             await ShakeHandsAsync(streams, push, ct).ConfigureAwait(false);
+            await streams.ReadEndAsync(ct).ConfigureAwait(false);
 
             var enc = streams.EncryptStream;
             await enc.WriteAsync(header.ToBytes(), ct).ConfigureAwait(false);
@@ -85,6 +101,7 @@ public sealed class LegacyClipboardChannelClient
             }
 
             await enc.FlushAsync(ct).ConfigureAwait(false);
+            await streams.CompleteWritingAsync(ct).ConfigureAwait(false);
             return true;
         }
     }
@@ -105,6 +122,7 @@ public sealed class LegacyClipboardChannelClient
             try
             {
                 await ShakeHandsAsync(streams, push: false, ct).ConfigureAwait(false);
+                await streams.CompleteWritingAsync(ct).ConfigureAwait(false);
                 var header = await LegacyClipboardChannelServer.ReadHeaderAsync(streams.DecryptStream, ct).ConfigureAwait(false);
                 if (header.Kind != LegacyClipboardKind.Image || header.DataSize is < 0 or > MaxPulledBytes)
                 {
@@ -113,6 +131,7 @@ public sealed class LegacyClipboardChannelClient
 
                 var payload = new byte[header.DataSize];
                 await streams.DecryptStream.ReadExactlyAsync(payload, ct).ConfigureAwait(false);
+                await streams.ReadEndAsync(ct).ConfigureAwait(false);
                 return new LegacyImagePull(header, payload);
             }
             finally
@@ -143,7 +162,7 @@ public sealed class LegacyClipboardChannelClient
     }
 
     private Task<MwbSecureStreams> OpenAsync(TcpClient tcp, CancellationToken ct) =>
-        MwbSecureStreams.OpenAsync(tcp.GetStream(), _context.SecurityCode, _context.Compat, ct);
+        MwbSecureStreams.OpenAsync(tcp.GetStream(), _context.SecurityCode, _context.Compat, LegacyClipboardHandshake.Channel, ct);
 
     private async Task ShakeHandsAsync(MwbSecureStreams streams, bool push, CancellationToken ct)
     {
@@ -188,8 +207,8 @@ public sealed record LegacyClipboardLimits(
 /// the complete transfer to the caller.
 /// </summary>
 /// <remarks>
-/// <para>Like <see cref="Server.LegacyTcpServer"/>, one listener serves Garage,
-/// PowerToys and PowerToys 0.101+ senders; <see cref="LegacyPeerLite.Compat"/>
+/// <para>Like <see cref="Server.LegacyTcpServer"/>, one listener serves
+/// senders of every <see cref="MwbCompat"/>; <see cref="LegacyPeerLite.Compat"/>
 /// only sets which scheme is tried first.</para>
 /// <para>Every connection ends in exactly one way: rejected (subnet policy,
 /// timeout, oversized or malformed header, wrong code, closed early; logged
@@ -387,7 +406,7 @@ public sealed class LegacyClipboardChannelServer : IAsyncDisposable
                 tcp.GetStream(),
                 _context.SecurityCode,
                 _context.Compat,
-                LegacyClipboardHandshake.IsHandshakePacketHead,
+                LegacyClipboardHandshake.Channel,
                 _limits.SetupTimeout,
                 deadline.Token).ConfigureAwait(false);
             var dec = streams.DecryptStream;
@@ -398,6 +417,16 @@ public sealed class LegacyClipboardChannelServer : IAsyncDisposable
                 .ConfigureAwait(false);
             admission?.Succeed();
 
+            // Under this scheme only the side with the payload writes from here
+            // on, and a peer that does not push wants ours. Older schemes leave
+            // it open: otak-kvm sends files without announcing a push.
+            if (streams.Compat == MwbCompat.PowerToysAuthenticated && peer.Type != LegacyPackageType.ClipboardPush)
+            {
+                await DisposeQuietlyAsync(streams).ConfigureAwait(false);
+                return new ReceiveOutcome(null, streams.Compat, "Unsupported", null);
+            }
+
+            await streams.CompleteWritingAsync(deadline.Token).ConfigureAwait(false);
             var header = await ReadHeaderAsync(dec, deadline.Token).ConfigureAwait(false);
             if (!header.HasAcceptableSize)
             {
@@ -432,6 +461,7 @@ public sealed class LegacyClipboardChannelServer : IAsyncDisposable
                 total += n;
             }
 
+            await streams.ReadEndAsync(deadline.Token).ConfigureAwait(false);
             await streams.DisposeAsync().ConfigureAwait(false);
             return new ReceiveOutcome(
                 new LegacyClipboardTransfer(header, payload, new MachineId(peer.Src), peer.ReadMachineName()),
@@ -474,8 +504,9 @@ public sealed class LegacyClipboardChannelServer : IAsyncDisposable
         TimeoutException or OperationCanceledException when phase == ReceivePhase.Payload =>
             transferDeadlineArmed ? "TransferTimeout" : "IdleTimeout",
         TimeoutException or OperationCanceledException => "SetupTimeout",
+        AuthenticationTagMismatchException when phase == ReceivePhase.Detect => "SecurityCodeMismatch",
         InvalidDataException when phase == ReceivePhase.Detect => "UnknownScheme",
-        InvalidDataException => "Malformed",
+        InvalidDataException or AuthenticationTagMismatchException => "Malformed",
         EndOfStreamException or IOException => "PeerClosed",
         _ => "Error",
     };

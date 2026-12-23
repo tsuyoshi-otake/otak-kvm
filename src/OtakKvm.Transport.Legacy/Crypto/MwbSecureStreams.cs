@@ -11,6 +11,17 @@ namespace OtakKvm.Transport.Legacy.Crypto;
 public delegate bool MwbFirstPacketValidator(ReadOnlySpan<byte> packetHead, uint magic);
 
 /// <summary>
+/// One of MWB's two TCP connections as its scheme setup sees it, owned by the
+/// class that speaks the channel's packets.
+/// </summary>
+/// <param name="Purpose">The channel's number in a
+/// <see cref="MwbCompat.PowerToysAuthenticated"/> hello, which binds the keys
+/// to it: 0 for the control connection, 1 for the clipboard.</param>
+/// <param name="FirstPacket">Recognises the channel's first packet; how the
+/// older schemes are told apart.</param>
+public sealed record MwbChannel(byte Purpose, MwbFirstPacketValidator FirstPacket);
+
+/// <summary>
 /// One MWB stream pair — encrypt + decrypt CryptoStreams over a single TCP
 /// stream — plus the scheme it speaks and that scheme's magic number. The
 /// only place that knows how each <see cref="MwbCompat"/> sets up its
@@ -27,6 +38,8 @@ public delegate bool MwbFirstPacketValidator(ReadOnlySpan<byte> packetHead, uint
 /// cleartext header (random salt, then random IV) and encrypts with
 /// PBKDF2-SHA512(code, salt, 100,000) and that IV (PowerToys
 /// <c>Encryption.GetEncryptedStream</c> / <c>GetDecryptedStream</c>).</item>
+/// <item><see cref="MwbCompat.PowerToysAuthenticated"/>: no CBC and no
+/// priming block; <see cref="MwbAuthenticatedStream"/> is both streams.</item>
 /// </list>
 /// <para>
 /// Then each direction carries one random block through its CryptoStream
@@ -37,9 +50,9 @@ public delegate bool MwbFirstPacketValidator(ReadOnlySpan<byte> packetHead, uint
 /// so two sides that both write before they read cannot deadlock.
 /// </para>
 /// <para>
-/// CBC state lives in the CryptoStreams, so the caller must keep these two
-/// streams for the whole connection. Disposal flushes the final encrypt
-/// block, so it can throw when the remote already reset the connection.
+/// CBC state and record numbers live in the streams, so the caller must keep
+/// these two for the whole connection. Disposal flushes the final CBC block,
+/// so it can throw when the remote already reset the connection.
 /// </para>
 /// </remarks>
 public sealed class MwbSecureStreams : IAsyncDisposable
@@ -58,8 +71,8 @@ public sealed class MwbSecureStreams : IAsyncDisposable
 
     private static readonly MwbCompat[] FixedSchemes = [MwbCompat.PowerToys, MwbCompat.Garage];
 
-    private readonly MwbCipher _encryptCipher;
-    private readonly PeerDecryptStream _decryptStream;
+    private readonly MwbCipher? _encryptCipher;
+    private readonly MwbAuthenticatedStream? _authenticated;
     private bool _disposed;
 
     private MwbSecureStreams(
@@ -73,7 +86,16 @@ public sealed class MwbSecureStreams : IAsyncDisposable
         Magic = magic;
         _encryptCipher = encryptCipher;
         EncryptStream = encryptStream;
-        _decryptStream = decryptStream;
+        DecryptStream = decryptStream;
+    }
+
+    private MwbSecureStreams(uint magic, MwbAuthenticatedStream authenticated)
+    {
+        Compat = MwbCompat.PowerToysAuthenticated;
+        Magic = magic;
+        _authenticated = authenticated;
+        EncryptStream = authenticated;
+        DecryptStream = authenticated;
     }
 
     /// <summary>Scheme this connection speaks (configured or detected).</summary>
@@ -90,22 +112,59 @@ public sealed class MwbSecureStreams : IAsyncDisposable
     /// A peer that closes before its header / priming block is complete
     /// surfaces as <see cref="EndOfStreamException"/> from the first read.
     /// </summary>
-    public Stream DecryptStream => _decryptStream;
+    public Stream DecryptStream { get; }
+
+    /// <summary>
+    /// Tell the peer that nothing more follows. Only
+    /// <see cref="MwbCompat.PowerToysAuthenticated"/> can say so; with the
+    /// older schemes this does nothing and closing the connection has to do.
+    /// </summary>
+    public Task CompleteWritingAsync(CancellationToken ct = default) =>
+        _authenticated?.CompleteWritingAsync(ct) ?? Task.CompletedTask;
+
+    /// <summary>
+    /// The other half of <see cref="CompleteWritingAsync"/>: wait for the peer
+    /// to say that nothing more follows. Does nothing with the older schemes.
+    /// </summary>
+    /// <exception cref="InvalidDataException">More data came instead.</exception>
+    /// <exception cref="EndOfStreamException">The connection closed without it,
+    /// so what was read may be cut short.</exception>
+    public async Task ReadEndAsync(CancellationToken ct = default)
+    {
+        if (_authenticated is not null
+            && await _authenticated.ReadAsync(new byte[1], ct).ConfigureAwait(false) != 0)
+        {
+            throw new InvalidDataException("The peer sent more than it announced.");
+        }
+    }
 
     /// <summary>
     /// Set up the streams in a known scheme. Used by the side that dials.
-    /// Writes this side's header (salted) and priming block; reads nothing.
+    /// With the older schemes this writes our header (salted) and priming
+    /// block and reads nothing. With
+    /// <see cref="MwbCompat.PowerToysAuthenticated"/> it returns once the peer
+    /// has proved the security code, so the caller bounds the time; see
+    /// <see cref="MwbAuthenticatedStream.OpenAsync"/> for its exceptions.
     /// </summary>
     public static async Task<MwbSecureStreams> OpenAsync(
         Stream network,
         string securityCode,
         MwbCompat compat,
+        MwbChannel channel,
         CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(network);
         ArgumentException.ThrowIfNullOrEmpty(securityCode);
+        ArgumentNullException.ThrowIfNull(channel);
 
         var magic = MwbMagicNumber.Compute(securityCode, compat);
+        if (compat == MwbCompat.PowerToysAuthenticated)
+        {
+            return new MwbSecureStreams(
+                magic,
+                await MwbAuthenticatedStream.OpenAsync(network, securityCode, channel.Purpose, ct).ConfigureAwait(false));
+        }
+
         MwbCipher encryptCipher;
         PeerDecryptStream decryptStream;
         if (compat == MwbCompat.PowerToysSalted)
@@ -127,18 +186,24 @@ public sealed class MwbSecureStreams : IAsyncDisposable
     /// <summary>
     /// Set up the streams for an accepted connection whose scheme is not
     /// known yet. Reads the peer's first bytes (MWB, PowerToys and
-    /// <see cref="OpenAsync"/> all write before they read), trial-decrypts
-    /// them under each scheme until <paramref name="validator"/> accepts the
-    /// first packet, then answers in the detected scheme. The probed bytes
-    /// are replayed into <see cref="DecryptStream"/>, so the caller reads
-    /// the peer's first packet as if nothing had been looked at.
+    /// <see cref="OpenAsync"/> all write before they read). A
+    /// <see cref="MwbCompat.PowerToysAuthenticated"/> peer names its scheme in
+    /// the clear; for the others the bytes are trial-decrypted under each
+    /// scheme until <paramref name="channel"/> recognises its first packet.
+    /// Answers in the detected scheme. The probed bytes are replayed into
+    /// <see cref="DecryptStream"/>, so the caller reads the peer's first
+    /// packet as if nothing had been looked at.
     /// </summary>
     /// <param name="preferred">Fixed-salt scheme tried first; only changes
     /// the order of the trials, never which schemes are accepted.</param>
-    /// <param name="detectTimeout">Bound for receiving the probe bytes;
-    /// <see cref="DefaultDetectTimeout"/> when null.</param>
+    /// <param name="detectTimeout">Bound for receiving the probe bytes, and
+    /// for the whole setup of a <see cref="MwbCompat.PowerToysAuthenticated"/>
+    /// peer; <see cref="DefaultDetectTimeout"/> when null.</param>
     /// <exception cref="InvalidDataException">No scheme produced a valid
     /// first packet: the security code differs, or the peer is not MWB.</exception>
+    /// <exception cref="AuthenticationTagMismatchException">A
+    /// <see cref="MwbCompat.PowerToysAuthenticated"/> peer has a different
+    /// security code.</exception>
     /// <exception cref="TimeoutException">The peer sent too little within
     /// <paramref name="detectTimeout"/>.</exception>
     /// <exception cref="EndOfStreamException">The peer closed during detection.</exception>
@@ -146,13 +211,14 @@ public sealed class MwbSecureStreams : IAsyncDisposable
         Stream network,
         string securityCode,
         MwbCompat preferred,
-        MwbFirstPacketValidator validator,
+        MwbChannel channel,
         TimeSpan? detectTimeout = null,
         CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(network);
         ArgumentException.ThrowIfNullOrEmpty(securityCode);
-        ArgumentNullException.ThrowIfNull(validator);
+        ArgumentNullException.ThrowIfNull(channel);
+        var validator = channel.FirstPacket;
 
         var probe = new byte[SaltedProbeBytes];
         var probeLength = 0;
@@ -164,7 +230,20 @@ public sealed class MwbSecureStreams : IAsyncDisposable
             timeout.CancelAfter(detectTimeout ?? DefaultDetectTimeout);
             try
             {
-                await ReadExactlyAsync(network, probe.AsMemory(0, FixedProbeBytes), timeout.Token).ConfigureAwait(false);
+                const int helloStart = MwbAuthenticatedStream.ProtocolSize;
+                await ReadExactlyAsync(network, probe.AsMemory(0, helloStart), timeout.Token).ConfigureAwait(false);
+                probeLength = helloStart;
+                if (MwbAuthenticatedStream.IsHello(probe))
+                {
+                    // Never falls back: who names this scheme gets it or nothing.
+                    return new MwbSecureStreams(
+                        MwbMagicNumber.Compute(securityCode, MwbCompat.PowerToysAuthenticated),
+                        await MwbAuthenticatedStream.AcceptAsync(network, securityCode, channel.Purpose, timeout.Token)
+                            .ConfigureAwait(false));
+                }
+
+                await ReadExactlyAsync(
+                    network, probe.AsMemory(helloStart, FixedProbeBytes - helloStart), timeout.Token).ConfigureAwait(false);
                 probeLength = FixedProbeBytes;
                 foreach (var compat in FixedTrialOrder(preferred))
                 {
@@ -191,14 +270,14 @@ public sealed class MwbSecureStreams : IAsyncDisposable
             catch (OperationCanceledException) when (!ct.IsCancellationRequested)
             {
                 throw new TimeoutException(
-                    $"Peer sent {probeLength} bytes, too few to identify its MWB encryption scheme, within the detection timeout.");
+                    $"The peer did not finish its MWB stream setup within the detection timeout ({probeLength} bytes looked at).");
             }
         }
 
         if (detected is not { } scheme)
         {
             throw new InvalidDataException(
-                "No MWB encryption scheme (Garage, PowerToys, PowerToys 0.101+) produced a valid first packet: the security code differs or the peer is not Mouse Without Borders.");
+                "No MWB encryption scheme (Garage, PowerToys, PowerToys 0.101, PowerToys 0.103) produced a valid first packet: the security code differs or the peer is not Mouse Without Borders.");
         }
 
         var magic = MwbMagicNumber.Compute(securityCode, scheme);
@@ -245,18 +324,19 @@ public sealed class MwbSecureStreams : IAsyncDisposable
         _disposed = true;
         try
         {
-            // Flushes the final CBC block to the socket.
+            // Flushes the final CBC block to the socket. An authenticated
+            // stream sends nothing: only CompleteWritingAsync says "the end".
             await EncryptStream.DisposeAsync().ConfigureAwait(false);
         }
         finally
         {
             try
             {
-                await _decryptStream.DisposeAsync().ConfigureAwait(false);
+                await DecryptStream.DisposeAsync().ConfigureAwait(false);
             }
             finally
             {
-                _encryptCipher.Dispose();
+                _encryptCipher?.Dispose();
             }
         }
     }
@@ -306,7 +386,7 @@ public sealed class MwbSecureStreams : IAsyncDisposable
 
     private static IEnumerable<MwbCompat> FixedTrialOrder(MwbCompat preferred)
     {
-        if (preferred != MwbCompat.PowerToysSalted)
+        if (FixedSchemes.Contains(preferred))
         {
             yield return preferred;
         }

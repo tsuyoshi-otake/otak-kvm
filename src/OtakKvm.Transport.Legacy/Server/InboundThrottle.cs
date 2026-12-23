@@ -43,7 +43,7 @@ public sealed record InboundThrottleLimits(
 /// <summary>
 /// Admission for the MWB listeners before any work is spent on a client
 /// (#33). Scheme detection can cost a PBKDF2-SHA512 run of 100,000
-/// iterations per connection (PowerToys 0.101+ salts every stream), so the
+/// iterations per connection (every PowerToys since 0.101 salts it anew), so the
 /// work a client can cause before it proves the shared key is bounded:
 /// connections in setup are capped in all and per source, and a source
 /// whose setups keep failing is refused for a cooldown. Rejection logs are

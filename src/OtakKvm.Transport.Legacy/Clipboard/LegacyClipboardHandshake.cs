@@ -1,4 +1,5 @@
 using OtakKvm.Core;
+using OtakKvm.Transport.Legacy.Crypto;
 using OtakKvm.Transport.Legacy.Protocol;
 
 namespace OtakKvm.Transport.Legacy.Clipboard;
@@ -16,6 +17,9 @@ public static class LegacyClipboardHandshake
 {
     /// <summary>Total on-wire size of the handshake packet (64 bytes).</summary>
     public const int WireSize = LegacyDATA.BigSize;
+
+    /// <summary>The 15100 clipboard connection, for <see cref="MwbSecureStreams"/>.</summary>
+    public static MwbChannel Channel { get; } = new(Purpose: 1, IsHandshakePacketHead);
 
     /// <summary>
     /// <see cref="Crypto.MwbFirstPacketValidator"/> for the 15100

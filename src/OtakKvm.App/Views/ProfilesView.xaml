@@ -489,8 +489,8 @@
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="150" />
                                 <ColumnDefinition Width="80" />
-                                <ColumnDefinition Width="175" />
-                                <ColumnDefinition Width="150" />
+                                <ColumnDefinition Width="196" />
+                                <ColumnDefinition Width="130" />
                                 <ColumnDefinition Width="*" />
                                 <ColumnDefinition Width="44" />
                             </Grid.ColumnDefinitions>
@@ -508,8 +508,8 @@
                                         <Grid.ColumnDefinitions>
                                             <ColumnDefinition Width="150" />
                                             <ColumnDefinition Width="80" />
-                                            <ColumnDefinition Width="175" />
-                                            <ColumnDefinition Width="150" />
+                                            <ColumnDefinition Width="196" />
+                                            <ColumnDefinition Width="130" />
                                             <ColumnDefinition Width="*" />
                                             <ColumnDefinition Width="44" />
                                         </Grid.ColumnDefinitions>
@@ -520,7 +520,7 @@
                                         <ui:TextBox Grid.Column="1" Margin="4,0,0,0"
                                                     AutomationProperties.Name="ポート"
                                                     Text="{Binding PortText, UpdateSourceTrigger=PropertyChanged}" />
-                                        <ComboBox Grid.Column="2" Margin="4,0,0,0"
+                                        <ComboBox Grid.Column="2" Margin="4,0,0,0" Padding="10,8,0,8"
                                                   AutomationProperties.Name="互換モード"
                                                   DisplayMemberPath="Label"
                                                   ItemsSource="{x:Static vm:LegacyCompatPresentation.PeerOptions}"

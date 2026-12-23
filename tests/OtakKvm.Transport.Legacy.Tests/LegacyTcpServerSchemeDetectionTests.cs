@@ -9,9 +9,9 @@ using OtakKvm.Transport.Legacy.Session;
 namespace OtakKvm.Transport.Legacy.Tests;
 
 /// <summary>
-/// One <see cref="LegacyTcpServer"/> serves Garage, PowerToys (fixed salt)
-/// and PowerToys 0.101+ (salted) clients whatever its configured compat,
-/// and rejects clients it cannot decode in bounded time.
+/// One <see cref="LegacyTcpServer"/> serves clients of every
+/// <see cref="MwbCompat"/> whatever its configured compat, and rejects
+/// clients it cannot decode in bounded time.
 /// </summary>
 public sealed class LegacyTcpServerSchemeDetectionTests
 {
@@ -59,6 +59,7 @@ public sealed class LegacyTcpServerSchemeDetectionTests
     [InlineData(MwbCompat.Garage)]
     [InlineData(MwbCompat.PowerToys)]
     [InlineData(MwbCompat.PowerToysSalted)]
+    [InlineData(MwbCompat.PowerToysAuthenticated)]
     public async Task WrongCode_IsRejected_AndServerKeepsAccepting(MwbCompat client)
     {
         using var cts = Timeout(TimeSpan.FromSeconds(20));

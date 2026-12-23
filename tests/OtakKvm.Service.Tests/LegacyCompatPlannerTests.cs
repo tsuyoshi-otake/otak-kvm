@@ -17,6 +17,7 @@ public sealed class LegacyCompatPlannerTests
         candidates.ShouldBe(
         [
             new LegacyConnectionCandidate(15101, MwbCompat.Garage),
+            new LegacyConnectionCandidate(15101, MwbCompat.PowerToysAuthenticated),
             new LegacyConnectionCandidate(15101, MwbCompat.PowerToysSalted),
             new LegacyConnectionCandidate(15101, MwbCompat.PowerToys),
         ]);
@@ -33,6 +34,7 @@ public sealed class LegacyCompatPlannerTests
         candidates.ShouldBe(
         [
             new LegacyConnectionCandidate(15101, MwbCompat.PowerToys),
+            new LegacyConnectionCandidate(15101, MwbCompat.PowerToysAuthenticated),
             new LegacyConnectionCandidate(15101, MwbCompat.PowerToysSalted),
             new LegacyConnectionCandidate(15101, MwbCompat.Garage),
         ]);
@@ -59,6 +61,7 @@ public sealed class LegacyCompatPlannerTests
     [InlineData(MwbCompat.Garage)]
     [InlineData(MwbCompat.PowerToys)]
     [InlineData(MwbCompat.PowerToysSalted)]
+    [InlineData(MwbCompat.PowerToysAuthenticated)]
     public void BuildCandidates_CompatUnset_CoversAllSchemesWithDefaultFirst(MwbCompat defaultCompat)
     {
         var entry = new LegacyOutboundPeer { Host = "192.0.2.10", Port = 16000 };
@@ -70,19 +73,23 @@ public sealed class LegacyCompatPlannerTests
         candidates.Select(c => c.Compat).ShouldBe(Enum.GetValues<MwbCompat>(), ignoreOrder: true);
     }
 
-    [Fact]
-    public void BuildCandidates_CompatSet_TriesOnlyThatScheme()
+    // For 0.103 this is what keeps a disturbed connection from going on in a
+    // scheme that does not notice changed data.
+    [Theory]
+    [InlineData(MwbCompat.PowerToysSalted)]
+    [InlineData(MwbCompat.PowerToysAuthenticated)]
+    public void BuildCandidates_CompatSet_TriesOnlyThatScheme(MwbCompat compat)
     {
         var entry = new LegacyOutboundPeer
         {
             Host = "192.0.2.10",
             Port = 15101,
-            Compat = MwbCompat.PowerToysSalted,
+            Compat = compat,
         };
 
         var candidates = LegacyCompatPlanner.BuildCandidates(entry, MwbCompat.Garage);
 
-        candidates.ShouldBe([new LegacyConnectionCandidate(15101, MwbCompat.PowerToysSalted)]);
+        candidates.ShouldBe([new LegacyConnectionCandidate(15101, compat)]);
     }
 
     [Fact]

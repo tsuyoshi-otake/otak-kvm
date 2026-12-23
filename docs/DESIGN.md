@@ -9,7 +9,7 @@
 
 ## 1. 背景と目的
 
-Microsoft Mouse Without Borders (以下 MWB) は 2008 年に Truong Do によって設計された KVM-over-LAN ツールで、現在は PowerToys に統合されている。ワイヤプロトコルは 2008 年以降ほぼ変わっておらず、Windows XP SP3 時代の MWB 1.x と現行版 2.2.1.327 (PowerToys 同梱) は相互運用できる。
+Microsoft Mouse Without Borders (以下 MWB) は 2008 年に Truong Do によって設計された KVM-over-LAN ツールで、現在は PowerToys に統合されている。ワイヤプロトコルは 2008 年以降ほぼ変わっておらず、Windows XP SP3 時代の MWB 1.x と現行版 2.2.1.327 (PowerToys 同梱) は相互運用できる。例外は PowerToys 0.103 以降で、暗号とハンドシェイクを作り直しており、それより前の MWB とはつながらない (#76)。
 
 一方で MWB には以下の構造的弱点がある:
 
@@ -86,7 +86,7 @@ Microsoft Mouse Without Borders (以下 MWB) は 2008 年に Truong Do によっ
 ```
 
 - **otak-kvm ↔ otak-kvm**: QUIC (0-RTT 再開, AES-GCM, mDNS 発見)
-- **otak-kvm ↔ MWB**: TCP 15100/15101 + MWB 独自 `DATA` パケット + AES-CBC
+- **otak-kvm ↔ MWB**: TCP 15100/15101 + MWB 独自 `DATA` パケット + AES-CBC (PowerToys 0.103 以降は AES-GCM)
 - **混成メッシュ**: otak-kvm ホストがブリッジとして振る舞い、両プロトコル間で `InputEvent` を双方向に変換
 
 ---
@@ -317,15 +317,17 @@ internal struct LegacyDATA
 
 `PackageType` enum は MWB の `PackageType.cs` をそのまま移植 (25 個の具体値 + Invalid/Error/Matrix フラグ)。
 
-**暗号** (MWB `Core/Encryption.cs`):
+**暗号** (MWB `Core/Encryption.cs`): 方式は 4 つで、`MwbCompat` が Garage (2.2.1 まで)、PowerToys (0.64〜0.100)、PowerToysSalted (0.101〜0.102)、PowerToysAuthenticated (0.103 以降) を区別する。選ぶのは `MwbSecureStreams` だけ。着信は設定に関係なく 4 方式とも受け、最初の 4 バイトが `MWB\x01` なら 0.103 の方式、それ以外は試し復号で見分ける。同じ接続の中で旧方式には切り替えない (#76)。対応表は [`PROTOCOL-LEGACY.md`](PROTOCOL-LEGACY.md) §16.1。以下は PowerToys 0.100 までの値:
 - **鍵導出**: `Rfc2898DeriveBytes(passphrase, salt, 50000, HashAlgorithmName.SHA512)` で **32B (=256bit)**
   - `passphrase` = ユーザ入力のセキュリティコード (最低 16 文字)
   - `salt` = `ulong.MaxValue.ToString()` = `"18446744073709551615"` (20B)
 - **暗号スイート**: AES-**256**-CBC、`PaddingMode.Zeros`、`BlockSize = 16`
 - **IV**: 初期 IV は `"18446744073709551615"` を 16B に切り詰め (`"1844674407370955"`)、以降は CBC で連鎖
-- **Magic number**: SHA-512 を初回ハッシュ後 **50000 回反復** し、`(h[0]<<23) | (h[1]<<16) | (h[-1]<<8) | h[2]` で 32bit 抽出。上位 16bit のみパケット検証に使う
+- **Magic number**: SHA-512 を初回ハッシュ後 **50000 回反復** し、`(h[0]<<23) + (h[1]<<16) + (h[-1]<<8) + h[2]` (OR ではなく加算) で 32bit 抽出。上位 16bit のみパケット検証に使う
 
-**ハンドシェイク** (MWB プロトコル):
+PowerToys 0.103 以降は、両側が平文の hello (38 バイト) を交換し、セキュリティコードと両方の hello から方向ごとの鍵を作る (PBKDF2-SHA512、10 万回)。以後は AES-256-GCM のレコード (最大 16 KiB) で、改ざん・欠落・順番の入れ替えを検出する。詳細は `PROTOCOL-LEGACY.md` §7.5、実装は `MwbAuthenticatedStream` (#76)
+
+**ハンドシェイク** (MWB プロトコル、PowerToys 0.102 まで。0.103 以降は ID と名前を載せた `Handshake` を互いに 1 個送るだけで、ACK はない: `PROTOCOL-LEGACY.md` §10.5):
 1. Client: TCP 15101 に connect し、`Handshake` パケットを **10 連射** (Machine1-4 はランダム値)
 2. Server: 最初の `Handshake` を受け取ったら `HandshakeAck` を返す。`Machine1..4` は **ビット反転** (`~`) した値を詰める
 3. Client: 返ってきた ACK の `Machine1..4` が `~(元の値)` と一致するかを検証
@@ -338,7 +340,7 @@ internal struct LegacyDATA
 - WSAEADDRINUSE (10048) は 10 秒 sleep、その他は 5 秒 sleep
 - 指数バックオフは otak-kvm 側で強化 (MWB は単純間隔)。`LegacyReconnector` の待ち時間は 1 → 2 → 4 → 8 → 16 → 30 秒で、±20% のジッターを付ける。試行が終わるたび (接続失敗でも、つながってすぐ切れたセッションでも) 1 段上がり、最初に戻るのは 60 秒以上続いたセッションのあとと、復帰通知 (スリープ復帰・再接続ホットキー) のときだけ。復帰通知は 200 ms の窓でまとめ、何回呼ばれても早めの試行は 1 回 (#4)
 - 名前解決は 1 ラウンドに 1 回 (既定 5 秒で打ち切り) で、全候補がその結果の IP アドレスに接続する。前回のセッションで使ったアドレス (IPv6 のゾーン ID 込み) は、解決結果に含まれる間は先頭で試し、解決に失敗したときはそれだけに接続する。解決結果に含まれなくなったら (ゾーン ID が変わったときなど) 使わない。拒否・タイムアウトしたエンドポイントは同じラウンドで別の暗号方式でも再接続しない。失敗したラウンドは、どこまで進んだか (NameResolution / Unreachable / Timeout / Refused / Handshake) をログに出す (#1)
-- 接続候補 (`LegacyCompatPlanner.BuildCandidates`): MWB のポート設定は `TcpPort` 1 つだけ (PowerToys の既定は 15100)。制御チャネルは `TcpPort + 1` で待ち受けて相手の `TcpPort + 1` に接続し、`TcpPort` 自体はクリップボード用サーバーなので制御のハンドシェイクには応答しない。そのため、ピアに設定したポートは制御ポートとして扱う (App の既定は 15101)。例外は 15100 で、MWB の設定画面に出るベースポートなので 15101 に読み替える。15100 を制御ポートとして試すことはない。それ以外のポートは設定どおりで、MWB でベースポートを変えている場合は「ベース + 1」を設定する。暗号方式を固定していなければ、3 方式をこのポートで試す (#3)
+- 接続候補 (`LegacyCompatPlanner.BuildCandidates`): MWB のポート設定は `TcpPort` 1 つだけ (PowerToys の既定は 15100)。制御チャネルは `TcpPort + 1` で待ち受けて相手の `TcpPort + 1` に接続し、`TcpPort` 自体はクリップボード用サーバーなので制御のハンドシェイクには応答しない。そのため、ピアに設定したポートは制御ポートとして扱う (App の既定は 15101)。例外は 15100 で、MWB の設定画面に出るベースポートなので 15101 に読み替える。15100 を制御ポートとして試すことはない。それ以外のポートは設定どおりで、MWB でベースポートを変えている場合は「ベース + 1」を設定する。暗号方式を固定していなければ、共通の設定の方式を先頭に、残りを新しい順 (0.103 以降、0.101〜0.102、0.100 以前、Garage) に、4 方式ともこのポートで試す (#3、#76)
 - 最後に成功した候補 (ポートと暗号方式) とアドレスは、ピアのホストごとに `%ProgramData%\otak-kvm\legacy-endpoints.json` に保存する (`LegacyEndpointHistory`、変わったときだけ書く)。再起動後の最初のラウンドはその候補から試し、名前解決に失敗したときは保存したアドレスに接続する。今の設定にない候補は無視するので、古い記録が設定にないポートや方式を足すことはない。読めない・書けないときは 1027 を出し、全候補を試す動作に戻る (#3)
 - ネットワークの変化 (`NetworkChange.NetworkAddressChanged` / `NetworkAvailabilityChanged`、Wi-Fi の再接続、DHCP の更新、IPv6 のゾーン変更など) も復帰通知として扱う (`NetworkChangeMonitor`)。Windows は 1 回の再接続でアドレス変更を何度も通知するので、1.5 秒変化がなくなるまで (最初の変化から最長 5 秒) まとめ、1 回分として 1028 NetworkChanged を 1 行出して全 reconnector を起こす。使えるネットワークがないときは起こさない (失敗するだけのラウンドでバックオフを戻さないため)。スリープと復帰も 1029 PowerModeChanged に出し、復帰で全 reconnector を起こす。どちらも reconnector がなくても購読し、受信側の切断と突き合わせられるようにする。名前解決は毎ラウンドやり直すので、捨てるべきアドレスのキャッシュはない (前回のアドレスは解決結果に含まれる間の優先と、解決に失敗したときの代わりにしか使わない) (#5)
 - セッションの死活 (`LegacyPeer`、`LegacyLiveness`): 両方向のソケットに TCP keep-alive (5 秒無通信で開始、1 秒間隔で 3 回) と `TCP_MAXRT` 8 秒を設定し、消えたホストを約 8〜13 秒で見つける (既定の再送打ち切りは約 20 秒)。受信の無通信タイムアウトを一律にかけないのは、MWB が Heartbeat を 1〜5 分に 1 回しか送らないため (`helperTimer` 100 ms × `count % 600`、`BlockScreenSaver` でなければ `count % 3000`)。代わりに、Heartbeat 系フレームが 7.5 秒 (IdleTimeout の半分) 以内の間隔で 30 秒 (2 倍) 続いた相手 (5 秒ごとに送る otak-kvm) にだけ、15 秒の無受信で切る。どの相手にも上限をかけたいときは `LegacyMaxSilenceSeconds` (既定 0 = 無効) を使う。1 回の書き込みが 5 秒を超えたら (相手が読まなくなった) 切る。送信キューは 256 件で頭打ちにし、あふれている間はマウス移動だけを最後の移動にまとめる (相対は足し、絶対は置き換える)。キーとボタンは捨てない。切れた理由は最初の 1 つだけを 1022 (Reset / TcpTimeout / WriteTimeout / IdleTimeout など) か 1021 StreamEnded に出し、reconnector は 1014 にどこで気づいたか (Session / SocketPoll) を出す (#2)
@@ -441,9 +443,10 @@ otak-kvm ホスト A が Native ピア B と Legacy ピア XP の両方に接続
 
 ### 8.2 Legacy モード (MWB 互換)
 - MWB のセキュリティコード文字列を UI で入力させる
-- それ以上の強化はできない (プロトコル上 AES-CBC + 独自鍵導出)
+- PowerToys 0.102 までの方式は、それ以上の強化はできない (プロトコル上 AES-CBC + 独自鍵導出)。0.103 以降の方式は AES-256-GCM で改ざんを検出し、接続ごとに鍵が変わる (#76)
+- 旧方式も残すので、方式を固定していない相手には、通信を妨害されると旧方式で発信する余地がある (旧方式でもセキュリティコードは要る)。避けるには、その接続先の方式を「PowerToys 0.103 以降」に固定する
 - UI では「Legacy 接続は暗号強度が弱い」旨の警告を表示
-- 待ち受け (15100 / 15101) は、鍵を証明する前の接続に使う手間を絞る (#33)。PowerToys 0.101 以降の方式は接続ごとに塩が変わり、PBKDF2-SHA512 10 万回を毎回走らせるため。準備中 (方式の判定とハンドシェイク) の接続は全体で 4、送信元ごとに 2 まで。30 秒以内に 3 回失敗した送信元は 30 秒断る。送信元は IPv4 アドレス、グローバル IPv6 の /64、リンクローカルはアドレス全体。拒否のログは送信元ごとに 60 秒に 1 行で、省いた数を添える。複数の送信元から全体の枠を埋められると正規の接続も断られる (ServerBusy) のは残る
+- 待ち受け (15100 / 15101) は、鍵を証明する前の接続に使う手間を絞る (#33)。PowerToys 0.101 以降の方式 (0.103 以降も) は接続ごとに塩が変わり、PBKDF2-SHA512 10 万回を毎回走らせるため。準備中 (方式の判定とハンドシェイク) の接続は全体で 4、送信元ごとに 2 まで。30 秒以内に 3 回失敗した送信元は 30 秒断る。送信元は IPv4 アドレス、グローバル IPv6 の /64、リンクローカルはアドレス全体。拒否のログは送信元ごとに 60 秒に 1 行で、省いた数を添える。複数の送信元から全体の枠を埋められると正規の接続も断られる (ServerBusy) のは残る
 - 自分の machine id か自分の nonce が載ったハンドシェイクは Reflected として断る。同じ鍵で両方向を暗号化するので、送ったバイトをそのまま返す相手でも復号できてしまうため
 
 ### 8.3 プロセスセキュリティ
@@ -641,7 +644,7 @@ otak-kvm/
 1. **Protobuf vs MessagePack**: Native プロトコルのシリアライゼーション。Protobuf は schema tooling が強いが依存が重い。MessagePack-CSharp は軽量だが schema evolution がゆるい。現状は Protobuf 寄りだがベンチ次第。
 2. **MachineId 衝突**: MWB は 32bit。otak-kvm Native は 64bit にするか? → 互換性のため 32bit で揃える方針でいくが、Native-only 運用では 128bit UUID も持てるようにする余地は残す。
 3. **ARM64 ビルド**: WinUI 3 は ARM64 対応するが、NativeAOT + WinUI 3 の組み合わせはまだ癖がある。M7 で検証。
-4. **Legacy クリップボードのファイル送信**: MWB は 15100 の都度コネクションで 100MB 超のファイルも転送可能。受信 (相手からの push) は実装済みで、`Downloads\otak-kvm` に保存する (`ReceivedTransferHandler`)。こちらからの送信 (`FileUploadHandler`) は otak-kvm 同士なら届くが、ハンドシェイク種別が 69 のままなので、79 (`ClipboardPush`) でしか受信しない MWB には届かない。
+4. **Legacy クリップボードのファイル送信**: MWB は 15100 の都度コネクションで 100MB 超のファイルも転送可能。受信 (相手からの push) は実装済みで、`Downloads\otak-kvm` に保存する (`ReceivedTransferHandler`)。こちらからの送信 (`FileUploadHandler`) は otak-kvm 同士なら届くが、ハンドシェイク種別が 69 のままなので、79 (`ClipboardPush`) でしか受信しない MWB には届かない。PowerToys 0.103 以降の方式の相手には、つなぐ前にエラーで断る。
 5. **MWB との UX 互換**: MWB のホットキー (`Ctrl×4`) 等を既定でサポートするかどうか。Legacy ユーザの移行体験のためには推奨。
 
 ---

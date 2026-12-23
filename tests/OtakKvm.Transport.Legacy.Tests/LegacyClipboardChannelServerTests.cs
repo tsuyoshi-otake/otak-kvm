@@ -312,7 +312,8 @@ public sealed class LegacyClipboardChannelServerTests
         {
             var tcp = new TcpClient { NoDelay = true };
             await tcp.ConnectAsync(endpoint, ct);
-            var streams = await MwbSecureStreams.OpenAsync(tcp.GetStream(), Code, MwbCompat.Garage, ct);
+            var streams = await MwbSecureStreams.OpenAsync(
+                tcp.GetStream(), Code, MwbCompat.Garage, LegacyClipboardHandshake.Channel, ct);
             var outgoing = LegacyClipboardHandshake.Build(SenderContext.SelfId, SenderContext.SelfName, push: true);
             await LegacyClipboardHandshake.ExchangeAsync(streams.EncryptStream, streams.DecryptStream, outgoing, ct);
             return new RawSender(tcp, streams);
