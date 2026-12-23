@@ -870,3 +870,14 @@
 - Seen with a second PC for the first time in this work: the MWB peer that speaks the 0.101-0.102 scheme (`PowerToysSalted`) reconnected both ways within 9 s of the start, so the older scheme still works after #76. Keys, pictures and 0.103 were not tried with it.
 - Tag v0.1.14 on 295d97f; release run 51341228617 not started (billing). Released by hand (rules.md [release]): https://github.com/tsuyoshi-otake/otak-kvm/releases/tag/v0.1.14, asset digest equal to the local MSI, notes equal to the section.
 - Learning: rules.md [ci] (push, wait for the draft run, then `gh pr ready`).
+
+## 2026-12-24 The mouse hook only while it has a use (#81, branch perf/idle-cpu)
+- Request: 「CPU使用率が下がるようにして。特に未接続時。」, SIMD where it fits, no waste.
+- Symptom: the agent used CPU for every mouse event with no peer connected.
+- Root cause: `WH_MOUSE_LL` was always installed. Windows wakes the hook thread synchronously per event, about 90 us each, mostly kernel time, so faster callback code cannot remove it. Each local move also built a `MouseMoveEvent` that was thrown away.
+- Fix: the hook is installed only while a peer is connected or another machine has the input (`InputEngine.AttachPeerPresence`, 3058), decided again every second and on every switch. Local moves build no event. Page polling rests while the window is minimized. The packet checksum uses `Vector128`.
+- Decisions: `HookWatchdog` raises no 3052 while the mouse hook is off, because `GetLastInputInfo` moves with the mouse; it refreshes the keyboard hook at most every 5 min instead. Installing waits for the end of a drag (#37). AVX2 / AVX-512 were not used: a packet is 32 bytes, and no periodic work has a byte or pixel loop.
+- Measured (bench, 8 s of injected moves): no peer 0 callbacks and 0 ms on the hook thread; the always-on hook before had 2,447 callbacks and 219 ms. Local move path 617 ns / 64 B to 357 ns / 0 B. Checksum about 10 ns less per packet, nothing in the total.
+- Verification: build 0 warnings; 8 test projects green after one new test was corrected (it asserted an id that only `Start` sets); each of 5 parts of the fix taken out in a copy made at least one test fail; an independent verifier passed 8 of 8 criteria.
+- Not verified: the installed agent is still the old build, and no second PC took part. The live measurement (agent 0.3-0.7% of one core) was with one peer connected.
+- Learning: the test for "no callback without peers" passed with the fix taken out, because its engine had a no-op `installHooks`; it now installs the real hooks (rules.md [test]).

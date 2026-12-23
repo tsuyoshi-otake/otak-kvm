@@ -236,6 +236,9 @@ something already exists:
   has the input (a window under the cursor; `ShowCursor` cannot, #21)
 - Hotkeys: `OtakKvm.Input/Hotkeys/HotkeyProcessor.cs` (11 hardcoded
   combos; `HotkeysView` is currently read-only reference)
+- Mouse hook only while a peer is connected or has the input (#81, 3058):
+  `InputEngine.AttachPeerPresence` + `UpdateMouseCapture`, asked every second
+  by `Hooks/HookWatchdog.cs`; the keyboard hook always stays
 - Easy Mouse mode (#48): `OtakKvm.Service/EasyMouseSetting.cs` owns it
   (env/cmdline lock > `%ProgramData%\otak-kvm\easy-mouse.json` >
   appsettings/profile; set from the App's General page through

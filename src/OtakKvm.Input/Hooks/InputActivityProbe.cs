@@ -22,6 +22,26 @@ internal static class InputActivityProbe
         return NativeMethods.GetLastInputInfo(ref info) ? info.dwTime : null;
     }
 
+    /// <summary>Whether any mouse button is down now (<c>GetAsyncKeyState</c>).</summary>
+    public static bool AnyMouseButtonDown()
+    {
+        ReadOnlySpan<int> buttons =
+        [
+            NativeMethods.VK_LBUTTON, NativeMethods.VK_RBUTTON, NativeMethods.VK_MBUTTON,
+            NativeMethods.VK_XBUTTON1, NativeMethods.VK_XBUTTON2,
+        ];
+        foreach (var button in buttons)
+        {
+            // The high bit (so a negative value) is "down now".
+            if (NativeMethods.GetAsyncKeyState(button) < 0)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     /// <summary>
     /// <see langword="true"/> when the desktop receiving input is the one
     /// <paramref name="threadId"/> (the hook thread) is on, so its hooks

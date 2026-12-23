@@ -1,3 +1,4 @@
+using System.Windows;
 using System.Windows.Threading;
 
 namespace OtakKvm.App.ViewModels;
@@ -19,22 +20,36 @@ public interface IAutoRefreshable
 /// Shared DispatcherTimer helper used by settings ViewModels to poll
 /// the Service at a steady cadence. Kicks the initial refresh
 /// synchronously on <see cref="Start"/> so the UI never renders a
-/// "(unknown)" placeholder — the first paint already has data.
+/// "(unknown)" placeholder — the first paint already has data. Ticks are
+/// skipped while the app's window is minimized (#81): a page stays loaded
+/// then, but nobody sees it. The next tick after a restore refreshes it.
 /// </summary>
 internal sealed class PollingDriver
 {
     private readonly DispatcherTimer _timer;
     private readonly Func<Task> _tick;
 
-    public PollingDriver(TimeSpan interval, Func<Task> tick)
+    private readonly Func<bool> _isMinimized;
+
+    public PollingDriver(TimeSpan interval, Func<Task> tick, Func<bool>? isMinimized = null)
     {
         _tick = tick;
+        _isMinimized = isMinimized ?? IsAppMinimized;
         _timer = new DispatcherTimer(DispatcherPriority.Background)
         {
             Interval = interval,
         };
-        _timer.Tick += async (_, _) => await SafeTickAsync();
+        _timer.Tick += async (_, _) =>
+        {
+            if (!_isMinimized())
+            {
+                await SafeTickAsync();
+            }
+        };
     }
+
+    private static bool IsAppMinimized() =>
+        Application.Current?.MainWindow is { WindowState: WindowState.Minimized };
 
     public void Start()
     {
