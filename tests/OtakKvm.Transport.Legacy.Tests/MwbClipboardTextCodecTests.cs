@@ -72,7 +72,7 @@ public sealed class MwbClipboardTextCodecTests
     {
         // 40 MiB of zeros compresses to about 40 KiB.
         var bomb = Deflate(new byte[40 * 1024 * 1024]);
-        bomb.Length.ShouldBeLessThan(MwbClipboardTextCodec.MaxInlineCompressedBytes);
+        bomb.Length.ShouldBeLessThan(LegacyClipboardFraming.MaxInlineBytes);
 
         MwbClipboardTextCodec.Decode(bomb, out var failure).ShouldBeNull();
         failure.ShouldBe(MwbClipboardDecodeFailure.TooLarge);

@@ -1,4 +1,5 @@
 using OtakKvm.Core;
+using OtakKvm.TestSupport;
 using OtakKvm.Transport.Native.Codec;
 using OtakKvm.Transport.Native.Quic;
 
@@ -72,6 +73,41 @@ public class NativeEventCodecTests
             decoded.GetType().ShouldBe(expected.GetType());
             decoded.Origin.ShouldBe(expected.Origin);
             decoded.TimestampUnixNs.ShouldBe(expected.TimestampUnixNs);
+        }
+    }
+
+    [Fact]
+    public async Task MachineFocus_RoundTripsItsEntryPoint()
+    {
+        var focus = new MachineFocusEvent
+        {
+            Origin = new MachineId(1u), Target = new MachineId(2u), TimestampUnixNs = 3, EntryX = 65535, EntryY = 12000,
+        };
+
+        using var ms = new MemoryStream(NativeEventCodec.Encode(focus));
+
+        (await NativeEventCodec.DecodeAsync(ms)).ShouldBe(focus);
+    }
+
+    // The decoder lists the types by hand; one left out is skipped by the
+    // receiver, so the feature silently does nothing between two machines.
+    [Fact]
+    public async Task EveryEventType_IsKnownToTheDecoder()
+    {
+        var types = typeof(InputEvent).Assembly.GetTypes()
+            .Where(t => t.IsSubclassOf(typeof(InputEvent)) && !t.IsAbstract)
+            .ToArray();
+        types.ShouldContain(typeof(MachineFocusEvent));
+
+        foreach (var type in types)
+        {
+            // Without its required members a known type is malformed JSON.
+            var payload = System.Text.Encoding.UTF8.GetBytes($$$"""{"type":"{{{type.Name}}}","body":{}}""");
+            using var ms = new MemoryStream([.. BitConverter.GetBytes((uint)payload.Length), .. payload]);
+
+            var failure = await Record.ExceptionAsync(async () => await NativeEventCodec.DecodeAsync(ms));
+
+            failure.ShouldNotBeOfType<NotSupportedException>($"{type.Name} has no case in DeserializeBody");
         }
     }
 
@@ -293,5 +329,22 @@ public class NativeEventCodecTests
     {
         var payload = System.Text.Encoding.UTF8.GetBytes(json);
         return [.. LengthPrefix((uint)payload.Length), .. payload];
+    }
+
+    // A frame over the limit ends the receiver's session, so the largest
+    // image has to fit whatever its bytes are.
+    [Fact]
+    public async Task LargestClipboardImage_FitsOneFrame_WhateverItsBytes()
+    {
+        var png = PngSample.AllPlusInBase64(ClipboardPng.MaxBytes);
+        Convert.ToBase64String(png).Count(c => c == '+').ShouldBeGreaterThan(ClipboardPng.MaxBytes);
+
+        var frame = NativeEventCodec.Encode(PngSample.Event(new MachineId(1), png));
+
+        (frame.Length - 4).ShouldBeLessThanOrEqualTo(NativeEventCodec.MaxFrameBytes);
+        using var stream = new MemoryStream(frame);
+        var image = (await NativeEventCodec.DecodeAsync(stream)).ShouldBeOfType<ClipboardImageEvent>();
+        image.MimeType.ShouldBe(ClipboardPng.MimeType);
+        image.Data.Span.SequenceEqual(png).ShouldBeTrue();
     }
 }

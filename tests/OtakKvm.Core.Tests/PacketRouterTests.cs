@@ -316,6 +316,51 @@ public class PacketRouterTests
         b.Sent.Count.ShouldBe(1);
     }
 
+    private static ClipboardTextEvent Copied(MachineId origin, string text) => new()
+    {
+        Origin = origin,
+        Target = MachineId.None,
+        TimestampUnixNs = 7,
+        Text = text,
+    };
+
+    // The user copied it on this machine, then copied the same thing again on
+    // the only other one: nothing can have gone around.
+    [Fact]
+    public async Task CopiedTextComingBack_IsDelivered_WhileOnlyOnePeerIsConnected()
+    {
+        var delivered = new List<InputEvent>();
+        using var router = new PacketRouter { SelfId = new MachineId(1), DeliverLocal = (_, evt) => delivered.Add(evt) };
+        var a = new FakePeer(new MachineId(2));
+        router.AddPeer(a);
+        await router.DispatchLocalAsync(Copied(router.SelfId, "same"), CancellationToken.None);
+
+        await router.DispatchRemoteAsync(a, Copied(a.Id, "same"), CancellationToken.None);
+
+        delivered.Count.ShouldBe(1);
+    }
+
+    [Fact]
+    public async Task CopiedTextThatWentAround_IsNeitherDeliveredNorForwarded()
+    {
+        var delivered = new List<InputEvent>();
+        using var router = new PacketRouter { SelfId = new MachineId(1), DeliverLocal = (_, evt) => delivered.Add(evt) };
+        var a = new FakePeer(new MachineId(2));
+        var b = new FakePeer(new MachineId(3));
+        router.AddPeer(a);
+        router.AddPeer(b);
+        await router.DispatchRemoteAsync(a, Copied(a.Id, "same"), CancellationToken.None);
+
+        await router.DispatchRemoteAsync(b, Copied(b.Id, "same"), CancellationToken.None);
+        await router.DispatchLocalAsync(Copied(router.SelfId, "mine"), CancellationToken.None);
+        await router.DispatchRemoteAsync(b, Copied(b.Id, "mine"), CancellationToken.None);
+
+        delivered.Count.ShouldBe(1);
+        a.Sent.Count.ShouldBe(1);
+        b.Sent.Count.ShouldBe(2);
+        router.GetCounters().EchoDropped.ShouldBe(2);
+    }
+
     private sealed class FakePeer : IPeer
     {
         private readonly Channel<InputEvent> _in = Channel.CreateUnbounded<InputEvent>();

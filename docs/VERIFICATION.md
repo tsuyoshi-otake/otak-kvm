@@ -43,7 +43,7 @@
 | C_RT_1 | L | 自マシン宛 / ブロードキャストのリモートイベントは、ローカルへちょうど 1 回配送される | `PacketRouter.DispatchRemoteAsync` 末尾の `DeliverLocal` | `DispatchRemote_AddressedToSelf_IsDeliveredLocallyAndNotForwarded`, `DispatchRemote_Broadcast_IsDeliveredLocallyAndForwarded` |
 | C_RT_2 | S | 他ピア宛のイベントはローカルへ配送しない | 同上（宛先分岐） | `DispatchRemote_ForAnotherPeer_IsNotDeliveredLocally` |
 | C_RT_3 | S | ローカル配送が例外を投げても転送は止まらず、例外は外へ漏れない | 同上（try/catch） | `DispatchRemote_ThrowingLocalSink_StillForwardsAndDoesNotThrow` |
-| C_RT_4 | S | `MachineFocusEvent` は入口座標への絶対移動として注入される。他の入力はそのまま | `RemoteInputDelivery.Deliver` | `RemoteInputDeliveryTests.*` |
+| C_RT_4 | S | `MachineFocusEvent` は入口座標への絶対移動として注入される。他の入力はそのまま | `RemoteInputDelivery.Deliver`、受信は `NativeEventCodec` | `RemoteInputDeliveryTests.*`, `NativeEventCodecTests.EveryEventType_IsKnownToTheDecoder` |
 | C_MAT_1 | S | 自マシンと None は配置しない。自マシンが無ければ (0,0) に置く | `MatrixStore.EnsurePeer` 規則 1–2 | `SelfAndNone_AreIgnored`, `FirstPeer_AnchorsSelfAndTakesFirstEmptySlot` |
 | C_MAT_2 | S | 既に配置済みの ID は動かさない（ユーザー配置を尊重） | 規則 3 | `AlreadyPlacedPeer_IsLeftWhereTheUserPutIt` |
 | C_MAT_3 | L | 新しい ID で再接続した同名ピアは、元のスロットをそのまま引き継ぐ | 規則 4 | `ReconnectWithNewId_ReplacesSameNamedSlotInPlace` |

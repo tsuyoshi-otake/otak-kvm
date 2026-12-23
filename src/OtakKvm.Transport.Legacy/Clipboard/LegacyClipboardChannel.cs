@@ -20,12 +20,28 @@ public sealed record LegacyClipboardTransfer(
     MachineId PeerId,
     string PeerName);
 
+/// <summary>What a pull brought.</summary>
+/// <param name="Header">What the peer offered.</param>
+/// <param name="Payload">Null when that was not an image, or too large, and was not read.</param>
+public sealed record LegacyImagePull(LegacyClipboardHeader Header, byte[]? Payload);
+
 /// <summary>
 /// Client side of the MWB port-15100 clipboard subconnection: dial, prime,
-/// shake hand, write header, stream payload.
+/// shake hand, and then either write a header and payload
+/// (<see cref="SendAsync"/>) or read them (<see cref="PullImageAsync"/>).
 /// </summary>
+/// <remarks>
+/// Cancelling closes the connection, whatever step it is at, and ends the
+/// call with <see cref="OperationCanceledException"/>.
+/// </remarks>
 public sealed class LegacyClipboardChannelClient
 {
+    /// <summary>
+    /// Most an image pull reads: MWB sends the buffer it encoded the PNG
+    /// into, which can be twice the size of the PNG.
+    /// </summary>
+    private const int MaxPulledBytes = 2 * ClipboardPng.MaxBytes;
+
     private readonly LegacyPeerLite _context;
     private readonly ILogger _logger;
 
@@ -52,31 +68,91 @@ public sealed class LegacyClipboardChannelClient
                 nameof(payload));
         }
 
+        await ConnectAsync(endpoint, SendOverAsync, ct).ConfigureAwait(false);
+
+        async Task<bool> SendOverAsync(TcpClient tcp)
+        {
+            // Disposal flushes the final zero-padded block, so the payload is
+            // only complete on the wire once this scope ends without error.
+            await using var streams = await OpenAsync(tcp, ct).ConfigureAwait(false);
+            await ShakeHandsAsync(streams, push, ct).ConfigureAwait(false);
+
+            var enc = streams.EncryptStream;
+            await enc.WriteAsync(header.ToBytes(), ct).ConfigureAwait(false);
+            if (!payload.IsEmpty)
+            {
+                await enc.WriteAsync(payload, ct).ConfigureAwait(false);
+            }
+
+            await enc.FlushAsync(ct).ConfigureAwait(false);
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// Dial <paramref name="endpoint"/> and ask for what the peer has on its
+    /// clipboard. Only an image is read; for anything else, and for an image
+    /// that is too large, the connection is closed after the header.
+    /// </summary>
+    public Task<LegacyImagePull> PullImageAsync(IPEndPoint endpoint, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(endpoint);
+        return ConnectAsync(endpoint, PullOverAsync, ct);
+
+        async Task<LegacyImagePull> PullOverAsync(TcpClient tcp)
+        {
+            var streams = await OpenAsync(tcp, ct).ConfigureAwait(false);
+            try
+            {
+                await ShakeHandsAsync(streams, push: false, ct).ConfigureAwait(false);
+                var header = await LegacyClipboardChannelServer.ReadHeaderAsync(streams.DecryptStream, ct).ConfigureAwait(false);
+                if (header.Kind != LegacyClipboardKind.Image || header.DataSize is < 0 or > MaxPulledBytes)
+                {
+                    return new LegacyImagePull(header, null);
+                }
+
+                var payload = new byte[header.DataSize];
+                await streams.DecryptStream.ReadExactlyAsync(payload, ct).ConfigureAwait(false);
+                return new LegacyImagePull(header, payload);
+            }
+            finally
+            {
+                // The peer closes once it has sent everything, so our final
+                // block often finds nobody there.
+                await LegacyClipboardChannelServer.DisposeQuietlyAsync(streams).ConfigureAwait(false);
+            }
+        }
+    }
+
+    private static async Task<T> ConnectAsync<T>(IPEndPoint endpoint, Func<TcpClient, Task<T>> transfer, CancellationToken ct)
+    {
         using var tcp = new TcpClient();
         tcp.NoDelay = true;
-        await tcp.ConnectAsync(endpoint, ct).ConfigureAwait(false);
 
-        // Disposal flushes the final zero-padded block, so the payload is
-        // only complete on the wire once this scope ends without error.
-        await using var streams = await MwbSecureStreams.OpenAsync(
-            tcp.GetStream(), _context.SecurityCode, _context.Compat, ct).ConfigureAwait(false);
-        var enc = streams.EncryptStream;
+        // Disposing the streams writes to the socket without a token.
+        await using var abort = ct.Register(tcp.Close).ConfigureAwait(false);
+        try
+        {
+            await tcp.ConnectAsync(endpoint, ct).ConfigureAwait(false);
+            return await transfer(tcp).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ct.IsCancellationRequested && ex is not OperationCanceledException)
+        {
+            throw new OperationCanceledException("The clipboard transfer was cancelled.", ex, ct);
+        }
+    }
 
+    private Task<MwbSecureStreams> OpenAsync(TcpClient tcp, CancellationToken ct) =>
+        MwbSecureStreams.OpenAsync(tcp.GetStream(), _context.SecurityCode, _context.Compat, ct);
+
+    private async Task ShakeHandsAsync(MwbSecureStreams streams, bool push, CancellationToken ct)
+    {
         var outgoing = LegacyClipboardHandshake.Build(_context.SelfId, _context.SelfName, push);
-        var peer = await LegacyClipboardHandshake.ExchangeAsync(enc, streams.DecryptStream, outgoing, ct)
+        var peer = await LegacyClipboardHandshake.ExchangeAsync(streams.EncryptStream, streams.DecryptStream, outgoing, ct)
             .ConfigureAwait(false);
         _logger.LogDebug(
             "Clipboard channel handshook with {Peer} (src=0x{Src:X8})",
             peer.ReadMachineName(), peer.Src);
-
-        var headerBytes = header.ToBytes();
-        await enc.WriteAsync(headerBytes, ct).ConfigureAwait(false);
-        if (!payload.IsEmpty)
-        {
-            await enc.WriteAsync(payload, ct).ConfigureAwait(false);
-        }
-
-        await enc.FlushAsync(ct).ConfigureAwait(false);
     }
 }
 
@@ -322,10 +398,7 @@ public sealed class LegacyClipboardChannelServer : IAsyncDisposable
                 .ConfigureAwait(false);
             admission?.Succeed();
 
-            var headerBuf = new byte[LegacyClipboardHeader.WireSize];
-            await ReadExactlyAsync(dec, headerBuf, deadline.Token).ConfigureAwait(false);
-            var header = LegacyClipboardHeader.TryParse(headerBuf)
-                ?? throw new InvalidDataException("Malformed clipboard header.");
+            var header = await ReadHeaderAsync(dec, deadline.Token).ConfigureAwait(false);
             if (!header.HasAcceptableSize)
             {
                 await DisposeQuietlyAsync(streams).ConfigureAwait(false);
@@ -431,9 +504,17 @@ public sealed class LegacyClipboardChannelServer : IAsyncDisposable
     private static long ElapsedMs(long startedAt) =>
         (long)Stopwatch.GetElapsedTime(startedAt).TotalMilliseconds;
 
-    // Failure paths only: the final-block flush on a socket the peer closed
-    // adds nothing.
-    private static async Task DisposeQuietlyAsync(MwbSecureStreams streams)
+    internal static async Task<LegacyClipboardHeader> ReadHeaderAsync(Stream stream, CancellationToken ct)
+    {
+        var raw = new byte[LegacyClipboardHeader.WireSize];
+        await stream.ReadExactlyAsync(raw, ct).ConfigureAwait(false);
+        return LegacyClipboardHeader.TryParse(raw)
+            ?? throw new InvalidDataException("Malformed clipboard header.");
+    }
+
+    // For when nothing of ours is left to deliver: the final-block flush on
+    // a socket the peer closed adds nothing.
+    internal static async Task DisposeQuietlyAsync(MwbSecureStreams streams)
     {
         try
         {
@@ -441,23 +522,6 @@ public sealed class LegacyClipboardChannelServer : IAsyncDisposable
         }
         catch (Exception ex) when (ex is IOException or ObjectDisposedException or System.Security.Cryptography.CryptographicException)
         {
-        }
-    }
-
-    private static async Task ReadExactlyAsync(Stream stream, byte[] destination, CancellationToken ct)
-    {
-        var total = 0;
-        while (total < destination.Length)
-        {
-            var n = await stream.ReadAsync(
-                destination.AsMemory(total, destination.Length - total), ct).ConfigureAwait(false);
-            if (n == 0)
-            {
-                throw new EndOfStreamException(
-                    $"Peer closed with {total}/{destination.Length} bytes delivered.");
-            }
-
-            total += n;
         }
     }
 }

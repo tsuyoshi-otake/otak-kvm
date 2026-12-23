@@ -124,10 +124,13 @@ public sealed class MatrixStore
 
     /// <summary>
     /// Replace the layout with a user edit from the App. Names are kept for
-    /// the machines that remain in the stored layout.
+    /// the machines that remain in the stored layout; a machine put back after
+    /// it was removed has none here, so it takes the one the edit shows
+    /// (without a name its slot counts as a ghost once it is offline).
     /// </summary>
     /// <param name="layout">The edited layout.</param>
     /// <param name="baseRevision">The revision the edit started from.</param>
+    /// <param name="editNames">Names in the edit, used only for machines this store has no name for.</param>
     /// <returns>
     /// <list type="bullet">
     /// <item><description><see cref="MatrixSaveOutcome.Saved"/>: the base is
@@ -145,7 +148,8 @@ public sealed class MatrixStore
     /// user can simply save again.</description></item>
     /// </list>
     /// </returns>
-    public MatrixSave Save(MachineMatrix layout, long baseRevision)
+    public MatrixSave Save(
+        MachineMatrix layout, long baseRevision, IEnumerable<KeyValuePair<MachineId, string>>? editNames = null)
     {
         ArgumentNullException.ThrowIfNull(layout);
         lock (_gate)
@@ -165,7 +169,8 @@ public sealed class MatrixStore
             }
 
             var present = stored.Slots.Values.ToHashSet();
-            var names = _names.Where(kvp => present.Contains(kvp.Key)).ToImmutableDictionary();
+            var names = (editNames ?? []).Where(kvp => present.Contains(kvp.Key)).ToImmutableDictionary()
+                .SetItems(_names.Where(kvp => present.Contains(kvp.Key)));
             var seen = SeenFor(stored, _seen, _time.GetUtcNow());
             if (!_file.TryWrite(stored, names, seen))
             {

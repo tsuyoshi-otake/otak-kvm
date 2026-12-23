@@ -23,4 +23,8 @@
     <Using Include="Shouldly" />
   </ItemGroup>
 
+  <ItemGroup>
+    <Compile Include="..\Shared\PngSample.cs" Link="PngSample.cs" />
+  </ItemGroup>
+
 </Project>

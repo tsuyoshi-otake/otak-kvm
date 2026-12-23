@@ -105,6 +105,116 @@ public class LegacyEventConverterTests
         back.State.ShouldBe(state);
     }
 
+    // MWB carries the X button number in WheelDelta (InputHook.cs) and hands
+    // it to SendInput as mouseData; with 0 no button is pressed at all.
+    [Theory]
+    [InlineData(MouseButton.XButton1, ButtonState.Down, 0x020B, 1)]
+    [InlineData(MouseButton.XButton1, ButtonState.Up, 0x020C, 1)]
+    [InlineData(MouseButton.XButton2, ButtonState.Down, 0x020B, 2)]
+    [InlineData(MouseButton.XButton2, ButtonState.Up, 0x020C, 2)]
+    public void XButton_CarriesItsNumberInWheelDelta(MouseButton button, ButtonState state, int message, int number)
+    {
+        var source = new MouseButtonEvent
+        {
+            Origin = Origin, Target = Target, TimestampUnixNs = Ts, Button = button, State = state,
+        };
+
+        var packet = LegacyEventConverter.FromInputEvent(source, "HOST", 1)!.Value;
+        packet.Md.DwFlags.ShouldBe(message);
+        packet.Md.WheelDelta.ShouldBe(number);
+
+        var back = LegacyEventConverter.ToInputEvent(packet, Ts).ShouldBeOfType<MouseButtonEvent>();
+        back.Button.ShouldBe(button);
+        back.State.ShouldBe(state);
+    }
+
+    // otak-kvm up to 0.1.13 sent the X buttons without a number.
+    [Fact]
+    public void XButton_WithoutANumber_IsTheFirstOne()
+    {
+        var packet = new LegacyDATA
+        {
+            Type = LegacyPackageType.Mouse, Src = 1, Des = 2, Md = new MouseData { DwFlags = 0x020B },
+        };
+
+        LegacyEventConverter.ToInputEvent(packet, Ts)
+            .ShouldBeOfType<MouseButtonEvent>().Button.ShouldBe(MouseButton.XButton1);
+    }
+
+    [Theory]
+    [InlineData(MouseButton.Left)]
+    [InlineData(MouseButton.Right)]
+    [InlineData(MouseButton.Middle)]
+    public void OtherButtons_LeaveWheelDeltaAtZero(MouseButton button)
+    {
+        var source = new MouseButtonEvent
+        {
+            Origin = Origin, Target = Target, TimestampUnixNs = Ts, Button = button, State = ButtonState.Down,
+        };
+
+        LegacyEventConverter.FromInputEvent(source, "HOST", 1)!.Value.Md.WheelDelta.ShouldBe(0);
+    }
+
+    // MWB "Move mouse relatively": each axis is moved 100000 away from 0
+    // (Event.MOVE_MOUSE_RELATIVE), so it cannot be read as a position.
+    [Theory]
+    [InlineData(5, -3, 100005, -100003)]
+    [InlineData(-1, 0, -100001, 100000)]
+    [InlineData(0, 7, 100000, 100007)]
+    public void RelativeMove_UsesMwbsOffset_AndRoundTrips(int dx, int dy, int wireX, int wireY)
+    {
+        var source = new MouseMoveEvent
+        {
+            Origin = Origin, Target = Target, TimestampUnixNs = Ts,
+            DeltaX = dx, DeltaY = dy, Absolute = false, VirtualX = 0, VirtualY = 0,
+        };
+
+        var packet = LegacyEventConverter.FromInputEvent(source, "HOST", 1)!.Value;
+        packet.Type.ShouldBe(LegacyPackageType.Mouse);
+        packet.Md.X.ShouldBe(wireX);
+        packet.Md.Y.ShouldBe(wireY);
+
+        var back = LegacyEventConverter.ToInputEvent(packet, Ts).ShouldBeOfType<MouseMoveEvent>();
+        back.Absolute.ShouldBeFalse();
+        back.DeltaX.ShouldBe(dx);
+        back.DeltaY.ShouldBe(dy);
+    }
+
+    // MWB reads a move as relative only when both axes carry the offset.
+    [Theory]
+    [InlineData(65535, 65535)]
+    [InlineData(100000, 65535)]
+    [InlineData(0, 0)]
+    public void MoveWithoutTheOffsetOnBothAxes_IsAPosition(int x, int y)
+    {
+        var packet = new LegacyDATA
+        {
+            Type = LegacyPackageType.Mouse, Src = 1, Des = 2, Md = new MouseData { DwFlags = 0x0200, X = x, Y = y },
+        };
+
+        var move = LegacyEventConverter.ToInputEvent(packet, Ts).ShouldBeOfType<MouseMoveEvent>();
+        move.Absolute.ShouldBeTrue();
+        move.VirtualX.ShouldBe(x);
+        move.VirtualY.ShouldBe(y);
+    }
+
+    // ScreenSaverGuard nudges with a move that goes nowhere. As a Mouse
+    // packet it put the cursor of every MWB PC at the top-left corner, and
+    // MWB takes any Mouse packet as "I am controlled now".
+    [Fact]
+    public void MoveThatGoesNowhere_IsAwake_NotAMousePacket()
+    {
+        var nudge = new MouseMoveEvent
+        {
+            Origin = Origin, Target = MachineId.None, TimestampUnixNs = Ts,
+            DeltaX = 0, DeltaY = 0, Absolute = false, VirtualX = 0, VirtualY = 0,
+        };
+
+        var packet = LegacyEventConverter.FromInputEvent(nudge, "MY-HOST", 1)!.Value;
+        packet.Type.ShouldBe(LegacyPackageType.Awake);
+        packet.ReadMachineName().ShouldBe("MY-HOST");
+    }
+
     [Fact]
     public void MouseWheel_VerticalRoundTrips()
     {

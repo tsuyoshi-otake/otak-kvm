@@ -58,11 +58,6 @@ public delegate bool PipeClientAuthorizer(NamedPipeServerStream pipe, out uint c
 /// </remarks>
 public sealed class NdjsonRpcServer : IAsyncDisposable
 {
-    private static readonly JsonSerializerOptions Options = new(JsonSerializerDefaults.Web)
-    {
-        DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull,
-    };
-
     private readonly string _pipeName;
     private readonly ILogger _logger;
     private readonly NdjsonRpcServerOptions _options;
@@ -251,7 +246,7 @@ public sealed class NdjsonRpcServer : IAsyncDisposable
                     RpcRequest? req;
                     try
                     {
-                        req = JsonSerializer.Deserialize<RpcRequest>(line, Options);
+                        req = JsonSerializer.Deserialize<RpcRequest>(line, RpcJson.Options);
                     }
                     catch (JsonException)
                     {
@@ -280,7 +275,7 @@ public sealed class NdjsonRpcServer : IAsyncDisposable
                         var resultObject = await handler(req.Params, context, ct).ConfigureAwait(false);
                         var resultJson = resultObject is null
                             ? (JsonElement?)null
-                            : JsonSerializer.SerializeToElement(resultObject, Options);
+                            : JsonSerializer.SerializeToElement(resultObject, RpcJson.Options);
                         await WriteAsync(session, new RpcResponse("2.0", req.Id, resultJson, null), ct)
                             .ConfigureAwait(false);
                     }
@@ -341,9 +336,9 @@ public sealed class NdjsonRpcServer : IAsyncDisposable
 
         var paramsElement = parameters is null
             ? (JsonElement?)null
-            : JsonSerializer.SerializeToElement(parameters, Options);
+            : JsonSerializer.SerializeToElement(parameters, RpcJson.Options);
         var note = new RpcRequest("2.0", null, method, paramsElement);
-        var json = JsonSerializer.Serialize(note, Options);
+        var json = JsonSerializer.Serialize(note, RpcJson.Options);
 
         await Task.WhenAll(_clients.Keys.Select(session => NotifyOneAsync(session, method, json, ct)))
             .ConfigureAwait(false);
@@ -396,7 +391,7 @@ public sealed class NdjsonRpcServer : IAsyncDisposable
 
     private static async ValueTask WriteAsync(ClientSession session, RpcResponse resp, CancellationToken ct)
     {
-        var json = JsonSerializer.Serialize(resp, Options);
+        var json = JsonSerializer.Serialize(resp, RpcJson.Options);
         await session.Lock.WaitAsync(ct).ConfigureAwait(false);
         try
         {

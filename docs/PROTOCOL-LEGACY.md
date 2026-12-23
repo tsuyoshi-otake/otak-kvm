@@ -394,7 +394,7 @@ Default `TcpPort = 15100`, so:
 | Port  | Role            | Connection lifetime |
 |-------|-----------------|---------------------|
 | 15101 | Control & input | **Persistent** per peer pair. All encrypted steady-state packets (`Mouse`, `Keyboard`, `Heartbeat`, `Hello`, `Handshake`, `Clipboard` signaling) flow here. |
-| 15100 | Clipboard bulk  | **Ad hoc**. Opened by the receiver side after a `ClipboardAsk`, used to transfer the actual clipboard payload, then closed. Each transfer uses its own TCP connection. |
+| 15100 | Clipboard bulk  | **Ad hoc**. Opened per transfer, then closed. The side that wants the content connects and pulls (handshake type `Clipboard`, 69), or the side that has it connects and pushes (`ClipboardPush`, 79). See §12. |
 
 > MWB lets the user change `TcpPort` via settings (PowerToys default 15100,
 > `MouseWithoutBordersProperties.TCPPort`). otak-kvm configures the two
@@ -589,35 +589,54 @@ standby of the first and drops the second copy of each event (DESIGN.md
 
 `Core/Clipboard.cs`, `Class/SocketStuff.cs:1633-1720`.
 
-Clipboard metadata flows on the **15101 control stream** (`Clipboard`,
-`ClipboardAsk`, `ClipboardPush`, `ClipboardDataEnd`, etc.). The actual
-bulk data (text / image / files) uses a **separate ad-hoc TCP connection
-to port 15100**.
+Up to 1 MiB, MWB sends clipboard content inline on the **15101 control
+stream** (`ClipboardText`, `ClipboardImage`, `ClipboardDataEnd`). Above
+that, and for files, it announces on 15101 (`Clipboard`) and the content
+moves over a **separate ad-hoc TCP connection to port 15100**.
 
 ### Flow
 
 1. Local clipboard changes on host A.
-2. A sends `PackageType.Clipboard` (type 69, big packet) on 15101 to B,
-   containing a `PostAction` hint (Other / Desktop / Mspaint) and
-   optionally size info in the payload.
-3. B wants the data → sends `PackageType.ClipboardAsk` (type 78) back on
-   15101.
-4. A opens a **new TCP connection to B on port 15100**.
-5. Both sides run `Clipboard.ShakeHand`, which is a brief encrypted
-   handshake over this new connection (different from the 15101 handshake
-   because it needs to convey the clipboard intent — push/ask direction,
-   `PostAction`, expected size, etc.).
-6. A streams the raw clipboard bytes. For text/small data this is a few
-   `ClipboardText (124)` / `ClipboardImage (125)` big packets terminated
-   by `ClipboardDataEnd (76)`. For large binary (files) the stream format
-   is documented in `Core/Clipboard.cs` — to be mapped to spec in M3.
-7. A closes the 15100 connection. The 15101 connection stays up throughout.
+2. If the content fits inline (compressed text, or an image PNG, at most
+   1 MiB), A streams it on the existing 15101 connection as a sequence of
+   `ClipboardText (124)` or `ClipboardImage (125)` big packets (48 payload
+   bytes each) terminated by `ClipboardDataEnd (76)`. No subconnection is
+   used; the flow ends here.
+3. Otherwise (bigger content, or any file), A sends `PackageType.Clipboard`
+   (type 69, big packet) on 15101 to announce it, with a `PostAction` hint
+   (Other / Desktop / Mspaint).
+4. B opens a **new TCP connection to A on port 15100** and shakes hands
+   with handshake type `Clipboard` (69) — a pull.
+5. A's 15100 listener replies with its own handshake, then writes a
+   1024-byte `{size}*{label}` header (label `image`, `text`, or a full file
+   path) followed by the raw bytes. MWB writes the whole `MemoryStream`
+   buffer it encoded the content into, so a PNG can be followed by zero
+   bytes.
+6. When B has no connection to A that B dialled itself, it does not expect
+   to reach A: instead of step 4 it sends `ClipboardAsk` (78) on 15101, and
+   A connects to B's 15100 with handshake type `ClipboardPush` (79) and
+   sends the same header and bytes (`Receiver.cs` ~314). A listener takes
+   content only on a handshake of type 79; on 69 it sends its own clipboard.
+7. The 15100 connection closes once the payload is delivered. The 15101
+   connection stays up throughout.
 
 ### otak-kvm decision
 
-For v1 (`M3`) we implement **text-only** clipboard interop. Images and
-files are left as TODO. The subconnection lifecycle itself must still be
-wired up because the control packets arrive regardless of payload type.
+otak-kvm implements the inline path for both text and images (at most
+`LegacyClipboardFraming.MaxInlineBytes`, 1 MiB) and, for images only, the
+subconnection path above that size:
+
+- Outbound: an image over 1 MiB is pushed straight to the peer's 15100
+  (`LegacyImageChannel.Push`, handshake type 79). otak-kvm never sends a
+  `Clipboard` (69) announcement for its own content.
+- Inbound: an image a peer announces (`Clipboard`, 69) is pulled from its
+  15100 (`LegacyClipboardPulls`, handshake type 69); our own 15100 listener
+  also accepts a peer's unsolicited push.
+- Not implemented: text or files over the pull path (an announced transfer
+  that is not an image is read only as far as its header, then dropped as
+  `Unsupported`), sending our own announcement, and answering
+  `ClipboardAsk` (78) — the packet type is recognized but otak-kvm neither
+  sends nor reacts to it.
 
 ---
 
@@ -647,14 +666,16 @@ Reference for `LegacyEventConverter.cs` in M2-e.
 
 | `PackageType`            | `InputEvent`                        | Conversion notes |
 |--------------------------|-------------------------------------|------------------|
-| `Mouse (123)`            | `MouseMoveEvent` / `MouseButtonEvent` / `MouseWheelEvent` | Dispatch based on `Md.dwFlags`: if `WM_MOUSEMOVE` bit set → move with virtual coords `(Md.X, Md.Y)`; if button mask → button event; `WM_MOUSEWHEEL` → wheel with `Md.WheelDelta`. |
-| `Keyboard (122)`         | `KeyEvent`                          | `VirtualKey = Kd.wVk`, `ScanCode = MapVirtualKey(wVk)`, `State = (Kd.dwFlags & LLKHF_UP) ? Up : Down`, `Extended = (Kd.dwFlags & LLKHF_EXTENDED) != 0`. |
+| `Mouse (123)`            | `MouseMoveEvent` / `MouseButtonEvent` / `MouseWheelEvent` | Dispatch based on `Md.dwFlags`: `WM_MOUSEMOVE` → move with virtual coords `(Md.X, Md.Y)`, or a relative move when both are 100000 or more away from 0 (MWB "Move mouse relatively": each delta is moved 100000 away from 0, `Event.MOVE_MOUSE_RELATIVE`); button message → button event, where `WM_XBUTTONDOWN` / `WM_XBUTTONUP` carry the button number (1 or 2) in `Md.WheelDelta` (0, from otak-kvm up to 0.1.13, is read as 1); `WM_MOUSEWHEEL` → wheel with `Md.WheelDelta`. Sending: a relative move of (0, 0), the keep-awake nudge, goes out as `Awake`, because MWB takes any `Mouse` packet as being controlled. |
+| `Keyboard (122)`         | `KeyEvent`                          | `VirtualKey = Kd.wVk`, `ScanCode = 0` (MWB sends none; `InputInjector` then injects by virtual key, as MWB does), `State = (Kd.dwFlags & LLKHF_UP) ? Up : Down`, `Extended = (Kd.dwFlags & LLKHF_EXTENDED) != 0`. |
 | `Hello (3)`              | `PeerHelloEvent`                    | `DisplayName = DATA.MachineName` (trimmed), `Version = "mwb-legacy"`. |
 | `Heartbeat (20)`, `Heartbeat_ex (51..53)` | `PeerHeartbeatEvent`    | All four heartbeat variants normalize to the same event. |
 | `ByeBye (4)`             | `PeerGoodbyeEvent`                  | `Reason = null`. |
-| `Clipboard (69)` / `ClipboardAsk (78)` / `ClipboardPush (79)` / `ClipboardText (124)` / `ClipboardImage (125)` / `ClipboardDataEnd (76)` | (M3: `ClipboardTextEvent` / `ClipboardImageEvent`) | v1: **drop**. v2 (M3): reassemble multi-packet clipboard transfer, emit one event per complete payload. |
+| `ClipboardText (124)` / `ClipboardImage (125)` / `ClipboardDataEnd (76)` | `ClipboardTextEvent` / `ClipboardImageEvent` | Reassembled by `LegacyClipboardReassembler`: chunks accumulate per connection and the terminator emits one event (`ClipboardImage` payload decoded as a PNG). |
+| `Clipboard (69)`         | (none directly)                     | Read only to trigger a pull of the announced image (`PullAnnounced` → `LegacyImageChannel.PullAsync`); otherwise not converted. |
+| `ClipboardAsk (78)` / `ClipboardPush (79)` | —                     | Recognized, not emitted as `InputEvent`. `ClipboardPush` only marks the handshake of the 15100 subconnection (see §12); otak-kvm never sends or answers `ClipboardAsk`. |
 | `Matrix (128)` + flags   | `MatrixUpdateEvent`                 | v1: **drop** (otak-kvm carries its own matrix in UI). v2: parse `Machine1..4` as the matrix slots and emit. |
-| `NextMachine (121)`, `MachineSwitched (77)`, `HideMouse (50)`, `Awake (21)` | —     | Drop for MVP. Optionally pass through as diagnostic logs. |
+| `NextMachine (121)`, `MachineSwitched (77)`, `HideMouse (50)`, `Awake (21)` | —     | Received: dropped (`Awake` still counts as a sign of life). `Awake` is sent for a keep-awake nudge, see `Mouse`. |
 | `Handshake (126)` / `HandshakeAck (127)` | —                          | Consumed by `LegacyHandshake`, never emitted as `InputEvent`. |
 | `Hi (2)`                 | —                                   | Drop. MWB uses it rarely. |
 | `Invalid (0xFF)` / `Error (0xFE)` | —                           | Signals to the framer; never emitted as `InputEvent`. |
@@ -724,6 +745,13 @@ the UI must explicitly enable Legacy per peer; it is not the default.
   or only for display? If required, we must synthesize a minimal matrix.
 - **Q4**: How does `ClipboardAsk` resolve which host:port to connect back
   on? Is the source IP taken from the control socket, or is there a
-  field in the packet? (Needs `Core/Clipboard.cs` read in M3.)
+  field in the packet? Answered for otak-kvm's own push/pull path, which
+  never uses `ClipboardAsk`: `LegacyPeer.TryFindClipboardPort` takes the
+  peer's address from the already-connected 15101 socket and assumes its
+  clipboard listener is one port below its control port (the pair MWB
+  uses). MWB does the same for its pull and its `ClipboardAsk` answer
+  (`ConnectToRemoteClipboardSocket`): the address of the control connection
+  to that machine name, or the name itself when it has none, and its own
+  `TcpPort`.
 
 These are testable against a real MWB 2.2.1 instance during M2-g.

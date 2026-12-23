@@ -4,6 +4,7 @@ using System.Security;
 using Microsoft.Extensions.Logging;
 using OtakKvm.Core;
 using OtakKvm.Service;
+using OtakKvm.TestSupport;
 using OtakKvm.Transport.Legacy.Clipboard;
 
 namespace OtakKvm.Service.Tests;
@@ -20,6 +21,8 @@ public sealed class ReceivedTransferHandlerTests : IDisposable
 
     private readonly string _dir = Path.Combine(Path.GetTempPath(), "otak-kvm-received-" + Guid.NewGuid().ToString("N"));
     private readonly DiagnosticLogCapture<ReceivedTransferHandler> _log = new();
+    private readonly List<ClipboardImageEvent> _images = [];
+    private bool _peerIsConnected = true;
 
     public void Dispose()
     {
@@ -78,7 +81,7 @@ public sealed class ReceivedTransferHandlerTests : IDisposable
     [Fact]
     public async Task NoSignedInUser_SavesNothing_AndIsLoggedAsNoUserSession()
     {
-        var handler = new ReceivedTransferHandler(_log, new NoUserLocation());
+        var handler = Handler(new NoUserLocation());
 
         await handler.HandleAsync(FileTransfer(SecretName, 7), TestContext.Current.CancellationToken);
 
@@ -103,7 +106,7 @@ public sealed class ReceivedTransferHandlerTests : IDisposable
     [MemberData(nameof(LocationFailures))]
     public async Task LocationFailure_IsLoggedAsWriteFailed_ByTypeAndCodeOnly(Exception failure, string type, int code)
     {
-        var handler = new ReceivedTransferHandler(_log, new FailingLocation(failure));
+        var handler = Handler(new FailingLocation(failure));
 
         await handler.HandleAsync(FileTransfer(SecretName, 3), TestContext.Current.CancellationToken);
 
@@ -119,7 +122,7 @@ public sealed class ReceivedTransferHandlerTests : IDisposable
     [Fact]
     public async Task AnUnexpectedFailure_IsPassedOn()
     {
-        var handler = new ReceivedTransferHandler(_log, new FailingLocation(new InvalidOperationException()));
+        var handler = Handler(new FailingLocation(new InvalidOperationException()));
 
         await Should.ThrowAsync<InvalidOperationException>(
             () => handler.HandleAsync(FileTransfer(SecretName, 3), TestContext.Current.CancellationToken));
@@ -128,9 +131,8 @@ public sealed class ReceivedTransferHandlerTests : IDisposable
 
     [Theory]
     [InlineData("text")]
-    [InlineData("image")]
     [InlineData(@"C:\tmp\hello.txt")]
-    public async Task TextImageAndUnknownLabels_AreDroppedAsUnsupported(string label)
+    public async Task TextAndUnknownLabels_AreDroppedAsUnsupported(string label)
     {
         var transfer = new LegacyClipboardTransfer(new LegacyClipboardHeader(5, label), new byte[5], Peer, "peer");
 
@@ -143,7 +145,59 @@ public sealed class ReceivedTransferHandlerTests : IDisposable
         _log.Entries.ShouldAllBe(e => !e.Message.Contains("hello", StringComparison.Ordinal));
     }
 
-    private ReceivedTransferHandler Handler(string directory) => new(_log, new FixedLocation(directory));
+    private static LegacyClipboardTransfer ImageTransfer(byte[] payload) =>
+        new(LegacyClipboardHeader.ForImage(payload.Length), payload, Peer, "peer");
+
+    [Fact]
+    public async Task Image_IsDeliveredAsComingFromItsSender()
+    {
+        var png = PngSample.OfLength(2_000_000);
+
+        await Handler(_dir).HandleAsync(ImageTransfer(png), TestContext.Current.CancellationToken);
+
+        var image = _images.ShouldHaveSingleItem();
+        image.Origin.ShouldBe(Peer);
+        image.Target.ShouldBe(MachineId.None);
+        image.Data.Span.SequenceEqual(png).ShouldBeTrue();
+        _log.Entries.ShouldBeEmpty();
+        Directory.Exists(_dir).ShouldBeFalse();
+    }
+
+    [Theory]
+    [InlineData("Undecodable")]
+    [InlineData("TooLarge")]
+    [InlineData("UnknownPeer")]
+    public async Task Image_ThatCannotBeDelivered_IsDroppedWithTheReason(string reason)
+    {
+        _peerIsConnected = reason != "UnknownPeer";
+        var payload = reason switch
+        {
+            "Undecodable" => new byte[100],
+            "TooLarge" => PngSample.OfLength(ClipboardPng.MaxBytes + 1),
+            _ => PngSample.OfLength(),
+        };
+
+        await Handler(_dir).HandleAsync(ImageTransfer(payload), TestContext.Current.CancellationToken);
+
+        _images.ShouldBeEmpty();
+        var entry = _log.WithId(6003).ShouldHaveSingleItem();
+        entry.Prop<string>("Direction").ShouldBe("Inbound");
+        entry.Prop<string>("Reason").ShouldBe(reason);
+        entry.Prop<int>("Size").ShouldBe(payload.Length);
+    }
+
+    private ReceivedTransferHandler Handler(string directory) => Handler(new FixedLocation(directory));
+
+    private ReceivedTransferHandler Handler(IReceivedFilesLocation location) =>
+        new(_log, location, new SystemClock(), image =>
+        {
+            if (_peerIsConnected)
+            {
+                _images.Add(image);
+            }
+
+            return _peerIsConnected;
+        });
 
     private static LegacyClipboardTransfer FileTransfer(string name, int bytes) =>
         new(LegacyClipboardHeader.ForFile(bytes, name), new byte[bytes], Peer, "peer");

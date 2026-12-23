@@ -66,9 +66,9 @@ internal sealed class TrayHost : IDisposable
         _ = PollServiceStateAsync();   // kick once at startup
 
         _clipboardSync = new ClipboardSync(
-            UserClipboard.ReadTextAsync,
-            UserClipboard.WriteTextAsync,
-            PublishClipboardTextAsync);
+            UserClipboard.ReadAsync,
+            UserClipboard.WriteAsync,
+            PublishClipboardAsync);
         try
         {
             _clipboardListener = new ClipboardChangeListener();
@@ -98,6 +98,7 @@ internal sealed class TrayHost : IDisposable
                 var client = await ServiceConnection.ConnectAsync(ct);
                 client.HotkeyFired += OnHotkeyFired;
                 client.ClipboardTextReceived += OnClipboardTextReceived;
+                client.ClipboardImageReceived += OnClipboardImageReceived;
                 client.LinkChanged += OnLinkChanged;
                 _pushClient = client;
                 await client.PingAsync(ct);
@@ -125,6 +126,7 @@ internal sealed class TrayHost : IDisposable
                 {
                     old.HotkeyFired -= OnHotkeyFired;
                     old.ClipboardTextReceived -= OnClipboardTextReceived;
+                    old.ClipboardImageReceived -= OnClipboardImageReceived;
                     old.LinkChanged -= OnLinkChanged;
                     try { await old.DisposeAsync(); } catch { }
                     _pushClient = null;
@@ -136,21 +138,34 @@ internal sealed class TrayHost : IDisposable
         }
     }
 
-    private Task<bool> PublishClipboardTextAsync(string text) =>
-        _pushClient is { } client
-            ? client.PublishClipboardTextAsync(text)
-            : throw new ServiceUnavailableException("No push connection to the Service.");
+    private Task<bool> PublishClipboardAsync(ClipboardContent content)
+    {
+        var client = _pushClient
+            ?? throw new ServiceUnavailableException("No push connection to the Service.");
+        return content switch
+        {
+            ClipboardText text => client.PublishClipboardTextAsync(text.Text),
+            ClipboardImage image => client.PublishClipboardImageAsync(image.Png),
+            _ => throw new ArgumentOutOfRangeException(nameof(content)),
+        };
+    }
 
-    private void OnClipboardTextReceived(object? sender, ClipboardTextReceivedEventArgs e)
+    private void OnClipboardTextReceived(object? sender, ClipboardTextReceivedEventArgs e) =>
+        ApplyFromPeer(new ClipboardText(e.Text));
+
+    private void OnClipboardImageReceived(object? sender, ClipboardImageReceivedEventArgs e) =>
+        ApplyFromPeer(new ClipboardImage(e.Png));
+
+    private void ApplyFromPeer(ClipboardContent content)
     {
         Application.Current?.Dispatcher.BeginInvoke(() =>
-            RunClipboardStep("clipboard apply", () => _clipboardSync.ApplyRemoteAsync(e.Text)));
+            RunClipboardStep("clipboard apply", () => _clipboardSync.ApplyRemoteAsync(content)));
     }
 
     private static async void RunClipboardStep(string context, Func<Task<bool>> step)
     {
         // Fire-and-forget from UI events: a failure is recorded, never thrown
-        // into the dispatcher. The message never contains clipboard text.
+        // into the dispatcher. The message never contains clipboard content.
         try { await step(); }
         catch (Exception ex) { AppErrorLog.Write(context, ex); }
     }

@@ -1,11 +1,13 @@
+using OtakKvm.Ipc;
+
 namespace OtakKvm.App.ViewModels;
 
 public enum RestartOutcome
 {
-    /// <summary>The Service went away and answered again.</summary>
+    /// <summary>The Service went away and answered again, or a new process answers.</summary>
     Restarted,
 
-    /// <summary>The Service kept answering; it never stopped.</summary>
+    /// <summary>The same Service process kept answering; it never stopped.</summary>
     DidNotStop,
 
     /// <summary>The Service stopped but did not answer again in time.</summary>
@@ -18,12 +20,14 @@ public sealed record RestartResult(RestartOutcome Outcome, TimeSpan Elapsed);
 /// "Restart the Service and tell me when it is back", shared by every page
 /// that offers a restart. The request makes the Service exit so the SCM
 /// recovery policy starts it again; a console (dev) run just exits. Success
-/// requires seeing the Service go down and then answer a ping again, so the
-/// old process answering for a moment is never mistaken for a restart.
-/// A probe waits up to <see cref="ServiceConnection.ConnectTimeout"/> for the
-/// pipe, so a down phase shorter than that can go unseen and is reported as
-/// <see cref="RestartOutcome.DidNotStop"/>; the installed SCM policy restarts
-/// after 5 s. A failure to send the request itself propagates as the client exception
+/// requires another process than before to answer
+/// (<see cref="ServiceStatusSnapshot.AgentStartedAt"/> and
+/// <see cref="ServiceStatusSnapshot.AgentProcessId"/>), or the Service to go
+/// down and answer again, so the old process answering for a moment is never
+/// mistaken for a restart. The process is what tells: a probe waits up to
+/// <see cref="ServiceConnection.ConnectTimeout"/> for the pipe, and the
+/// installed Service has a new agent up in about that time, so the down phase
+/// usually goes unseen. A failure to send the request itself propagates as the client exception
 /// (describe it with <see cref="FriendlyError"/>).
 /// </summary>
 public static class ServiceRestart
@@ -39,16 +43,23 @@ public static class ServiceRestart
         TimeSpan? comeBackWait = null)
     {
         progress?.Report("サービスに再起動を要求しています…");
+        AgentIdentity before;
         await using (var client = await ServiceConnection.ConnectAsync(ct))
         {
+            before = AgentIdentity.Of(await client.GetStateAsync(ct));
             await client.RestartServiceAsync(ct);
         }
 
         var sw = System.Diagnostics.Stopwatch.StartNew();
         progress?.Report("サービスの停止を待っています…");
         var stopDeadline = stopWait ?? StopWait;
-        while (await IsUpAsync(ct))
+        while (await ProbeAsync(ct) is { } now)
         {
+            if (now.IsKnown && before.IsKnown && now != before)
+            {
+                return new RestartResult(RestartOutcome.Restarted, sw.Elapsed);
+            }
+
             if (sw.Elapsed >= stopDeadline)
             {
                 return new RestartResult(RestartOutcome.DidNotStop, sw.Elapsed);
@@ -59,7 +70,7 @@ public static class ServiceRestart
 
         progress?.Report("サービスの起動を待っています…");
         var upDeadline = stopDeadline + (comeBackWait ?? ComeBackWait);
-        while (!await IsUpAsync(ct))
+        while (await ProbeAsync(ct) is null)
         {
             if (sw.Elapsed >= upDeadline)
             {
@@ -84,12 +95,13 @@ public static class ServiceRestart
             + "Windows サービスとして登録している場合は「サービス」管理ツールで状態を確認してください。",
     };
 
-    private static async Task<bool> IsUpAsync(CancellationToken ct)
+    /// <summary>The process answering now; null when none does.</summary>
+    private static async Task<AgentIdentity?> ProbeAsync(CancellationToken ct)
     {
         try
         {
             await using var probe = await ServiceConnection.ConnectAsync(ct);
-            return await probe.PingAsync(ct) == "pong";
+            return AgentIdentity.Of(await probe.GetStateAsync(ct));
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
@@ -97,7 +109,15 @@ public static class ServiceRestart
         }
         catch
         {
-            return false;
+            return null;
         }
+    }
+
+    /// <summary>Which process answered; unknown from a Service that does not report it.</summary>
+    private readonly record struct AgentIdentity(DateTimeOffset? StartedAt, int? ProcessId)
+    {
+        public bool IsKnown => StartedAt is not null && ProcessId is not null;
+
+        public static AgentIdentity Of(ServiceStatusSnapshot state) => new(state.AgentStartedAt, state.AgentProcessId);
     }
 }

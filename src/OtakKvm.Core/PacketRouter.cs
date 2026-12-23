@@ -37,6 +37,7 @@ public sealed class PacketRouter : IDisposable
     // task observing that send removes the entry.
     private readonly ConcurrentDictionary<IPeer, SendStall> _stalls = new(ReferenceEqualityComparer.Instance);
     private readonly OriginCache _seen;
+    private readonly ClipboardLoopGuard _clipboardLoop;
     private readonly ILogger<PacketRouter> _logger;
     private readonly LogRateLimiter<MachineId> _sendFailureGate;
     private readonly LogRateLimiter<MachineId> _deliveryFailureGate;
@@ -64,6 +65,7 @@ public sealed class PacketRouter : IDisposable
         _logger = logger ?? NullLogger<PacketRouter>.Instance;
         _time = timeProvider ?? TimeProvider.System;
         _seen = new OriginCache(loopWindow ?? TimeSpan.FromSeconds(2));
+        _clipboardLoop = new ClipboardLoopGuard(_time);
         var window = logWindow ?? DefaultLogWindow;
         _sendFailureGate = new LogRateLimiter<MachineId>(window, timeProvider);
         _deliveryFailureGate = new LogRateLimiter<MachineId>(window, timeProvider);
@@ -188,6 +190,8 @@ public sealed class PacketRouter : IDisposable
             evt = evt with { Sequence = Interlocked.Increment(ref _localSequence) };
         }
 
+        // Never held back: the user copied it here.
+        _clipboardLoop.Record(SelfId, evt);
         Interlocked.Increment(ref _routedLocal);
         if (evt.Target == MachineId.None)
         {
@@ -213,7 +217,10 @@ public sealed class PacketRouter : IDisposable
     /// forward it to the other peers (except the one it arrived from). Our
     /// own events coming back are dropped by origin; the origin cache, keyed
     /// on (origin, timestamp, sequence), drops an event that reaches us a
-    /// second time through another bridge (A→B→A ping-pong).
+    /// second time through another bridge (A→B→A ping-pong). Clipboard content
+    /// loses all three on an MWB hop, so while more than one peer is
+    /// connected it is also recognised by its content
+    /// (<see cref="ClipboardLoopGuard"/>).
     /// </summary>
     public ValueTask DispatchRemoteAsync(IPeer source, InputEvent evt, CancellationToken ct)
     {
@@ -225,6 +232,14 @@ public sealed class PacketRouter : IDisposable
         }
 
         if ((SelfId != MachineId.None && evt.Origin == SelfId) || _seen.ShouldDrop(evt))
+        {
+            RecordDrop(RoutingDropReason.EchoGuard, evt);
+            return ValueTask.CompletedTask;
+        }
+
+        // With a single peer nothing can go around, and content that comes
+        // back from it was copied there again.
+        if (!_clipboardLoop.Record(source.Id, evt) && _peers.Count > 1)
         {
             RecordDrop(RoutingDropReason.EchoGuard, evt);
             return ValueTask.CompletedTask;

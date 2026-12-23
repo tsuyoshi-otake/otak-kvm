@@ -1,6 +1,7 @@
 using System.Buffers;
 using System.Buffers.Binary;
 using System.Text;
+using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using OtakKvm.Core;
@@ -29,6 +30,11 @@ public static class NativeEventCodec
     {
         // Skip null fields to keep envelopes compact for high-rate mouse moves.
         DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
+
+        // The default encoder writes the '+' of base64 as six characters, so
+        // an image could grow to eight times its size and pass the frame
+        // limit, which ends the receiver's session. Any JSON reader takes both.
+        Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
         Converters = { new JsonStringEnumConverter(), new MachineIdJsonConverter() },
     };
 
@@ -50,7 +56,7 @@ public static class NativeEventCodec
 
     /// <summary>
     /// Largest envelope <see cref="DecodeAsync(Stream, CancellationToken)"/>
-    /// accepts: room for a clipboard image.
+    /// accepts: room for a clipboard image of <see cref="ClipboardPng.MaxBytes"/>.
     /// </summary>
     public const int MaxFrameBytes = 16 * 1024 * 1024;
 
@@ -184,6 +190,7 @@ public static class NativeEventCodec
         nameof(PeerHelloEvent) => Deserialize<PeerHelloEvent>(body),
         nameof(PeerHeartbeatEvent) => Deserialize<PeerHeartbeatEvent>(body),
         nameof(PeerGoodbyeEvent) => Deserialize<PeerGoodbyeEvent>(body),
+        nameof(MachineFocusEvent) => Deserialize<MachineFocusEvent>(body),
         nameof(MatrixUpdateEvent) => Deserialize<MatrixUpdateEvent>(body),
         nameof(PairingRequestEvent) => Deserialize<PairingRequestEvent>(body),
         nameof(PairingChallengeEvent) => Deserialize<PairingChallengeEvent>(body),

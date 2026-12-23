@@ -112,7 +112,7 @@ public class LegacyClipboardTests
             if (outcome is not null)
             {
                 finished.ShouldBeNull();
-                finished = outcome;
+                finished = outcome.ShouldBeOfType<ClipboardTextEvent>();
             }
         }
 
@@ -138,7 +138,7 @@ public class LegacyClipboardTests
         reassembler.TryConsume(
             new LegacyDATA { Type = LegacyPackageType.Heartbeat },
             0).ShouldBeNull();
-        reassembler.TryConsume(packets[1], 0).ShouldNotBeNull()
+        reassembler.TryConsume(packets[1], 0).ShouldBeOfType<ClipboardTextEvent>()
             .Text.ShouldBe("xyz");
     }
 
@@ -180,6 +180,7 @@ public class LegacyClipboardTests
         reassembler.TryConsume(new LegacyDATA { Type = LegacyPackageType.ClipboardDataEnd }, 0).ShouldBeNull();
 
         reassembler.LastDrop.ShouldBe(new LegacyClipboardDrop(
+            LegacyClipboardKind.Text,
             Bytes: 3 * LegacyDATA.ClipboardChunkSize,
             Chunks: 3,
             Failure: MwbClipboardDecodeFailure.InvalidDeflate,
@@ -194,15 +195,15 @@ public class LegacyClipboardTests
     {
         var chunk = new LegacyDATA { Type = LegacyPackageType.ClipboardText, Src = 0x7u };
         var reassembler = new LegacyClipboardReassembler();
-        var chunksPastLimit = (MwbClipboardTextCodec.MaxInlineCompressedBytes / LegacyDATA.ClipboardChunkSize) + 10;
+        var chunksPastLimit = (LegacyClipboardFraming.MaxInlineBytes / LegacyDATA.ClipboardChunkSize) + 10;
         for (var i = 0; i < chunksPastLimit; i++)
         {
             reassembler.TryConsume(chunk, 0).ShouldBeNull();
         }
 
         reassembler.TryConsume(new LegacyDATA { Type = LegacyPackageType.ClipboardDataEnd }, 0).ShouldBeNull();
-        reassembler.LastDroppedBytes.ShouldBeGreaterThanOrEqualTo(MwbClipboardTextCodec.MaxInlineCompressedBytes);
-        reassembler.LastDroppedBytes.ShouldBeLessThan(MwbClipboardTextCodec.MaxInlineCompressedBytes + LegacyDATA.ClipboardChunkSize);
+        reassembler.LastDroppedBytes.ShouldBeGreaterThanOrEqualTo(LegacyClipboardFraming.MaxInlineBytes);
+        reassembler.LastDroppedBytes.ShouldBeLessThan(LegacyClipboardFraming.MaxInlineBytes + LegacyDATA.ClipboardChunkSize);
         reassembler.LastDrop.ShouldNotBeNull().Failure.ShouldBe(MwbClipboardDecodeFailure.TooLarge);
 
         // The next transfer starts clean.
@@ -210,7 +211,7 @@ public class LegacyClipboardTests
         ClipboardTextEvent? done = null;
         foreach (var p in next)
         {
-            done ??= reassembler.TryConsume(p, 0);
+            done ??= (ClipboardTextEvent?)reassembler.TryConsume(p, 0);
         }
 
         done.ShouldNotBeNull().Text.ShouldBe("after");

@@ -1,4 +1,5 @@
 using System.Text.Json;
+using OtakKvm.Core;
 using OtakKvm.Ipc.JsonRpc;
 
 namespace OtakKvm.Ipc;
@@ -47,6 +48,12 @@ public sealed class OtakKvmServiceClient : IAsyncDisposable
     public event EventHandler<ClipboardTextReceivedEventArgs>? ClipboardTextReceived;
 
     /// <summary>
+    /// Raised when the service pushes a clipboard image received from a peer.
+    /// The handler owns applying it to the user clipboard.
+    /// </summary>
+    public event EventHandler<ClipboardImageReceivedEventArgs>? ClipboardImageReceived;
+
+    /// <summary>
     /// Raised when the service reports a connection status change (a link
     /// up or down, a new reason, a listener result); read the details with
     /// <see cref="GetStateAsync"/>.
@@ -78,6 +85,20 @@ public sealed class OtakKvmServiceClient : IAsyncDisposable
                 if (p.TryGetProperty("text", out var textProp) && textProp.GetString() is { } text)
                 {
                     ClipboardTextReceived?.Invoke(this, new ClipboardTextReceivedEventArgs(text));
+                }
+            }
+            catch { }
+
+            return;
+        }
+
+        if (e.Method == OtakKvmIpcConstants.ClipboardImageNotification)
+        {
+            try
+            {
+                if (p.TryGetProperty("png", out var pngProp) && pngProp.TryGetBytesFromBase64(out var png))
+                {
+                    ClipboardImageReceived?.Invoke(this, new ClipboardImageReceivedEventArgs(png));
                 }
             }
             catch { }
@@ -165,12 +186,30 @@ public sealed class OtakKvmServiceClient : IAsyncDisposable
 
     /// <summary>
     /// Send local clipboard text to every peer. Returns false when the
-    /// service refused it (clipboard sharing off, or the text is too large).
+    /// service refused it (clipboard sharing off, or no peer connected) and,
+    /// without asking the service, for a text over
+    /// <see cref="OtakKvmIpcConstants.MaxClipboardTextChars"/>: it could pass
+    /// the pipe's line limit, which would close this connection.
     /// </summary>
     public Task<bool> PublishClipboardTextAsync(string text, CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(text);
-        return CallAsync<bool>(OtakKvmIpcConstants.PublishClipboardTextMethod, new { text }, ct);
+        return text.Length > OtakKvmIpcConstants.MaxClipboardTextChars
+            ? Task.FromResult(false)
+            : CallAsync<bool>(OtakKvmIpcConstants.PublishClipboardTextMethod, new { text }, ct);
+    }
+
+    /// <summary>
+    /// Send a local clipboard image (PNG) to every peer. Returns false when
+    /// the service refused it and, without asking the service, for an image
+    /// over <see cref="ClipboardPng.MaxBytes"/>, which would not fit in a line.
+    /// </summary>
+    public Task<bool> PublishClipboardImageAsync(byte[] png, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(png);
+        return png.Length > ClipboardPng.MaxBytes
+            ? Task.FromResult(false)
+            : CallAsync<bool>(OtakKvmIpcConstants.PublishClipboardImageMethod, new { png }, ct);
     }
 
     /// <summary>Service health check. Returns "pong".</summary>
@@ -319,4 +358,10 @@ public sealed class ClipboardTextReceivedEventArgs : EventArgs
 
     /// <summary>Clipboard text from a peer. Never log it.</summary>
     public string Text { get; }
+}
+
+public sealed class ClipboardImageReceivedEventArgs(byte[] png) : EventArgs
+{
+    /// <summary>Clipboard image from a peer, as PNG. Never log it.</summary>
+    public byte[] Png { get; } = png;
 }

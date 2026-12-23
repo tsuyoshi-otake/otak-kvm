@@ -156,4 +156,82 @@ public sealed class HotkeyProcessorTests
 
         Assert.Equal(2, fired.Count);
     }
+
+    // Windows repeats the key-down of a held key. A toggle fired by each
+    // repeat ends in whichever state the last one left.
+    [Theory]
+    [InlineData(0x41, HotkeyAction.ToggleAllPcMode)]
+    [InlineData(0x45, HotkeyAction.ToggleEasyMouse)]
+    [InlineData(0x2E, HotkeyAction.SendCad)]
+    public void HeldHotkey_FiresOnce_AndStaysAbsorbed(int vk, HotkeyAction expected)
+    {
+        var proc = new HotkeyProcessor();
+        var fired = new List<HotkeyAction>();
+        proc.HotkeyFired += fired.Add;
+
+        proc.HandleKey(KeyDown(VK_LCONTROL));
+        proc.HandleKey(KeyDown(VK_LMENU));
+        for (var i = 0; i < 5; i++)
+        {
+            Assert.True(proc.HandleKey(KeyDown((ushort)vk)));
+        }
+
+        Assert.Equal(expected, Assert.Single(fired));
+    }
+
+    [Fact]
+    public void ChainedHotkeys_FireWithoutReleasingTheModifiers()
+    {
+        var proc = new HotkeyProcessor();
+        var fired = new List<HotkeyAction>();
+        proc.HotkeyFired += fired.Add;
+
+        proc.HandleKey(KeyDown(VK_LCONTROL));
+        proc.HandleKey(KeyDown(VK_LMENU));
+        proc.HandleKey(KeyDown(VK_F1));
+        proc.HandleKey(KeyDown(VK_F2));   // F1 still down
+        proc.HandleKey(KeyDown(VK_F1));
+
+        Assert.Equal(
+            [HotkeyAction.SwitchToMachine1, HotkeyAction.SwitchToMachine2, HotkeyAction.SwitchToMachine1],
+            fired);
+    }
+
+    // Ctrl+Alt+L: the lock screen takes the key-ups, so the hook sees the
+    // next L without a release of the first one in between.
+    [Fact]
+    public void KeyWhoseReleaseWasNeverSeen_CanBeTyped()
+    {
+        const ushort VK_L = 0x4C;
+        var proc = new HotkeyProcessor();
+        var fired = new List<HotkeyAction>();
+        proc.HotkeyFired += fired.Add;
+
+        proc.HandleKey(KeyDown(VK_LCONTROL));
+        proc.HandleKey(KeyDown(VK_LMENU));
+        proc.HandleKey(KeyDown(VK_L));
+        proc.Modifiers.Reset();           // what the engine does on a desktop switch
+
+        Assert.False(proc.HandleKey(KeyDown(VK_L)));
+        Assert.Single(fired);
+    }
+
+    [Fact]
+    public void HotkeyWhoseReleaseWasNeverSeen_FiresOnTheNextPress()
+    {
+        const ushort VK_L = 0x4C;
+        var proc = new HotkeyProcessor();
+        var fired = new List<HotkeyAction>();
+        proc.HotkeyFired += fired.Add;
+
+        proc.HandleKey(KeyDown(VK_LCONTROL));
+        proc.HandleKey(KeyDown(VK_LMENU));
+        proc.HandleKey(KeyDown(VK_L));
+        proc.Modifiers.Reset();           // what the engine does on a desktop switch
+        proc.HandleKey(KeyDown(VK_LCONTROL));
+        proc.HandleKey(KeyDown(VK_LMENU));
+        proc.HandleKey(KeyDown(VK_L));
+
+        Assert.Equal([HotkeyAction.LockThisMachine, HotkeyAction.LockThisMachine], fired);
+    }
 }

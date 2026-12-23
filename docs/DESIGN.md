@@ -218,6 +218,7 @@ public sealed class MachineMatrix
 - `MatrixFile` が matrix.json の形式と書き込みを持つ。書き込みは一時ファイル → ディスクへフラッシュ → 置き換えの順で、途中で失敗しても元のファイルはそのまま残る。読めないファイルや不正な配置 (同じ位置・同じ ID の重複、範囲外) は時刻付きの `.bak` に写してから空の配置で始め、上書きで失わない
 - `MatrixStore` が配置の規則と改訂番号を持つ。改訂番号はインスタンスごとに乱数から始まり、変わるたびに 1 増える。直近 32 件の配置を覚えている
 - App の `saveMatrix` は、編集を始めたときの改訂番号を一緒に送る。その後に接続で置かれたピアは保存後も残す (同名の置き換えなら編集で動かした先、空いていれば元のマス、なければ最初の空き、それもなければ外して件数を返す)。知らない改訂番号 (0、Service の再起動前、32 件より前) は Stale として何も変えず、App が読み込み直す
+- 配置から外した PC の名前は `MatrixStore` から消える。App で置き直したときは、`saveMatrix` のスロットの表示名を使う (`MatrixStore` が名前を知らないマシンだけ。16 進の ID は名前とみなさない)。名前がないと、その PC の切断中にマスを別の PC に取られる
 - 保存はファイルを書けたときだけメモリに反映する (WriteFailed なら何も変わらない)。結果は Saved / Merged / Stale / Invalid / WriteFailed のどれかで App に返し、4004 MatrixSaved に出す
 
 ---
@@ -351,9 +352,12 @@ otak-kvm ホスト A が Native ピア B と Legacy ピア XP の両方に接続
 
 | Native 方向 | Legacy 方向 |
 |---|---|
-| `MouseMoveEvent {DeltaX, DeltaY}` | `LegacyDATA {Type=Mouse, Md.dx, Md.dy}` |
-| `KeyEvent {VirtualKey, ScanCode, State}` | `LegacyDATA {Type=Keyboard, Kd.wVk, Kd.wScan, Kd.dwFlags}` |
-| `ClipboardTextEvent` | Base ポート (15100) の別 TCP コネクション経由で送信 |
+| `MouseMoveEvent {VirtualX, VirtualY}` | `LegacyDATA {Type=Mouse, Md.X, Md.Y}` |
+| `MouseMoveEvent {DeltaX, DeltaY}` (相対) | 同じ型で、`Md.X` / `Md.Y` をそれぞれ 0 から 100000 離した値。(0, 0) は `Awake` |
+| `MouseButtonEvent` (X ボタン) | `Md.WheelDelta` にボタン番号 (1 か 2) |
+| `KeyEvent {VirtualKey, ScanCode, State}` | `LegacyDATA {Type=Keyboard, Kd.wVk, Kd.dwFlags}` (スキャンコードは送れない) |
+| `ClipboardTextEvent` | 制御コネクション (15101) に `ClipboardText` + `ClipboardDataEnd` としてインライン送信 (1 MiB 超は送らない) |
+| `ClipboardImageEvent` | 1 MiB 以下は同じ制御コネクションにインライン。超えたら相手の 15100 に push で送信 |
 | `MouseWheelEvent` | `LegacyDATA {Type=MouseWheel, Md.dwMouseData}` |
 
 **ループ防止**:
@@ -362,6 +366,7 @@ otak-kvm ホスト A が Native ピア B と Legacy ピア XP の両方に接続
 - 具体的には `PacketRouter` が「このイベントは XP から来て既に B に送った」という履歴 (TTL 付き短命キャッシュ) を持つ
 - キャッシュのキーは (`Origin`, `TimestampUnixNs`, `Sequence`)。タイムスタンプはミリ秒精度なので、同じミリ秒の押下と解放を区別するために `Sequence` を含める。ローカル発のイベントはルーターが連番を振り、Legacy から受けたイベントは MWB の `DATA.Id` を使う。期限は受信した時刻（ローカルの単調時計）で判定する
 - 自分が発信元のイベント (`Origin == SelfId`) が戻ってきたら、キャッシュを見ずに捨てる。ローカル発のイベントはキャッシュで判定しない
+- クリップボードは MWB の中継のたびに origin とタイムスタンプが差し替わるため、上のキャッシュでは一周を検知できない。`ClipboardLoopGuard` が中身のハッシュで別に見ていて、ピアが 2 台以上つながっている間だけ働く (1 台なら一周しようがなく、戻ってきたのはユーザがもう一度コピーしただけ)。窓はテキスト 10 秒、画像 2 分 (遅い回線で 1 ホップにかかる時間)
 
 **送信の非同期化** (#20):
 - `IPeer.SendAsync` はキューに積んですぐ返す契約。Legacy / Native とも `PeerSendQueue` (Core) に積み、書き込みは各トランスポートの write pump が行う。マウス移動だけを上限 256 件で間引き、それ以外は落とさない
@@ -507,13 +512,13 @@ otak-kvm ホスト A が Native ピア B と Legacy ピア XP の両方に接続
 
 ### 11.1 Native モード
 - `InputEvent` として `ClipboardTextEvent` / `ClipboardImageEvent` / `ClipboardFilesEvent` を流す
-- 1MB 以下はインラインで送信
-- 1MB 超は別 QUIC ストリームを開いて送る (転送中のキーボード/マウスを詰まらせない)
+- サイズによらず、長さプレフィックス付き JSON 封筒としてピアの 1 本の QUIC ストリームにインラインで乗る (`NativeEventCodec`, 上限 16 MiB)。別ストリームは開かない
+- 大きな画像の転送中は同じストリームの後続イベント (マウス/キー含む) が詰まる (#43)
 
 ### 11.2 Legacy モード (MWB 互換)
-- 制御パケット (`PackageType.Clipboard` / `ClipboardAsk` / `ClipboardPush` など) は **15101 の制御コネクション** に乗る
-- 実データは **15100 のベースポートで別 TCP コネクションを都度 open** して転送 (MWB `Class/SocketStuff.cs:1633-1720`, `Core/Clipboard.cs:ShakeHand`)
-- `PackageType.ClipboardAsk` → 相手が 15100 に connect back → `Clipboard.ShakeHand` で post action 合意 → 本体転送
+- テキストは常に **15101 の制御コネクション** に `ClipboardText` + `ClipboardDataEnd` としてインラインで乗る。圧縮後 1 MiB (`LegacyClipboardFraming.MaxInlineBytes`) を超えるテキストは送らない (15100 へは回さない)
+- 画像も 1 MiB 以下なら同じ制御コネクションに `ClipboardImage` として乗る。超えた画像だけ、相手の **15100 (制御ポートの 1 つ下)** に別 TCP コネクションを都度 open して push で送る (`LegacyImageChannel`, ハンドシェイク種別 79 `ClipboardPush`、announcement なし)
+- 受信側は、相手が `Clipboard` (69) で知らせてきた画像だけ pull で取りに行く (ハンドシェイク種別 69、`LegacyClipboardPulls`)。テキスト・ファイルの pull、こちらからの announcement 送信、`ClipboardAsk` (78) への応答はまだ実装していない
 
 ---
 
@@ -636,7 +641,7 @@ otak-kvm/
 1. **Protobuf vs MessagePack**: Native プロトコルのシリアライゼーション。Protobuf は schema tooling が強いが依存が重い。MessagePack-CSharp は軽量だが schema evolution がゆるい。現状は Protobuf 寄りだがベンチ次第。
 2. **MachineId 衝突**: MWB は 32bit。otak-kvm Native は 64bit にするか? → 互換性のため 32bit で揃える方針でいくが、Native-only 運用では 128bit UUID も持てるようにする余地は残す。
 3. **ARM64 ビルド**: WinUI 3 は ARM64 対応するが、NativeAOT + WinUI 3 の組み合わせはまだ癖がある。M7 で検証。
-4. **Legacy クリップボードのファイル転送**: MWB は 15100 の都度コネクションで 100MB 超のファイルも転送可能。otak-kvm では v1 でテキスト + 画像のみ対応、ファイルは v2 に後送り?
+4. **Legacy クリップボードのファイル送信**: MWB は 15100 の都度コネクションで 100MB 超のファイルも転送可能。受信 (相手からの push) は実装済みで、`Downloads\otak-kvm` に保存する (`ReceivedTransferHandler`)。こちらからの送信 (`FileUploadHandler`) は otak-kvm 同士なら届くが、ハンドシェイク種別が 69 のままなので、79 (`ClipboardPush`) でしか受信しない MWB には届かない。
 5. **MWB との UX 互換**: MWB のホットキー (`Ctrl×4`) 等を既定でサポートするかどうか。Legacy ユーザの移行体験のためには推奨。
 
 ---

@@ -9,13 +9,13 @@ namespace OtakKvm.Transport.Legacy.Protocol;
 [StructLayout(LayoutKind.Sequential, Size = 16)]
 public struct MouseData
 {
-    /// <summary>Virtualized X coordinate (0..65535) or relative delta; interpretation depends on dwFlags.</summary>
+    /// <summary>Virtualized X coordinate (0..65535), or a relative delta moved 100000 away from 0 (then Y is too).</summary>
     public int X;
 
-    /// <summary>Virtualized Y coordinate (0..65535) or relative delta.</summary>
+    /// <summary>Virtualized Y coordinate (0..65535), or a relative delta moved 100000 away from 0 (then X is too).</summary>
     public int Y;
 
-    /// <summary>Wheel delta (signed); used when dwFlags includes WM_MOUSEWHEEL / WM_MOUSEHWHEEL.</summary>
+    /// <summary>Wheel delta (signed) for WM_MOUSEWHEEL / WM_MOUSEHWHEEL; the button number (1 or 2) for WM_XBUTTONDOWN / WM_XBUTTONUP.</summary>
     public int WheelDelta;
 
     /// <summary>Win32 message code (WM_MOUSEMOVE / WM_LBUTTONDOWN / ...) mirroring hook lParam->Flags.</summary>

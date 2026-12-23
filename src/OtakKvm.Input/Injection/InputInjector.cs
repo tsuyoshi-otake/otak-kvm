@@ -17,9 +17,10 @@ namespace OtakKvm.Input.Injection;
 /// <para>
 /// The injector runs on whichever thread calls
 /// <see cref="Inject"/>; <c>SendInput</c> is safe to call from any thread
-/// on Windows 10+. Keyboard injection uses the scan-code path because it
-/// survives layouts that remap the virtual key (e.g. an AZERTY
-/// receiver receiving a QWERTY-side 'Q' vkey).
+/// on Windows 10+. A key that comes with its scan code is injected by scan
+/// code, which survives layouts that remap the virtual key (e.g. an AZERTY
+/// receiver receiving a QWERTY-side 'Q' vkey). Keys without a usable one go
+/// by virtual key; see <see cref="BuildKeyInput"/>.
 /// </para>
 /// <para>
 /// A rejected <c>SendInput</c> (locked workstation, secure desktop) is not
@@ -34,6 +35,10 @@ public sealed class InputInjector
     // One INPUT per call; a per-thread buffer saves an array per event.
     [ThreadStatic]
     private static NativeMethods.INPUT[]? t_buffer;
+
+    private const ushort VK_PAUSE = 0x13;
+    private const ushort VK_NUMLOCK = 0x90;
+    private const ushort VK_RSHIFT = 0xA1;
 
     private readonly InjectionFailureReporter _failures;
 
@@ -174,13 +179,27 @@ public sealed class InputInjector
         return ok;
     }
 
-    private bool InjectKey(KeyEvent evt)
-    {
-        var scan = evt.ScanCode != 0
-            ? evt.ScanCode
-            : (ushort)NativeMethods.MapVirtualKeyW(evt.VirtualKey, NativeMethods.MAPVK_VK_TO_VSC_EX);
+    private bool InjectKey(KeyEvent evt) => Send(
+        BuildKeyInput(evt, static vk => NativeMethods.MapVirtualKeyW(vk, NativeMethods.MAPVK_VK_TO_VSC)),
+        nameof(KeyEvent));
 
-        var flags = NativeMethods.KEYEVENTF_SCANCODE;
+    /// <summary>
+    /// The <c>INPUT</c> for <paramref name="evt"/>. By virtual key, as MWB
+    /// injects (<c>InputSimulation.SendKey</c>), when the scan code would not
+    /// lead back to the key: MWB peers send none, and a code looked up here
+    /// presses another key or nothing for CapsLock, Pause, NumLock,
+    /// PrintScreen and Hankaku/Zenkaku. The hook reports Pause as 45 and
+    /// NumLock as E0 45, the other way round than <c>SendInput</c> takes them,
+    /// and Right Shift as E0 36, which is no key. Codes from 0x80 up (IME
+    /// on / off) lose their top bit in <c>SendInput</c>.
+    /// </summary>
+    internal static NativeMethods.INPUT BuildKeyInput(KeyEvent evt, Func<uint, uint> virtualKeyToScanCode)
+    {
+        var byScanCode = evt.ScanCode is > 0 and < 0x80
+            && evt.VirtualKey is not (VK_PAUSE or VK_NUMLOCK or VK_RSHIFT);
+        var scan = evt.ScanCode != 0 ? evt.ScanCode : (ushort)virtualKeyToScanCode(evt.VirtualKey);
+
+        var flags = byScanCode ? NativeMethods.KEYEVENTF_SCANCODE : 0u;
         if (evt.Extended)
         {
             flags |= NativeMethods.KEYEVENTF_EXTENDEDKEY;
@@ -191,7 +210,7 @@ public sealed class InputInjector
             flags |= NativeMethods.KEYEVENTF_KEYUP;
         }
 
-        var input = new NativeMethods.INPUT
+        return new NativeMethods.INPUT
         {
             Type = NativeMethods.INPUT_KEYBOARD,
             Ki = new NativeMethods.KEYBDINPUT
@@ -201,7 +220,6 @@ public sealed class InputInjector
                 DwFlags = flags,
             },
         };
-        return Send(input, nameof(KeyEvent));
     }
 
     private bool Send(in NativeMethods.INPUT input, string eventType)

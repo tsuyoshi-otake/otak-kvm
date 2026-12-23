@@ -1,3 +1,5 @@
+using OtakKvm.TestSupport;
+
 namespace OtakKvm.Core.Tests;
 
 /// <summary>
@@ -225,5 +227,67 @@ public class PeerSendQueueTests
     public void Capacity_MustBePositive()
     {
         Should.Throw<ArgumentOutOfRangeException>(() => new PeerSendQueue(0));
+    }
+
+    private static ClipboardImageEvent Image(byte seed, MachineId? target = null) =>
+        PngSample.Event(Self, PngSample.OfLength(seed: seed)) with { Target = target ?? MachineId.None };
+
+    private static ClipboardTextEvent Text(string text) => new()
+    {
+        Origin = Self,
+        Target = MachineId.None,
+        TimestampUnixNs = 0,
+        Text = text,
+    };
+
+    // Images are MiB each: behind a slow link only the last copy may wait.
+    [Fact]
+    public async Task WaitingImage_IsDroppedForNewerClipboardContent_AndNothingElseMoves()
+    {
+        var queue = new PeerSendQueue(16);
+        var newest = Image(3);
+        InputEvent[] kept = [Key(65), Text("first"), Key(66), Key(67), newest];
+        queue.Enqueue(kept[0]);
+        queue.Enqueue(kept[1]);
+        queue.Enqueue(Image(1));
+        queue.Enqueue(kept[2]);
+        queue.Enqueue(Image(2));
+        queue.Enqueue(kept[3]);
+
+        queue.Enqueue(newest).ShouldBe(SendQueueResult.Queued);
+
+        queue.Count.ShouldBe(kept.Length);
+        (await DrainAsync(queue)).ShouldBe(kept);
+    }
+
+    [Fact]
+    public async Task WaitingImage_IsDroppedForNewerText_ButNotForAnotherTarget()
+    {
+        var queue = new PeerSendQueue(16);
+        var elsewhere = Image(1, PeerC);
+        var text = Text("newer");
+        queue.Enqueue(elsewhere);
+        queue.Enqueue(Image(2));
+
+        queue.Enqueue(text);
+
+        (await DrainAsync(queue)).ShouldBe([elsewhere, text]);
+    }
+
+    // The reader wakes once for the dropped image and must wait again.
+    [Fact]
+    public async Task ReaderWaitsForTheNextEvent_AfterADroppedImage()
+    {
+        var queue = new PeerSendQueue(16);
+        queue.Enqueue(Image(1));
+        queue.Enqueue(Text("newer"));
+        (await queue.DequeueAsync(CancellationToken.None)).ShouldBeOfType<ClipboardTextEvent>();
+
+        var next = queue.DequeueAsync(CancellationToken.None).AsTask();
+        await Task.Delay(50);
+        next.IsCompleted.ShouldBeFalse();
+        queue.Enqueue(Key(65));
+
+        (await next.WaitAsync(TimeSpan.FromSeconds(5))).ShouldBeOfType<KeyEvent>();
     }
 }

@@ -589,6 +589,16 @@ public sealed partial class ProfilesViewModel : ObservableObject, IAutoRefreshab
         var sentSnapshot = BuildSnapshot();
         await RunBusyAsync(async client =>
         {
+            // The list checked when the profile was created is empty while the
+            // Service is away, and another window can add one since.
+            if (IsNewProfile && (await client.ListProfilesAsync()).Any(
+                p => string.Equals(p.Name, name, StringComparison.OrdinalIgnoreCase)))
+            {
+                SetStatus(
+                    $"プロファイル「{name}」は既にあるため、保存しませんでした。別の名前で作成してください。", "Error");
+                return;
+            }
+
             if (!await client.SaveProfileAsync(name, body))
             {
                 SetStatus($"プロファイル「{name}」を保存できませんでした。", "Error");

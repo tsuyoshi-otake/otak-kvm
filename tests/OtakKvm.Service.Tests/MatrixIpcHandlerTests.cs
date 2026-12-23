@@ -100,6 +100,44 @@ public sealed class MatrixIpcHandlerTests : IDisposable
     }
 
     [Fact]
+    public async Task Save_OfAPcPutBackIntoTheLayout_KeepsItsName_AndItsSlot()
+    {
+        var newcomer = new MachineId(0x9u);
+        _store.EnsurePeer(Self, PeerB, "pc-b", _ => true);
+        await SaveEditAsync(new MatrixSlot(0, 0, Self.Value, "MYPC", true));
+
+        await SaveEditAsync(
+            new MatrixSlot(0, 0, Self.Value, "MYPC", true), new MatrixSlot(1, 0, PeerB.Value, "pc-b", false));
+
+        var layout = await OverThePipeAsync(c => c.GetMatrixAsync(TestContext.Current.CancellationToken));
+        layout.Slots.Single(s => s.MachineId == PeerB.Value).DisplayName.ShouldBe("pc-b");
+        _store.EnsurePeer(Self, newcomer, "pc-c", _ => false);
+        _store.Current.At(1, 0).ShouldBe(PeerB, "a named machine keeps its slot while it is offline");
+        _store.NameOf(Self).ShouldBeNull("this PC's name is not the matrix's to store");
+    }
+
+    [Fact]
+    public async Task Save_OfAMachineShownByItsId_StoresNoName_AndNeverReplacesAStoredOne()
+    {
+        _store.EnsurePeer(Self, PeerB, "pc-b", _ => true);
+
+        await SaveEditAsync(
+            new MatrixSlot(0, 0, Self.Value, "MYPC", true),
+            new MatrixSlot(1, 0, PeerB.Value, "an older name", false),
+            new MatrixSlot(2, 0, Offline.Value, "0x00000003", false));
+
+        _store.NameOf(PeerB).ShouldBe("pc-b");
+        _store.NameOf(Offline).ShouldBeNull();
+    }
+
+    private async Task SaveEditAsync(params MatrixSlot[] slots)
+    {
+        var edit = new MatrixSnapshot(4, 4, slots, _store.Snapshot().Revision);
+        var result = await OverThePipeAsync(c => c.SaveMatrixAsync(edit, TestContext.Current.CancellationToken));
+        result.ParsedOutcome.ShouldBe(MatrixSaveOutcome.Saved);
+    }
+
+    [Fact]
     public async Task Save_FromBeforeAPeerConnected_IsMerged_WithTheCounts()
     {
         var read = await OverThePipeAsync(c => c.GetMatrixAsync(TestContext.Current.CancellationToken));

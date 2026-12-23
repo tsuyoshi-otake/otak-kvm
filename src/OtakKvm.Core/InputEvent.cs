@@ -81,6 +81,7 @@ public sealed record ClipboardTextEvent : InputEvent
     public required string Text { get; init; }
 }
 
+/// <summary>A clipboard image; shared ones are PNG within the limits of <see cref="ClipboardPng"/>.</summary>
 public sealed record ClipboardImageEvent : InputEvent
 {
     public required string MimeType { get; init; }
