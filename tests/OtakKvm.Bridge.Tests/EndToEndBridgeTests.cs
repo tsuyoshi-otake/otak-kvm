@@ -147,7 +147,7 @@ public class EndToEndBridgeTests
             (transfer, _) =>
             {
                 pushed.TrySetResult(transfer);
-                return Task.CompletedTask;
+                return Task.FromResult(true);
             },
             cts.Token);
         await using var legacyServer = new LegacyTcpServer(

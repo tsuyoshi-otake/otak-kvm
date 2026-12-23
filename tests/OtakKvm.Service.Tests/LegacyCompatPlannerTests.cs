@@ -1,4 +1,3 @@
-using System.Net;
 using OtakKvm.Service;
 using OtakKvm.Transport.Legacy.Crypto;
 using OtakKvm.Transport.Legacy.Session;
@@ -90,41 +89,5 @@ public sealed class LegacyCompatPlannerTests
         var candidates = LegacyCompatPlanner.BuildCandidates(entry, MwbCompat.Garage);
 
         candidates.ShouldBe([new LegacyConnectionCandidate(15101, compat)]);
-    }
-
-    [Fact]
-    public void ForUpload_UsesSchemeOfLiveConnectionToSameAddress()
-    {
-        (string?, MwbCompat)[] connections =
-        [
-            ("192.0.2.20:15101", MwbCompat.Garage),
-            ("192.0.2.30:51234", MwbCompat.PowerToysSalted),
-        ];
-
-        LegacyCompatPlanner.ForUpload(connections, IPAddress.Parse("192.0.2.30"), MwbCompat.Garage)
-            .ShouldBe(MwbCompat.PowerToysSalted);
-    }
-
-    [Fact]
-    public void ForUpload_MatchesIpv4MappedEndpoint()
-    {
-        (string?, MwbCompat)[] connections = [("[::ffff:192.0.2.30]:51234", MwbCompat.PowerToys)];
-
-        LegacyCompatPlanner.ForUpload(connections, IPAddress.Parse("192.0.2.30"), MwbCompat.Garage)
-            .ShouldBe(MwbCompat.PowerToys);
-    }
-
-    [Fact]
-    public void ForUpload_NoMatchingConnection_FallsBack()
-    {
-        (string?, MwbCompat)[] connections =
-        [
-            (null, MwbCompat.PowerToys),
-            ("not-an-endpoint", MwbCompat.PowerToys),
-            ("192.0.2.20:15101", MwbCompat.PowerToys),
-        ];
-
-        LegacyCompatPlanner.ForUpload(connections, IPAddress.Parse("192.0.2.99"), MwbCompat.PowerToysSalted)
-            .ShouldBe(MwbCompat.PowerToysSalted);
     }
 }

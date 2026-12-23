@@ -748,10 +748,26 @@ subconnection path above that size:
   `Unsupported`), sending our own announcement, and answering
   `ClipboardAsk` (78) — the packet type is recognized but otak-kvm neither
   sends nor reacts to it.
-- Files: `FileUploadHandler` still sends them with handshake type 69, which
-  otak-kvm peers accept and MWB does not. Towards a PowerToys 0.103 peer
-  `LegacyClipboardChannelClient.SendAsync` refuses that before it connects
-  (`NotSupportedException`): the peer would wait for our request.
+- Files (#78): `FileUploadHandler` pushes them like images, handshake type
+  79, to every peer. Two fields differ from an image:
+  - `PostAction` (offset 16 of the handshake packet) is 1, Desktop: MWB saves
+    into `Desktop\MouseWithoutBorders` and replaces a file of the same name.
+    With 0 it keeps the file in a hidden folder and puts it on the clipboard.
+  - The label is `file:\{name}`. MWB takes any label that does not start with
+    `image` or `text` for a path and keeps its last part. A bare
+    `image.png` would be clipboard content, and `file:image.png` a name with
+    a colon in it. otak-kvm up to 0.1.14 looks for `file:` and keeps the last
+    part too.
+- otak-kvm up to 0.1.14 sends files with handshake type 69 and `file:{name}`.
+  Our listener still takes that in the three older schemes.
+- "Received": MWB sends no answer. It reads to the end of the stream and closes
+  in good order; when it refuses (no live session with that machine name and
+  id) it answers the handshake and closes with our bytes unread, which resets
+  the connection. So `SendAsync` ends its writing, reads until the peer
+  closes, and checks 200 ms later that no reset followed. A reset, or 30 s
+  without progress, is `LegacyTransferNotReceivedException`. When MWB cannot
+  save a file it has read, the sender cannot see it. otak-kvm resets the
+  connection itself in that case.
 - A PowerToys 0.103 peer that connects to our 15100 with type 69 wants our
   clipboard. otak-kvm does not serve it and closes the connection (6004
   `Unsupported`).

@@ -36,6 +36,21 @@ public static class FriendlyError
         _ => LogUnexpected(ex),
     };
 
+    /// <summary>Message for a file that <c>uploadFile</c> did not send.</summary>
+    public static string DescribeUploadFailure(Exception ex) => (ex as RpcException)?.Message switch
+    {
+        FileUploadFailure.UnknownTarget =>
+            "送信先が、接続中または設定済みの PC ではありません。アドレスと接続状態を確認してください。",
+        FileUploadFailure.Unreadable =>
+            "ファイルを読み取れませんでした。ほかのアプリで開いていないか、読み取りの権限があるか確認してください。",
+        FileUploadFailure.TooLarge => "100 MB を超えるファイルは送れません。",
+        FileUploadFailure.Unreachable =>
+            "相手の PC に接続できませんでした。アドレス、ポート (TCP 15100)、相手側のファイアウォールを確認してください。",
+        FileUploadFailure.NotReceived =>
+            "相手の PC がファイルを受け取りませんでした。相手と接続中か、セキュリティコードが同じか、相手側で保存できる状態か確認してください。",
+        _ => Describe(ex),
+    };
+
     private static string LogUnexpected(Exception ex)
     {
         AppErrorLog.Write("Unexpected error shown to the user", ex);

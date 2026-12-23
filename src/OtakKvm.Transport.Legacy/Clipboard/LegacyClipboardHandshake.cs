@@ -18,6 +18,14 @@ public static class LegacyClipboardHandshake
     /// <summary>Total on-wire size of the handshake packet (64 bytes).</summary>
     public const int WireSize = LegacyDATA.BigSize;
 
+    /// <summary>
+    /// <see cref="LegacyDATA.PostAction"/> of a push whose file goes to the
+    /// receiver's <c>Desktop\MouseWithoutBorders</c> folder
+    /// (<c>ClipboardPostAction.Desktop</c>). With 0 MWB keeps the file in a
+    /// hidden folder and only puts it on the clipboard.
+    /// </summary>
+    public const uint SaveToDesktopFolder = 1;
+
     /// <summary>The 15100 clipboard connection, for <see cref="MwbSecureStreams"/>.</summary>
     public static MwbChannel Channel { get; } = new(Purpose: 1, IsHandshakePacketHead);
 

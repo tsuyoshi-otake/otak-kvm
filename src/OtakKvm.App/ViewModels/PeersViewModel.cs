@@ -733,7 +733,7 @@ public sealed partial class PeersViewModel : ObservableObject, IAutoRefreshable
         }
         catch (Exception ex)
         {
-            FileNotice.Show($"{SentPrefix(sent)}{FriendlyError.Describe(ex)}", InfoBarSeverity.Error);
+            FileNotice.Show($"{SentPrefix(sent)}{FriendlyError.DescribeUploadFailure(ex)}", InfoBarSeverity.Error);
         }
         finally
         {

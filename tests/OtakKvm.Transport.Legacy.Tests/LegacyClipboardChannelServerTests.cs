@@ -87,7 +87,7 @@ public sealed class LegacyClipboardChannelServerTests
 
         var wrong = SenderContext with { SecurityCode = "other-test-code-98765" };
         await Should.ThrowAsync<Exception>(() => new LegacyClipboardChannelClient(wrong).SendAsync(
-            server.EndPoint, LegacyClipboardHeader.ForFile(4, "a.txt"), new byte[4], push: true, ct: cts.Token));
+            server.EndPoint, LegacyClipboardHeader.ForFile(4, "a.txt"), new byte[4], cts.Token));
 
         var entry = await SingleRejectionAsync(cts.Token);
         entry.Prop<string>("Reason").ShouldBe("UnknownScheme");
@@ -242,7 +242,8 @@ public sealed class LegacyClipboardChannelServerTests
                 ? throw new InvalidOperationException("handler failure")
                 : Task.CompletedTask);
 
-        await SendFileAsync(server.EndPoint, "first.bin", 10, cts.Token);
+        await Should.ThrowAsync<LegacyTransferNotReceivedException>(
+            () => SendFileAsync(server.EndPoint, "first.bin", 10, cts.Token));
         await SendFileAsync(server.EndPoint, "second.bin", 20, cts.Token);
         var transfer = await server.NextAsync(cts.Token);
         while (!_log.Entries.Any(e => e.Exception is InvalidOperationException))
@@ -253,6 +254,119 @@ public sealed class LegacyClipboardChannelServerTests
         transfer.Header.FileName.ShouldBe("second.bin");
         server.Received.Reader.TryRead(out _).ShouldBeFalse();
         _log.Entries.ShouldContain(e => e.Level == LogLevel.Warning && e.Exception is InvalidOperationException);
+    }
+
+    // The handler could not keep the content (no signed-in user, disk full).
+    [Fact]
+    public async Task TransferThatIsNotKept_FailsForTheSender()
+    {
+        using var cts = Timeout(TimeSpan.FromSeconds(20));
+        foreach (var compat in Enum.GetValues<MwbCompat>())
+        {
+            await using var server = new LegacyClipboardChannelServer(ServerContext, new IPEndPoint(IPAddress.Loopback, 0), _log);
+            server.Start();
+            using var stop = CancellationTokenSource.CreateLinkedTokenSource(cts.Token);
+            var run = server.RunAsync((_, _) => Task.FromResult(false), stop.Token);
+
+            await Should.ThrowAsync<LegacyTransferNotReceivedException>(
+                () => new LegacyClipboardChannelClient(SenderContext with { Compat = compat }).SendAsync(
+                    server.LocalEndPoint, LegacyClipboardHeader.ForFile(100, "a.bin"), new byte[100], cts.Token),
+                $"{compat}");
+
+            await stop.CancelAsync();
+            await run;
+        }
+    }
+
+    // The service stops while the file is being saved.
+    [Fact]
+    public async Task TransferCutOffByAStop_FailsForTheSender()
+    {
+        using var cts = Timeout(TimeSpan.FromSeconds(20));
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(cts.Token);
+        await using var server = new LegacyClipboardChannelServer(ServerContext, new IPEndPoint(IPAddress.Loopback, 0), _log);
+        server.Start();
+        var run = server.RunAsync(
+            async (_, ct) =>
+            {
+                await stop.CancelAsync();
+                ct.ThrowIfCancellationRequested();
+                return true;
+            },
+            stop.Token);
+
+        await Should.ThrowAsync<LegacyTransferNotReceivedException>(
+            () => SendFileAsync(server.LocalEndPoint, "a.bin", 100, cts.Token));
+        await run;
+    }
+
+    // An MWB that is busy with another transfer answers the handshake and then
+    // neither reads nor closes. The large payload blocks in a write, the small
+    // one while waiting for the close. A receiver may also never answer at all.
+    [Theory]
+    [InlineData(10, true)]
+    [InlineData(20_000_000, true)]
+    [InlineData(10, false)]
+    public async Task ReceiverThatStopsTakingPart_FailsAfterTheStallTimeout(int bytes, bool answers)
+    {
+        using var cts = Timeout(TimeSpan.FromSeconds(20));
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        using var done = CancellationTokenSource.CreateLinkedTokenSource(cts.Token);
+        var receiver = Task.Run(
+            async () =>
+            {
+                using var tcp = await listener.AcceptTcpClientAsync(cts.Token);
+                if (answers)
+                {
+                    var streams = await MwbSecureStreams.AcceptAsync(
+                        tcp.GetStream(), Code, MwbCompat.Garage, LegacyClipboardHandshake.Channel, ct: cts.Token);
+                    await LegacyClipboardHandshake.ExchangeAsync(
+                        streams.EncryptStream, streams.DecryptStream, LegacyClipboardHandshake.Build(new MachineId(1), "MWB"), cts.Token);
+                }
+
+                await Task.Delay(System.Threading.Timeout.Infinite, done.Token).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            },
+            cts.Token);
+        var stall = TimeSpan.FromSeconds(1);
+        var stopwatch = Stopwatch.StartNew();
+
+        await Should.ThrowAsync<LegacyTransferNotReceivedException>(
+            () => new LegacyClipboardChannelClient(SenderContext, stallTimeout: stall).SendAsync(
+                (IPEndPoint)listener.LocalEndpoint, LegacyClipboardHeader.ForFile(bytes, "a.bin"), new byte[bytes], cts.Token));
+
+        stopwatch.Elapsed.ShouldBeGreaterThan(stall - TimeSpan.FromMilliseconds(100));
+        await done.CancelAsync();
+        await receiver;
+    }
+
+    [Fact]
+    public async Task SendingToAClosedPort_IsASocketError_NotARefusal()
+    {
+        using var cts = Timeout(TimeSpan.FromSeconds(20));
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var endpoint = (IPEndPoint)listener.LocalEndpoint;
+        listener.Stop();
+
+        await Should.ThrowAsync<SocketException>(() => SendFileAsync(endpoint, "a.bin", 1, cts.Token));
+    }
+
+    // otak-kvm up to 0.1.14 sends a file as handshake type 69 and "file:" + name.
+    [Fact]
+    public async Task FileFromAnOlderOtakKvm_IsStillReceived()
+    {
+        using var cts = Timeout(TimeSpan.FromSeconds(20));
+        await using var server = RunningClipboardServer.Start(ServerContext, _log);
+
+        await using (var sender = await RawSender.ConnectAsync(server.EndPoint, cts.Token, push: false))
+        {
+            await sender.WriteAsync(new LegacyClipboardHeader(16, "file:report.txt").ToBytes(), cts.Token);
+            await sender.WriteAsync(new byte[16], cts.Token);
+            await sender.ReadUntilClosedAsync(cts.Token);
+        }
+
+        (await server.NextAsync(cts.Token)).Header.FileName.ShouldBe("report.txt");
     }
 
     [Fact]
@@ -274,7 +388,7 @@ public sealed class LegacyClipboardChannelServerTests
 
     private static Task SendFileAsync(IPEndPoint endpoint, string name, int bytes, CancellationToken ct) =>
         new LegacyClipboardChannelClient(SenderContext).SendAsync(
-            endpoint, LegacyClipboardHeader.ForFile(bytes, name), new byte[bytes], push: true, ct: ct);
+            endpoint, LegacyClipboardHeader.ForFile(bytes, name), new byte[bytes], ct);
 
     // The rejection is logged after the socket closes, so the sender can see
     // the close first.
@@ -308,13 +422,13 @@ public sealed class LegacyClipboardChannelServerTests
             _streams = streams;
         }
 
-        public static async Task<RawSender> ConnectAsync(IPEndPoint endpoint, CancellationToken ct)
+        public static async Task<RawSender> ConnectAsync(IPEndPoint endpoint, CancellationToken ct, bool push = true)
         {
             var tcp = new TcpClient { NoDelay = true };
             await tcp.ConnectAsync(endpoint, ct);
             var streams = await MwbSecureStreams.OpenAsync(
                 tcp.GetStream(), Code, MwbCompat.Garage, LegacyClipboardHandshake.Channel, ct);
-            var outgoing = LegacyClipboardHandshake.Build(SenderContext.SelfId, SenderContext.SelfName, push: true);
+            var outgoing = LegacyClipboardHandshake.Build(SenderContext.SelfId, SenderContext.SelfName, push);
             await LegacyClipboardHandshake.ExchangeAsync(streams.EncryptStream, streams.DecryptStream, outgoing, ct);
             return new RawSender(tcp, streams);
         }
@@ -383,7 +497,7 @@ internal sealed class RunningClipboardServer : IAsyncDisposable
                     await onTransfer(transfer);
                 }
 
-                Received.Writer.TryWrite(transfer);
+                return Received.Writer.TryWrite(transfer);
             },
             _stop.Token);
     }

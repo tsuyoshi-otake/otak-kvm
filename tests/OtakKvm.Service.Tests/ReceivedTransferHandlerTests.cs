@@ -39,7 +39,7 @@ public sealed class ReceivedTransferHandlerTests : IDisposable
     [Fact]
     public async Task File_IsSaved_AndLoggedWithoutItsName()
     {
-        await Handler(_dir).HandleAsync(FileTransfer(SecretName, 12), TestContext.Current.CancellationToken);
+        (await Handler(_dir).HandleAsync(FileTransfer(SecretName, 12), TestContext.Current.CancellationToken)).ShouldBeTrue();
 
         File.Exists(Path.Combine(_dir, SecretName)).ShouldBeTrue();
         var entry = _log.WithId(6006).ShouldHaveSingleItem();
@@ -53,7 +53,7 @@ public sealed class ReceivedTransferHandlerTests : IDisposable
     [Fact]
     public async Task UnsafeName_IsNotSaved_AndLoggedAsUnsafeName()
     {
-        await Handler(_dir).HandleAsync(FileTransfer("CON", 3), TestContext.Current.CancellationToken);
+        (await Handler(_dir).HandleAsync(FileTransfer("CON", 3), TestContext.Current.CancellationToken)).ShouldBeFalse();
 
         Directory.Exists(_dir).ShouldBeFalse();
         var entry = _log.WithId(6006).ShouldHaveSingleItem();
@@ -68,7 +68,7 @@ public sealed class ReceivedTransferHandlerTests : IDisposable
         var notAFolder = Path.Combine(_dir, "blocker");
         await File.WriteAllTextAsync(notAFolder, "keep", TestContext.Current.CancellationToken);
 
-        await Handler(notAFolder).HandleAsync(FileTransfer(SecretName, 3), TestContext.Current.CancellationToken);
+        (await Handler(notAFolder).HandleAsync(FileTransfer(SecretName, 3), TestContext.Current.CancellationToken)).ShouldBeFalse();
 
         var entry = _log.WithId(6006).ShouldHaveSingleItem();
         entry.Level.ShouldBe(LogLevel.Warning);
@@ -83,7 +83,7 @@ public sealed class ReceivedTransferHandlerTests : IDisposable
     {
         var handler = Handler(new NoUserLocation());
 
-        await handler.HandleAsync(FileTransfer(SecretName, 7), TestContext.Current.CancellationToken);
+        (await handler.HandleAsync(FileTransfer(SecretName, 7), TestContext.Current.CancellationToken)).ShouldBeFalse();
 
         Directory.Exists(_dir).ShouldBeFalse();
         var entry = _log.WithId(6006).ShouldHaveSingleItem();
@@ -108,7 +108,7 @@ public sealed class ReceivedTransferHandlerTests : IDisposable
     {
         var handler = Handler(new FailingLocation(failure));
 
-        await handler.HandleAsync(FileTransfer(SecretName, 3), TestContext.Current.CancellationToken);
+        (await handler.HandleAsync(FileTransfer(SecretName, 3), TestContext.Current.CancellationToken)).ShouldBeFalse();
 
         var entry = _log.WithId(6006).ShouldHaveSingleItem();
         entry.Level.ShouldBe(LogLevel.Warning);
@@ -136,7 +136,7 @@ public sealed class ReceivedTransferHandlerTests : IDisposable
     {
         var transfer = new LegacyClipboardTransfer(new LegacyClipboardHeader(5, label), new byte[5], Peer, "peer");
 
-        await Handler(_dir).HandleAsync(transfer, TestContext.Current.CancellationToken);
+        (await Handler(_dir).HandleAsync(transfer, TestContext.Current.CancellationToken)).ShouldBeFalse();
 
         Directory.Exists(_dir).ShouldBeFalse();
         var entry = _log.WithId(6003).ShouldHaveSingleItem();
@@ -153,7 +153,7 @@ public sealed class ReceivedTransferHandlerTests : IDisposable
     {
         var png = PngSample.OfLength(2_000_000);
 
-        await Handler(_dir).HandleAsync(ImageTransfer(png), TestContext.Current.CancellationToken);
+        (await Handler(_dir).HandleAsync(ImageTransfer(png), TestContext.Current.CancellationToken)).ShouldBeTrue();
 
         var image = _images.ShouldHaveSingleItem();
         image.Origin.ShouldBe(Peer);
@@ -177,7 +177,7 @@ public sealed class ReceivedTransferHandlerTests : IDisposable
             _ => PngSample.OfLength(),
         };
 
-        await Handler(_dir).HandleAsync(ImageTransfer(payload), TestContext.Current.CancellationToken);
+        (await Handler(_dir).HandleAsync(ImageTransfer(payload), TestContext.Current.CancellationToken)).ShouldBeFalse();
 
         _images.ShouldBeEmpty();
         var entry = _log.WithId(6003).ShouldHaveSingleItem();

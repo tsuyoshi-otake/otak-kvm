@@ -315,11 +315,15 @@ public sealed class OtakKvmServiceClient : IAsyncDisposable
 
     /// <summary>
     /// Ask the Service to push <paramref name="path"/> to the peer at
-    /// <paramref name="host"/>:<paramref name="port"/> (default 15100) over
-    /// the MWB clipboard subconnection with label <c>file:{name}</c>.
-    /// The receiver writes it into the Downloads\otak-kvm folder of the
-    /// user signed in there.
+    /// <paramref name="host"/> over the MWB clipboard subconnection, on
+    /// <paramref name="port"/> or the port that peer uses. An otak-kvm peer
+    /// saves it into <c>Downloads\otak-kvm</c> of the user signed in there,
+    /// MWB into <c>Desktop\MouseWithoutBorders</c>.
     /// </summary>
+    /// <returns>True once the peer has taken the file; false when the Service
+    /// has no security code for that peer.</returns>
+    /// <exception cref="RpcException">Not sent; the message is one of
+    /// <see cref="FileUploadFailure"/>.</exception>
     public Task<bool> UploadFileAsync(
         string host, string path, int? port = null,
         CancellationToken ct = default)

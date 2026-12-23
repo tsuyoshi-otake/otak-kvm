@@ -563,6 +563,27 @@ public class PeersViewModelTests
         vm.FileNotice.Text.ShouldNotContain("送信しました");
     }
 
+    [Theory]
+    [InlineData(FileUploadFailure.UnknownTarget, "送信先")]
+    [InlineData(FileUploadFailure.Unreadable, "読み取れません")]
+    [InlineData(FileUploadFailure.TooLarge, "100 MB")]
+    [InlineData(FileUploadFailure.Unreachable, "接続できません")]
+    [InlineData(FileUploadFailure.NotReceived, "受け取りませんでした")]
+    public async Task Upload_ThatFails_SaysWhyInJapanese(string failure, string expected)
+    {
+        await using var service = new FakePeersService { UploadFailure = failure };
+        using var _pipe = ServiceConnection.UsePipe(service.Pipe);
+        using var temp = new TempFile();
+        var vm = NewViewModel();
+        vm.FileTargetHost = "192.0.2.10";
+
+        await vm.UploadFilesAsync([temp.Path]);
+
+        vm.FileNotice.Severity.ShouldBe(InfoBarSeverity.Error);
+        vm.FileNotice.Text.ShouldContain(expected);
+        vm.FileNotice.Text.ShouldNotContain(failure);
+    }
+
     [Fact]
     public async Task Upload_ServiceDown_ShowsTheServiceUnavailableText()
     {
@@ -678,6 +699,8 @@ public class PeersViewModelTests
 
         public bool UploadResult { get; set; } = true;
 
+        public string? UploadFailure { get; set; }
+
         public int BeginInviteCalls => Volatile.Read(ref _beginInviteCalls);
 
         public int CancelInviteCalls => Volatile.Read(ref _cancelInviteCalls);
@@ -749,7 +772,9 @@ public class PeersViewModelTests
             {
                 Interlocked.Increment(ref _uploadCalls);
                 LastUploadHost = p?.GetProperty("host").GetString();
-                return Task.FromResult(UploadResult);
+                return UploadFailure is null
+                    ? Task.FromResult(UploadResult)
+                    : throw new InvalidOperationException(UploadFailure);
             });
         }
     }

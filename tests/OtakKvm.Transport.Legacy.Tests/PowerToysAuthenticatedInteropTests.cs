@@ -334,6 +334,7 @@ public sealed class PowerToysAuthenticatedInteropTests
         var received = new MemoryStream();
         await reference.CopyToAsync(received, cts.Token); // ends only at the end record
         received.ToArray().AsSpan().SequenceEqual(png).ShouldBeTrue();
+        tcp.Close();
         (await LoggedAsync(6007, cts.Token)).Prop<int>("Bytes").ShouldBe(png.Length);
     }
 
@@ -375,19 +376,38 @@ public sealed class PowerToysAuthenticatedInteropTests
         }
     }
 
-    // A 0.103 peer that is not told of a push waits for our side to ask.
-    [Fact]
-    public async Task FileForSuchAPeer_IsRefusedBeforeDialling()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task File_IsTakenByTheReference_OrNotReportedAsSent(bool taken)
     {
         using var cts = Deadline();
         using var listener = new TcpListener(IPAddress.Loopback, 0);
         listener.Start();
-        var client = new LegacyClipboardChannelClient(Lite(MwbCompat.PowerToysAuthenticated));
+        var sending = new LegacyClipboardChannelClient(Lite(MwbCompat.PowerToysAuthenticated)).SendAsync(
+            (IPEndPoint)listener.LocalEndpoint, LegacyClipboardHeader.ForFile(3, "a.txt"), new byte[] { 1, 2, 3 }, cts.Token);
 
-        await Should.ThrowAsync<NotSupportedException>(() => client.SendAsync(
-            (IPEndPoint)listener.LocalEndpoint, LegacyClipboardHeader.ForFile(3, "a.txt"), new byte[3], push: false, cts.Token));
+        using var tcp = await listener.AcceptTcpClientAsync(cts.Token);
+        await using var reference = await PowerToysAuthenticatedReference.OpenAsync(
+            tcp.GetStream(), Code, isClient: false, isClipboard: true, cts.Token);
+        (await ShakeHandsAsync(reference, LegacyPackageType.Clipboard, cts.Token)).ShouldBe(LegacyPackageType.ClipboardPush);
+        if (!taken)
+        {
+            tcp.Close(); // no session with this machine
+            await Should.ThrowAsync<LegacyTransferNotReceivedException>(() => sending);
+            return;
+        }
 
-        listener.Pending().ShouldBeFalse();
+        await reference.CompleteWritingAsync(cts.Token);
+        var header = new byte[LegacyClipboardHeader.WireSize];
+        await reference.ReadExactlyAsync(header, cts.Token);
+        LegacyClipboardHeader.TryParse(header).ShouldBe(new LegacyClipboardHeader(3, @"file:\a.txt"));
+        var received = new MemoryStream();
+        await reference.CopyToAsync(received, cts.Token);
+        received.ToArray().ShouldBe(new byte[] { 1, 2, 3 });
+        sending.IsCompleted.ShouldBeFalse();
+        tcp.Close();
+        await sending;
     }
 
     // ---- helpers --------------------------------------------------------------

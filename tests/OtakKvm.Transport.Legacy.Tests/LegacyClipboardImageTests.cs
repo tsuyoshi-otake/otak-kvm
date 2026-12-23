@@ -194,6 +194,26 @@ public sealed class LegacyClipboardImageTests
         sent.Prop<MachineId>("PeerId").ShouldBe(Mwb);
     }
 
+    [Fact]
+    public async Task LargerImage_ThatThePeerDoesNotTake_IsLoggedAsNotReceived()
+    {
+        using var cts = new CancellationTokenSource(Deadline);
+        var log = new ListLogger();
+        await using var clipboard = RunningClipboardServer.Start(
+            Lite(Mwb), onTransfer: _ => throw new InvalidOperationException("not kept"));
+        await using var server = new LegacyTcpServer(Context(Mwb), new IPEndPoint(IPAddress.Loopback, 0));
+        server.Start();
+        await using var peer = await LegacyPeer.ConnectAsync(
+            "127.0.0.1", server.LocalEndPoint.Port, Context(Self, clipboard.EndPoint.Port), log, cts.Token);
+
+        await peer.SendAsync(PngSample.Event(Self, PngSample.OfLength(Inline + 1)), cts.Token);
+
+        var dropped = await LoggedAsync(log, 6003, cts.Token);
+        dropped.Level.ShouldBe(LogLevel.Warning);
+        dropped.Prop<string>("Reason").ShouldBe("NotReceived");
+        log.WithId(6007).ShouldBeEmpty();
+    }
+
     // MWB receives only when the handshake says ClipboardPush (79); after any
     // other it sends its own clipboard. Our own server takes both.
     [Fact]
