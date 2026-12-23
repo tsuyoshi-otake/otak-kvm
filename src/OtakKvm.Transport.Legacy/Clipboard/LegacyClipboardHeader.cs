@@ -38,14 +38,18 @@ public sealed record LegacyClipboardHeader(long DataSize, string Label)
     public const long MaxDataSize = 100L * 1024 * 1024;
 
     private const string FilePrefix = "file:";
+    private const string ImageLabel = "image";
 
     /// <summary>The header of a file transfer: the label is <c>file:</c> and the name.</summary>
     public static LegacyClipboardHeader ForFile(long dataSize, string fileName) =>
         new(dataSize, FilePrefix + fileName);
 
+    /// <summary>The header of an image transfer, as MWB writes it.</summary>
+    public static LegacyClipboardHeader ForImage(long dataSize) => new(dataSize, ImageLabel);
+
     public LegacyClipboardKind Kind =>
         Label.StartsWith(FilePrefix, StringComparison.Ordinal) ? LegacyClipboardKind.File
-        : Label.StartsWith("image", StringComparison.Ordinal) ? LegacyClipboardKind.Image
+        : Label.StartsWith(ImageLabel, StringComparison.Ordinal) ? LegacyClipboardKind.Image
         : Label.StartsWith("text", StringComparison.Ordinal) ? LegacyClipboardKind.Text
         : LegacyClipboardKind.Other;
 

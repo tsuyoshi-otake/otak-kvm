@@ -123,7 +123,7 @@ public static class KvmLogEvents
     /// <summary>Warning. A peer's send queue is full (the connection is not keeping up): mouse moves merge into the last queued one until half the queue is written; keys and buttons are never dropped. Once per episode. PeerId, Kind, Capacity.</summary>
     public static readonly EventId SendQueueBackedUp = new(1032, nameof(SendQueueBackedUp));
 
-    /// <summary>Warning for SubnetPolicy and Error, Information otherwise. The legacy listener closed an inbound connection before it became a session. One line per source and 60 s. Endpoint, Reason (SubnetPolicy | SourceCoolingDown | SourceBusy | ServerBusy | DetectTimeout | UnknownScheme | ClosedDuringSetup | HandshakeTimeout | PeerClosed | NonceMismatch | TooManyInvalidPackets | Reflected | Error), ElapsedMs, NotLogged (that source's rejections left out since its previous line), Exception (Error only).</summary>
+    /// <summary>Warning for SubnetPolicy and Error, Information otherwise. The legacy listener closed an inbound connection before it became a session. One line per source and 60 s. Endpoint, Reason (SubnetPolicy | SourceCoolingDown | SourceBusy | ServerBusy | DetectTimeout | UnknownScheme | SecurityCodeMismatch | ClosedDuringSetup | HandshakeTimeout | PeerClosed | NonceMismatch | TooManyInvalidPackets | InvalidIdentification | Malformed | Reflected | Error), ElapsedMs, NotLogged (that source's rejections left out since its previous line), Exception (Error only).</summary>
     public static readonly EventId InboundRejected = new(1033, nameof(InboundRejected));
 
     /// <summary>Information. The legacy listener finished the handshake with an inbound client; the session goes to the bridge next. Endpoint, PeerId, Name, Compat, ElapsedMs.</summary>
@@ -289,16 +289,16 @@ public static class KvmLogEvents
 
     // ---- 6xxx: clipboard ---------------------------------------------------
 
-    /// <summary>Information. Remote clipboard text was handed to the user session. Origin, Chars. Never the text.</summary>
+    /// <summary>Information. Remote clipboard text or an image was handed to the user session. Origin, Chars (text) or Bytes (image). Never the content.</summary>
     public static readonly EventId ClipboardReceived = new(6001, nameof(ClipboardReceived));
 
-    /// <summary>Information. Local clipboard text from the user session was sent to the peers. Chars. Never the text.</summary>
+    /// <summary>Information. Local clipboard text or an image from the user session was sent to the peers. Chars (text) or Bytes (image). Never the content.</summary>
     public static readonly EventId ClipboardPublished = new(6002, nameof(ClipboardPublished));
 
-    /// <summary>Warning. Clipboard text was not shared. Direction (Inbound | Outbound), Reason (Disabled | TooLarge | Undecodable | NoUserSession | Unsupported), Size (chars, or payload bytes for TooLarge / Undecodable on the wire and for Unsupported 15100 transfers). Never the text.</summary>
+    /// <summary>Warning; Information for NoPeer, and for Unsupported, Superseded and SessionEnded of an image transfer. Clipboard text or an image was not shared. Direction (Inbound | Outbound), Reason (Disabled | TooLarge | Undecodable | NoUserSession | NoPeer | Unsupported | UnknownPeer | PeerUnreachable | TransferTimeout | Superseded | SessionEnded), Size (chars for text, bytes for images and on the wire), Kind and PeerId where one peer is concerned. Never the content.</summary>
     public static readonly EventId ClipboardDropped = new(6003, nameof(ClipboardDropped));
 
-    /// <summary>Warning for SubnetPolicy, TooLarge and Error, Information otherwise. A connection to the MWB clipboard/file port (15100) ended without a transfer. One line per source and 60 s. Endpoint, Reason (SubnetPolicy | SourceCoolingDown | SourceBusy | ServerBusy | SetupTimeout | UnknownScheme | Malformed | TooLarge | IdleTimeout | TransferTimeout | PeerClosed | Error), ElapsedMs, NotLogged (that source's rejections left out since its previous line), Exception (Error only). Never the label.</summary>
+    /// <summary>Warning for SubnetPolicy, TooLarge and Error, Information otherwise. A connection to the MWB clipboard/file port (15100) ended without a transfer. One line per source and 60 s. Endpoint, Reason (SubnetPolicy | SourceCoolingDown | SourceBusy | ServerBusy | SetupTimeout | UnknownScheme | SecurityCodeMismatch | Unsupported | Malformed | TooLarge | IdleTimeout | TransferTimeout | PeerClosed | Error), ElapsedMs, NotLogged (that source's rejections left out since its previous line), Exception (Error only). Never the label.</summary>
     public static readonly EventId ClipboardTransferRejected = new(6004, nameof(ClipboardTransferRejected));
 
     /// <summary>Information. A complete transfer arrived on the MWB clipboard/file port (15100). Kind (Text | Image | File | Other), Bytes, PeerId, Name, Compat, ElapsedMs. Never the label, file name or content.</summary>
@@ -306,6 +306,9 @@ public static class KvmLogEvents
 
     /// <summary>Information when saved, Warning otherwise. What happened to a file received on 15100; it is written as the user signed in to the agent's session, into their Downloads\otak-kvm. Outcome (Saved | UnsafeName | NoUserSession | WriteFailed), PeerId, Bytes, ExceptionType and ErrorCode (an HRESULT) for WriteFailed only (never the message, which names the path). Never the file name or path.</summary>
     public static readonly EventId ReceivedFile = new(6006, nameof(ReceivedFile));
+
+    /// <summary>Information. A clipboard image was sent to a peer's MWB clipboard port (15100). Kind, Bytes, PeerId, ElapsedMs. Never the content.</summary>
+    public static readonly EventId ClipboardTransferSent = new(6007, nameof(ClipboardTransferSent));
 
     // ---- 9xxx: health ------------------------------------------------------
 

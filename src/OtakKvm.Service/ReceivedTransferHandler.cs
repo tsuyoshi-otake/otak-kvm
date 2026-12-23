@@ -2,6 +2,7 @@ using System.ComponentModel;
 using System.Runtime.InteropServices;
 using System.Security;
 using Microsoft.Extensions.Logging;
+using OtakKvm.Core;
 using OtakKvm.Core.Diagnostics;
 using OtakKvm.Transport.Legacy.Clipboard;
 
@@ -12,12 +13,18 @@ namespace OtakKvm.Service;
 /// clipboard/file port (15100): files are saved by
 /// <see cref="ReceivedFileStore"/> into the signed-in user's folder that
 /// <see cref="IReceivedFilesLocation"/> gives (<see cref="KvmLogEvents.ReceivedFile"/>),
-/// text and images are not supported on this port yet and are dropped
-/// (<see cref="KvmLogEvents.ClipboardDropped"/>). The logs carry the
-/// outcome, the peer and the size, never the name, the path or the
-/// content.
+/// a clipboard image goes to <c>deliverImage</c>, and text is not supported on
+/// this port and is dropped (<see cref="KvmLogEvents.ClipboardDropped"/>).
+/// The logs carry the outcome, the peer and the size, never the name, the
+/// path or the content.
 /// </summary>
-internal sealed class ReceivedTransferHandler(ILogger logger, IReceivedFilesLocation location)
+/// <param name="deliverImage">Routes an image as coming from the machine that
+/// sent it; false when that machine has no MWB session with this one.</param>
+internal sealed class ReceivedTransferHandler(
+    ILogger logger,
+    IReceivedFilesLocation location,
+    IOtakKvmClock clock,
+    Func<ClipboardImageEvent, bool> deliverImage)
 {
     /// <summary>Handle one transfer. Never throws for a failed save; cancellation propagates.</summary>
     public async Task HandleAsync(LegacyClipboardTransfer transfer, CancellationToken ct)
@@ -26,10 +33,14 @@ internal sealed class ReceivedTransferHandler(ILogger logger, IReceivedFilesLoca
         var bytes = transfer.Payload.Length;
         if (transfer.Header.FileName is not { } peerName)
         {
-            logger.LogWarning(
-                KvmLogEvents.ClipboardDropped,
-                "Clipboard transfer not shared: {Direction} {Reason}, {Size} bytes",
-                "Inbound", "Unsupported", bytes);
+            if (RefusalOfClipboard(transfer) is { } refusal)
+            {
+                logger.LogWarning(
+                    KvmLogEvents.ClipboardDropped,
+                    "Clipboard transfer not shared: {Direction} {Reason}, {Size} bytes",
+                    "Inbound", refusal, bytes);
+            }
+
             return;
         }
 
@@ -74,6 +85,24 @@ internal sealed class ReceivedTransferHandler(ILogger logger, IReceivedFilesLoca
             KvmLogEvents.ReceivedFile,
             "Received file from {PeerId}: {Outcome}, {Bytes} bytes",
             transfer.PeerId, "Saved", bytes);
+    }
+
+    // Delivers an image; otherwise the reason why the transfer was not shared.
+    private string? RefusalOfClipboard(LegacyClipboardTransfer transfer)
+    {
+        if (transfer.Header.Kind != LegacyClipboardKind.Image)
+        {
+            return "Unsupported";
+        }
+
+        var image = LegacyClipboardImage.TryCreate(
+            transfer.Payload, transfer.PeerId, MachineId.None, clock.UnixNanosNow(), sequence: 0, out var failure);
+        if (image is null)
+        {
+            return failure == MwbClipboardDecodeFailure.TooLarge ? "TooLarge" : "Undecodable";
+        }
+
+        return deliverImage(image) ? null : "UnknownPeer";
     }
 
     // An HRESULT for every failure. Win32Exception keeps its Win32 code in

@@ -24,9 +24,12 @@ public enum SendQueueResult
 /// move merges into a move queued right before it (an absolute move
 /// replaces it, relative deltas add up) instead of adding an entry, so
 /// pointer motion never grows a backed-up queue and the cursor still ends
-/// where it should. Keys, buttons, wheel, clipboard and every other event
-/// are always queued, since losing one leaves a key or button stuck; a
+/// where it should. Keys, buttons, wheel, clipboard text and every other
+/// event are always queued, since losing one leaves a key or button stuck; a
 /// connection that stays blocked has to be ended by its transport instead.
+/// A clipboard image still waiting is dropped when newer clipboard content
+/// for the same target is queued: only the last content counts, and images
+/// of several MiB would otherwise pile up behind a slow connection.
 /// </summary>
 public sealed class PeerSendQueue
 {
@@ -76,6 +79,11 @@ public sealed class PeerSendQueue
                 return SendQueueResult.OverflowStarted;
             }
 
+            if (evt is ClipboardTextEvent or ClipboardImageEvent)
+            {
+                RemoveWaitingImages(evt.Target);
+            }
+
             _items.AddLast(evt);
             _available.Release();
             return SendQueueResult.Queued;
@@ -123,6 +131,22 @@ public sealed class PeerSendQueue
 
             _completed = true;
             _available.Release();
+        }
+    }
+
+    // Under _gate. The signal of a removed entry stays set; DequeueAsync
+    // finds nothing for it and waits again.
+    private void RemoveWaitingImages(MachineId target)
+    {
+        for (var node = _items.First; node is not null;)
+        {
+            var next = node.Next;
+            if (node.Value is ClipboardImageEvent && node.Value.Target == target)
+            {
+                _items.Remove(node);
+            }
+
+            node = next;
         }
     }
 

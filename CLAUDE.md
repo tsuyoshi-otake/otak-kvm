@@ -105,7 +105,10 @@ origin-id + timestamp + sequence TTL cache (`OriginCache`, default 2s) and
 drops remote events whose origin is this host, to prevent A→B→A echo when a
 host is bridging. Timestamps only have millisecond resolution, so the
 router numbers local events (`InputEvent.Sequence`) and the Legacy transport
-copies MWB's `DATA.Id`; local events are never checked against the cache. When you add a new event type, make
+copies MWB's `DATA.Id`; local events are never checked against the cache.
+Clipboard content loses origin, timestamp and sequence on every MWB hop, so
+`OtakKvm.Core/ClipboardLoopGuard.cs` recognises a loop by content hash
+instead, and only while more than one peer is connected. When you add a new event type, make
 sure both transports can round-trip it and that the router dispatches it
 correctly in all three cases: local-originated broadcast, local-originated
 targeted, and remote-originated forwarding.
@@ -209,8 +212,9 @@ for input hook / tray UX behaviour. Expect to consult it often.
   (57 packet types), `App/Core/Encryption.cs` (AES-CBC + magic number),
   `App/Class/SocketStuff.cs` (connect/reconnect loop), `App/Class/InputHook.cs`
   (WH_MOUSE_LL / WH_KEYBOARD_LL), `App/Form/frmScreen.cs` (NotifyIcon usage).
-- The on-wire format has been stable since 2008, so MWB 1.x (XP SP3) is
-  still a supported interop target — see `docs/DESIGN.md` §6.2.
+- The packet format has been stable since 2008, so MWB 1.x (XP SP3) is
+  still a supported interop target — see `docs/DESIGN.md` §6.2. PowerToys
+  0.103 (tag v0.103.3551) replaced the encryption and the handshake.
 - When porting MWB code, preserve the MIT attribution in `LICENSE`
   (already present).
 
@@ -238,13 +242,34 @@ something already exists:
   `setEasyMouseMode`; Ctrl+Alt+E swaps only Enable and Disable, as MWB);
   `OtakKvm.Input/State/EasyMouseState.cs` reads it on every edge hit
 - MWB clipboard / file transfer: `OtakKvm.Transport.Legacy/Clipboard/`
-  (header + handshake + channel client/server). The 15100 server's
-  limits (100 MB, setup / idle / whole-transfer deadlines, 4 at once)
-  are `LegacyClipboardLimits`; `OtakKvm.Service/ReceivedTransferHandler.cs`
-  saves `file:*` labels through `ReceivedFileStore` (safe name, never
-  overwrites) into the signed-in user's `Downloads\otak-kvm\`; the
-  installed agent (SYSTEM) writes it as that user through
-  `ReceivedFilesLocation.cs` (`WTSQueryUserToken` + impersonation).
+  (header + handshake + channel client/server). Text and images up to 1 MiB
+  go inline on the 15101 control connection (`LegacyClipboardFraming`); a
+  larger image is pushed to the peer's 15100 instead, never announced
+  (`LegacyImageChannel.Push`), and an image a peer announces is pulled from
+  its 15100 (`LegacyClipboardPulls`, one pull per machine, newest
+  announcement wins). The 15100 server's limits (100 MB, setup / idle /
+  whole-transfer deadlines, 4 at once) are `LegacyClipboardLimits`;
+  `OtakKvm.Service/ReceivedTransferHandler.cs` saves `file:*` labels
+  through `ReceivedFileStore` (safe name, never overwrites) into the
+  signed-in user's `Downloads\otak-kvm\`; the installed agent (SYSTEM)
+  writes it as that user through `ReceivedFilesLocation.cs`
+  (`WTSQueryUserToken` + impersonation). MWB receives only on a handshake
+  of type 79 (`push: true`); `FileUploadHandler` still sends 69, so files
+  reach otak-kvm peers but not MWB; towards a PowerToys 0.103 peer the send
+  fails with an error before it connects. Text and files over the pull path,
+  sending our own announcement, and answering `ClipboardAsk` are not
+  implemented.
+- MWB encryption schemes (#76): the four `MwbCompat` values (versions in
+  `docs/PROTOCOL-LEGACY.md` §16.1). `Crypto/MwbSecureStreams.cs` is the only
+  place that picks one: the listeners accept all four and never change scheme
+  within a connection, `OtakKvm.Service/LegacyCompatPlanner.cs` orders the
+  dials. PowerToys 0.103+ (`Crypto/MwbAuthenticatedStream.cs`, §7.5) also has
+  its own control handshake (§10.5) and an end-of-writing rule on 15100 (§12).
+- Clipboard image write-back (App): `OtakKvm.App/ClipboardSharing/UserClipboard.cs`
+  sets `CF_DIB` (`DataFormats.Dib`) and the registered `PNG` format itself
+  rather than `Clipboard.SetImage`, because WPF puts empty bitmap entries on
+  the clipboard without error when the `BitmapSource` was decoded off the
+  UI thread.
 - Profiles / matrix persistence: `OtakKvm.Service/{ProfileStore,MatrixStore}.cs`
 - Subnet gate: `OtakKvm.Transport.Native/Validation/SubnetValidator.cs`
   (wired into the QUIC, Legacy control and 15100 clipboard accept paths):

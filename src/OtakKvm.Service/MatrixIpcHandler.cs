@@ -62,12 +62,15 @@ internal sealed class MatrixIpcHandler
                     ? _selfName
                     : live.FirstOrDefault(p => p.Id == id)?.DisplayName
                         ?? _store.NameOf(id)
-                        ?? $"0x{id.Value:X8}";
+                        ?? UnknownName(id);
                 return new MatrixSlot(kvp.Key.X, kvp.Key.Y, id.Value, displayName, isSelf);
             })
             .ToArray();
         return Task.FromResult(new MatrixSnapshot(matrix.Width, matrix.Height, slots, revision));
     }
+
+    /// <summary>What <c>getMatrix</c> shows for a machine without a known name.</summary>
+    internal static string UnknownName(MachineId id) => $"0x{id.Value:X8}";
 
     /// <summary>
     /// <c>saveMatrix</c>: store the <c>layout</c> member, edited from its
@@ -79,6 +82,7 @@ internal sealed class MatrixIpcHandler
     {
         long baseRevision = 0;
         MachineMatrix layout;
+        IReadOnlyDictionary<MachineId, string> names;
         try
         {
             if (parameters is not { ValueKind: JsonValueKind.Object } p
@@ -89,6 +93,7 @@ internal sealed class MatrixIpcHandler
 
             baseRevision = IpcPayloadReader.ReadMatrixRevision(layoutMember);
             layout = IpcPayloadReader.ReadMatrix(layoutMember);
+            names = IpcPayloadReader.ReadMatrixNames(layoutMember);
         }
         catch (Exception ex) when (ex is ArgumentException or KeyNotFoundException
             or InvalidOperationException or FormatException)
@@ -98,7 +103,7 @@ internal sealed class MatrixIpcHandler
             return Task.FromResult(MatrixSaveResult.From(MatrixSaveOutcome.Invalid, current, ex.Message));
         }
 
-        var result = _store.Save(layout, baseRevision);
+        var result = _store.Save(layout, baseRevision, names.Where(kvp => kvp.Key != _selfId));
         Log(
             result.Outcome == MatrixSaveOutcome.WriteFailed ? LogLevel.Warning : LogLevel.Information,
             exception: null,

@@ -166,6 +166,34 @@ public static class IpcPayloadReader
     }
 
     /// <summary>
+    /// The names the App shows for the machines of a <c>saveMatrix</c> layout
+    /// (<see cref="MatrixSlot.DisplayName"/>). Slots without a name, and with
+    /// the hex id that stands in for an unknown one, are left out. Call after
+    /// <see cref="ReadMatrix"/> accepted the layout.
+    /// </summary>
+    public static IReadOnlyDictionary<MachineId, string> ReadMatrixNames(JsonElement layout)
+    {
+        var names = new Dictionary<MachineId, string>();
+        if (TryGetMember(layout, nameof(MatrixSnapshot.Slots), out var slots))
+        {
+            foreach (var s in slots.EnumerateArray())
+            {
+                var id = new MachineId(GetRequired(s, nameof(MatrixSlot.MachineId)).GetUInt32());
+                if (TryGetMember(s, nameof(MatrixSlot.DisplayName), out var member)
+                    && member.ValueKind == JsonValueKind.String
+                    && member.GetString() is { } name
+                    && !string.IsNullOrWhiteSpace(name)
+                    && !string.Equals(name, MatrixIpcHandler.UnknownName(id), StringComparison.OrdinalIgnoreCase))
+                {
+                    names[id] = name;
+                }
+            }
+        }
+
+        return names;
+    }
+
+    /// <summary>
     /// The revision a <c>saveMatrix</c> layout was edited from
     /// (<see cref="MatrixSnapshot.Revision"/>); 0 when the member is missing,
     /// which <see cref="MatrixStore.Save"/> treats as unknown.

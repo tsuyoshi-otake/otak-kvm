@@ -6,9 +6,10 @@ namespace OtakKvm.Transport.Legacy.Clipboard;
 
 /// <summary>
 /// Stateful assembler that accumulates
-/// <see cref="LegacyPackageType.ClipboardText"/> chunks arriving over a
-/// legacy peer connection and emits a single
-/// <see cref="ClipboardTextEvent"/> when the
+/// <see cref="LegacyPackageType.ClipboardText"/> or
+/// <see cref="LegacyPackageType.ClipboardImage"/> chunks arriving over a
+/// legacy peer connection and emits a single <see cref="ClipboardTextEvent"/>
+/// or <see cref="ClipboardImageEvent"/> when the
 /// <see cref="LegacyPackageType.ClipboardDataEnd"/> terminator is seen.
 /// Other packet types are ignored so the caller can keep piping them to the
 /// main <c>Incoming</c> channel without interrupting the assembler.
@@ -20,12 +21,9 @@ namespace OtakKvm.Transport.Legacy.Clipboard;
 public sealed class LegacyClipboardReassembler
 {
     private readonly MemoryStream _buffer = new();
-    private MachineId _origin = MachineId.None;
-    private MachineId _target = MachineId.None;
-    private bool _inProgress;
+    private LegacyPackageType? _inProgress;
     private bool _overflow;
-    private uint _firstSrc;
-    private int _firstId;
+    private LegacyDATA _first;
     private int _lastId;
     private int _chunks;
     private int _idGaps;
@@ -33,88 +31,28 @@ public sealed class LegacyClipboardReassembler
 
     /// <summary>
     /// Feed a packet into the assembler. If the packet completes a clipboard
-    /// transfer, return the assembled <see cref="ClipboardTextEvent"/>;
-    /// otherwise return <see langword="null"/>. A terminator that closes a
-    /// dropped transfer also returns <see langword="null"/> and sets
-    /// <see cref="LastDrop"/>.
+    /// transfer, return the assembled event; otherwise return
+    /// <see langword="null"/>. A terminator that closes a dropped transfer
+    /// also returns <see langword="null"/> and sets <see cref="LastDrop"/>.
     /// </summary>
-    public ClipboardTextEvent? TryConsume(in LegacyDATA packet, long timestampUnixNs)
+    public InputEvent? TryConsume(in LegacyDATA packet, long timestampUnixNs)
     {
         switch (packet.Type)
         {
-            case LegacyPackageType.ClipboardText:
-                if (!_inProgress)
-                {
-                    _origin = new MachineId(packet.Src);
-                    _target = packet.Des == (uint)LegacyIdReserved.All
-                        ? MachineId.None
-                        : new MachineId(packet.Des);
-                    _inProgress = true;
-                    _buffer.SetLength(0);
-                    _firstSrc = packet.Src;
-                    _firstId = packet.Id;
-                }
-                else
-                {
-                    if (packet.Id != unchecked(_lastId + 1))
-                    {
-                        _idGaps++;
-                    }
-
-                    if (packet.Src != _firstSrc)
-                    {
-                        _foreignSrcChunks++;
-                    }
-                }
-
-                _lastId = packet.Id;
-                _chunks++;
-
-                // MWB never sends more than its inline limit this way; past it
-                // the transfer is dropped instead of buffering without bound.
-                if (_overflow || _buffer.Length >= MwbClipboardTextCodec.MaxInlineCompressedBytes)
-                {
-                    _overflow = true;
-                    return null;
-                }
-
-                Span<byte> chunk = stackalloc byte[LegacyDATA.ClipboardChunkSize];
-                packet.ReadClipboardChunk(chunk);
-                _buffer.Write(chunk);
+            case LegacyPackageType.ClipboardText or LegacyPackageType.ClipboardImage:
+                AddChunk(packet);
                 return null;
 
-            case LegacyPackageType.ClipboardDataEnd:
-                if (!_inProgress)
-                {
-                    // Stray terminator without any preceding text chunk; ignore.
-                    return null;
-                }
-
-                var size = _buffer.Length;
-                var failure = MwbClipboardDecodeFailure.TooLarge;
-                var text = _overflow
-                    ? null
-                    : MwbClipboardTextCodec.Decode(_buffer.GetBuffer().AsSpan(0, (int)size), out failure);
-                var drop = text is null
-                    ? new LegacyClipboardDrop(size, _chunks, failure, _firstSrc, _firstId, _idGaps, _foreignSrcChunks)
+            // A stray terminator without any preceding chunk is ignored.
+            case LegacyPackageType.ClipboardDataEnd when _inProgress is { } type:
+                var done = Complete(type, packet.Id, timestampUnixNs, out var failure);
+                LastDrop = done is null
+                    ? new LegacyClipboardDrop(
+                        type == LegacyPackageType.ClipboardImage ? LegacyClipboardKind.Image : LegacyClipboardKind.Text,
+                        _buffer.Length, _chunks, failure, _first.Src, _first.Id, _idGaps, _foreignSrcChunks)
                     : null;
-                var origin = _origin;
-                var target = _target;
                 Reset();
-                LastDrop = drop;
-
-                if (text is null)
-                {
-                    return null;
-                }
-
-                return new ClipboardTextEvent
-                {
-                    Origin = origin,
-                    Target = target,
-                    TimestampUnixNs = timestampUnixNs,
-                    Text = text,
-                };
+                return done;
 
             default:
                 return null;
@@ -125,7 +63,7 @@ public sealed class LegacyClipboardReassembler
     /// True when packets have been consumed but no terminator has arrived
     /// yet. Useful for diagnostics / dropped-tail detection on peer loss.
     /// </summary>
-    internal bool HasPartial => _inProgress;
+    internal bool HasPartial => _inProgress is not null;
 
     /// <summary>
     /// Buffered payload size of the transfer the last terminator closed, when
@@ -145,14 +83,80 @@ public sealed class LegacyClipboardReassembler
     /// </summary>
     public void Reset()
     {
-        _inProgress = false;
+        _inProgress = null;
         _overflow = false;
         _chunks = 0;
         _idGaps = 0;
         _foreignSrcChunks = 0;
         _buffer.SetLength(0);
-        _origin = MachineId.None;
-        _target = MachineId.None;
+    }
+
+    private void AddChunk(in LegacyDATA packet)
+    {
+        // A chunk of the other kind starts a new transfer: the one before it
+        // was cut off without its terminator.
+        if (_inProgress != packet.Type)
+        {
+            Reset();
+            _inProgress = packet.Type;
+            _first = packet;
+        }
+        else
+        {
+            if (packet.Id != unchecked(_lastId + 1))
+            {
+                _idGaps++;
+            }
+
+            if (packet.Src != _first.Src)
+            {
+                _foreignSrcChunks++;
+            }
+        }
+
+        _lastId = packet.Id;
+        _chunks++;
+
+        // MWB never sends more than its inline limit this way; past it
+        // the transfer is dropped instead of buffering without bound.
+        if (_overflow || _buffer.Length >= LegacyClipboardFraming.MaxInlineBytes)
+        {
+            _overflow = true;
+            return;
+        }
+
+        Span<byte> chunk = stackalloc byte[LegacyDATA.ClipboardChunkSize];
+        packet.ReadClipboardChunk(chunk);
+        _buffer.Write(chunk);
+    }
+
+    private InputEvent? Complete(
+        LegacyPackageType type, int terminatorId, long timestampUnixNs, out MwbClipboardDecodeFailure failure)
+    {
+        if (_overflow)
+        {
+            failure = MwbClipboardDecodeFailure.TooLarge;
+            return null;
+        }
+
+        var origin = new MachineId(_first.Src);
+        var target = _first.Des == (uint)LegacyIdReserved.All ? MachineId.None : new MachineId(_first.Des);
+        if (type == LegacyPackageType.ClipboardImage)
+        {
+            return LegacyClipboardImage.TryCreate(
+                _buffer.ToArray(), origin, target, timestampUnixNs, terminatorId, out failure);
+        }
+
+        return MwbClipboardTextCodec.Decode(_buffer.GetBuffer().AsSpan(0, (int)_buffer.Length), out failure) is { } text
+            ? new ClipboardTextEvent
+            {
+                Origin = origin,
+                Target = target,
+                TimestampUnixNs = timestampUnixNs,
+                Sequence = terminatorId,
+                Text = text,
+            }
+            : null;
     }
 }
 
@@ -160,14 +164,16 @@ public sealed class LegacyClipboardReassembler
 /// Why and how an inbound clipboard transfer was dropped, from packet
 /// headers only (never the content).
 /// </summary>
+/// <param name="Kind">Text or Image.</param>
 /// <param name="Bytes">Buffered payload size.</param>
-/// <param name="Chunks">ClipboardText packets in the transfer.</param>
+/// <param name="Chunks">Content packets in the transfer.</param>
 /// <param name="Failure">Decode result (TooLarge when over the inline limit).</param>
 /// <param name="FirstSrc">Src of the first chunk; MWB stamps its machine id.</param>
 /// <param name="FirstPacketId">Packet Id of the first chunk.</param>
 /// <param name="IdGaps">Chunks whose Id did not follow the previous chunk's.</param>
 /// <param name="ForeignSrcChunks">Chunks whose Src differed from the first chunk's.</param>
 public sealed record LegacyClipboardDrop(
+    LegacyClipboardKind Kind,
     long Bytes,
     int Chunks,
     MwbClipboardDecodeFailure Failure,

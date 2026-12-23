@@ -189,6 +189,10 @@ internal sealed class KvmWorker(
 
         LegacyTcpServer? legacyServer = null;
 
+        // One for all MWB sessions: a machine announces what it copied on
+        // each of its connections.
+        var clipboardPulls = opts.ShareClipboard ? new OtakKvm.Transport.Legacy.Clipboard.LegacyClipboardPulls() : null;
+
         // The MWB listeners need the shared code and refuse a weak one even
         // when it reached the options without the App (appsettings, env, an
         // edited profile file).
@@ -202,7 +206,8 @@ internal sealed class KvmWorker(
                     router.SelfId, selfName, opts.LegacySecurityCode!, clock,
                     opts.LegacyCompat, SendKeepAlive: true,
                     InboundIpValidator: inboundValidator,
-                    Liveness: LegacyLivenessFrom(opts));
+                    Liveness: LegacyLivenessFrom(opts),
+                    ClipboardPulls: clipboardPulls);
                 // The IPv6 wildcard listens dual-mode (IPv4 and IPv6), like
                 // the QUIC listener; the clipboard listener does the same.
                 legacyServer = new LegacyTcpServer(legacyCtx, legacyEndpoint, logger);
@@ -243,7 +248,8 @@ internal sealed class KvmWorker(
                 clipboardServer = new OtakKvm.Transport.Legacy.Clipboard.LegacyClipboardChannelServer(
                     clipCtx, clipboardEndpoint, logger, inboundValidator);
                 clipboardServer.Start();
-                clipboardRun = RunClipboardServerAsync(clipboardServer, stoppingToken);
+                clipboardRun = RunClipboardServerAsync(
+                    clipboardServer, image => TryRouteReceivedImage(router, image, stoppingToken), clock, stoppingToken);
                 logger.LogInformation(
                     "Legacy clipboard/file listener up on {Endpoint}",
                     clipboardServer.LocalEndPoint);
@@ -311,9 +317,11 @@ internal sealed class KvmWorker(
             dispatch: (evt, innerCt) => router.DispatchLocalAsync(evt, innerCt),
             notify: (method, payload) => ipcServer.NotifyAsync(method, payload, stoppingToken),
             hasUserSession: () => ipcServer.HasClients,
+            hasPeer: () => router.Peers.Count > 0,
             clock,
             logger);
         ipcServer.RegisterMethod<bool>(OtakKvmIpcConstants.PublishClipboardTextMethod, clipboardRelay.HandlePublishRequestAsync);
+        ipcServer.RegisterMethod<bool>(OtakKvmIpcConstants.PublishClipboardImageMethod, clipboardRelay.HandlePublishImageRequestAsync);
         ipcServer.RegisterMethod<IReadOnlyList<PairedPeerSnapshot>>("listPairedPeers", (_, _) =>
         {
             var snapshot = localPinnedPeers.Snapshot()
@@ -565,7 +573,8 @@ internal sealed class KvmWorker(
                 var peerCodeLocal = peerCode!;   // capture non-null for the closure
                 LegacyPeerContext BuildContext(MwbCompat compat) =>
                     new(router.SelfId, selfName, peerCodeLocal, clock,
-                        compat, SendKeepAlive: true, Liveness: LegacyLivenessFrom(opts));
+                        compat, SendKeepAlive: true, Liveness: LegacyLivenessFrom(opts),
+                        ClipboardPulls: clipboardPulls);
 
                 var reconnector = new LegacyReconnector(
                     entry.Host, candidates, BuildContext,
@@ -859,9 +868,11 @@ internal sealed class KvmWorker(
 
     private async Task RunClipboardServerAsync(
         OtakKvm.Transport.Legacy.Clipboard.LegacyClipboardChannelServer server,
+        Func<ClipboardImageEvent, bool> deliverImage,
+        IOtakKvmClock clock,
         CancellationToken ct)
     {
-        var handler = new ReceivedTransferHandler(logger, IReceivedFilesLocation.ForThisProcess());
+        var handler = new ReceivedTransferHandler(logger, IReceivedFilesLocation.ForThisProcess(), clock, deliverImage);
         try
         {
             await server.RunAsync(handler.HandleAsync, ct).ConfigureAwait(false);
@@ -870,6 +881,25 @@ internal sealed class KvmWorker(
         {
             logger.LogError(ex, "The legacy clipboard listener stopped");
         }
+    }
+
+    /// <summary>
+    /// Routes an image that a machine sent to the clipboard port like one
+    /// from its session. False when it has no MWB session: knowing the shared
+    /// code is not enough to speak for a machine that is not connected, or
+    /// for one that is connected in another way.
+    /// </summary>
+    internal static bool TryRouteReceivedImage(PacketRouter router, ClipboardImageEvent image, CancellationToken ct)
+    {
+        var source = router.Peers.FirstOrDefault(p => p.Id == image.Origin && p.Kind == PeerKind.Legacy);
+        if (source is null)
+        {
+            return false;
+        }
+
+        // Always completed: the router never waits for a peer.
+        _ = router.DispatchRemoteAsync(source, image, ct);
+        return true;
     }
 
     private static async Task PumpAcceptedAsync<TPeer>(

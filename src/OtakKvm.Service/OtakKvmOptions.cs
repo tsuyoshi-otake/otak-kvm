@@ -26,11 +26,13 @@ public sealed class OtakKvmOptions
     /// Microsoft Garage MWB 2.2.1.x and 1.x; <see cref="MwbCompat.PowerToys"/>
     /// (SHA-512, fixed salt) matches PowerToys v0.64–v0.100;
     /// <see cref="MwbCompat.PowerToysSalted"/> (per-connection salt, 100,000
-    /// rounds) matches PowerToys v0.101+. The listeners accept all three
-    /// whatever this says — it only sets which is tried first — and an
-    /// outbound peer without its own <see cref="LegacyOutboundPeer.Compat"/>
-    /// falls back to the other two after this one. Default Garage because
-    /// that is the more widely deployed binary in the wild.
+    /// rounds) matches PowerToys v0.101–v0.102;
+    /// <see cref="MwbCompat.PowerToysAuthenticated"/> (authenticated records)
+    /// matches PowerToys v0.103+. The listeners accept all four whatever this
+    /// says — it only sets which is tried first — and an outbound peer without
+    /// its own <see cref="LegacyOutboundPeer.Compat"/> falls back to the
+    /// others after this one. Default Garage because that is the more widely
+    /// deployed binary in the wild.
     /// </summary>
     public MwbCompat LegacyCompat { get; set; } = MwbCompat.Garage;
 
@@ -161,9 +163,9 @@ public sealed class LegacyOutboundPeer
     /// <summary>
     /// Per-peer compat override. When null, <see cref="OtakKvmOptions.LegacyCompat"/>
     /// is tried first and the other variants after it; when set, only this
-    /// variant is tried. Setting it (e.g. <see cref="MwbCompat.PowerToysSalted"/>
-    /// for a PowerToys v0.101+ host) stops the dialler from ever offering
-    /// that peer a weaker key derivation.
+    /// variant is tried. Setting it (e.g. <see cref="MwbCompat.PowerToysAuthenticated"/>
+    /// for a PowerToys v0.103+ host) stops the dialler from ever offering
+    /// that peer a weaker scheme.
     /// </summary>
     public MwbCompat? Compat { get; set; }
 

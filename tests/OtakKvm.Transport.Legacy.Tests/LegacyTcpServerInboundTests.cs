@@ -40,7 +40,8 @@ public sealed class LegacyTcpServerInboundTests
         using var client = new TcpClient();
         await client.ConnectAsync(IPAddress.Loopback, server.LocalEndPoint.Port, cts.Token);
         var network = client.GetStream();
-        await using var streams = await MwbSecureStreams.OpenAsync(network, Code, MwbCompat.Garage, cts.Token);
+        await using var streams = await MwbSecureStreams.OpenAsync(
+            network, Code, MwbCompat.Garage, LegacyHandshake.Channel, cts.Token);
         var writer = new LegacyFrameWriter(streams.EncryptStream, streams.Magic);
         var handshake = new LegacyDATA { Type = LegacyPackageType.Handshake, Src = ClientId.Value };
         handshake.WriteMachineName("HOST-A");

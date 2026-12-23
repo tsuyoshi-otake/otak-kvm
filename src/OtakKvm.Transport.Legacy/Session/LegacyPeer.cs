@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Net;
 using System.Net.Sockets;
 using System.Threading.Channels;
 using Microsoft.Extensions.Logging;
@@ -16,6 +17,10 @@ namespace OtakKvm.Transport.Legacy.Session;
 /// <summary>
 /// Parameters needed to operate one legacy peer connection.
 /// </summary>
+/// <param name="ClipboardPulls">Shared by all sessions of the Service; null
+/// leaves clipboard announcements of the peer unanswered.</param>
+/// <param name="RemoteClipboardPort">The peer's clipboard port when it is not
+/// the one below its control port, where MWB has it.</param>
 public sealed record LegacyPeerContext(
     MachineId SelfId,
     string SelfMachineName,
@@ -24,7 +29,9 @@ public sealed record LegacyPeerContext(
     MwbCompat Compat = MwbCompat.Garage,
     bool SendKeepAlive = false,
     Func<System.Net.IPAddress, bool>? InboundIpValidator = null,
-    LegacyLiveness? Liveness = null);
+    LegacyLiveness? Liveness = null,
+    LegacyClipboardPulls? ClipboardPulls = null,
+    int? RemoteClipboardPort = null);
 
 /// <summary>
 /// <see cref="IPeer"/> implementation that wraps a single established TCP
@@ -53,6 +60,7 @@ public sealed class LegacyPeer : IPeer
     private readonly long _startedAt = Stopwatch.GetTimestamp();
     private readonly ILogger _logger;
     private readonly LegacyClipboardReassembler _clipboardReassembler = new();
+    private readonly LegacyImageChannel _imageChannel;
     private readonly LegacySwitchTrace _switchTrace = new();
     private Task? _readPump;
     private Task? _writePump;
@@ -98,15 +106,17 @@ public sealed class LegacyPeer : IPeer
         Direction = direction;
         RemoteEndpoint = TryFormatRemoteEndpoint(tcp);
 
-        // CryptoStream state from the handshake must be preserved — CBC
-        // chaining depends on it. Do not create fresh wrappers here.
+        // Stream state from the handshake must be preserved: CBC chaining and
+        // record numbers depend on it. Do not set up new streams here.
         _reader = new LegacyFrameReader(streams.DecryptStream, streams.Magic);
         _writer = new LegacyFrameWriter(streams.EncryptStream, streams.Magic);
 
         _incoming = Channel.CreateUnbounded<InputEvent>(new UnboundedChannelOptions
         {
             SingleReader = true,
-            SingleWriter = true,
+
+            // The read pump, and a pull that brings an image.
+            SingleWriter = false,
         });
 
         _cts = new CancellationTokenSource();
@@ -116,6 +126,9 @@ public sealed class LegacyPeer : IPeer
 
         Id = remoteId;
         DisplayName = remoteName;
+        _imageChannel = new LegacyImageChannel(
+            new LegacyPeerLite(context.SelfId, context.SelfMachineName, context.SecurityCode, streams.Compat),
+            remoteId, TryFindClipboardPort(tcp, direction, context.RemoteClipboardPort), context.Clock, _logger, _cts.Token);
 
         var refused = LegacyTcpProbes.Apply(tcp.Client);
         if (refused.Count > 0)
@@ -305,14 +318,12 @@ public sealed class LegacyPeer : IPeer
         try
         {
             var streams = await MwbSecureStreams.OpenAsync(
-                tcp.GetStream(), context.SecurityCode, context.Compat, ct).ConfigureAwait(false);
+                tcp.GetStream(), context.SecurityCode, context.Compat, LegacyHandshake.Channel, ct).ConfigureAwait(false);
             HandshakeResult result;
             try
             {
-                result = await LegacyHandshake.PerformClientAsync(
-                    new LegacyFrameReader(streams.DecryptStream, streams.Magic),
-                    new LegacyFrameWriter(streams.EncryptStream, streams.Magic),
-                    context.SelfId, context.SelfMachineName, ct).ConfigureAwait(false);
+                result = await LegacyHandshake.PerformAsync(
+                    streams, context.SelfId, context.SelfMachineName, PeerDirection.Outbound, ct).ConfigureAwait(false);
             }
             catch
             {
@@ -342,8 +353,8 @@ public sealed class LegacyPeer : IPeer
     /// <summary>
     /// Wrap an already-connected and handshake-complete TCP socket, reusing
     /// the same encrypt/decrypt streams that performed the handshake (so
-    /// the CBC state stays in sync with the peer). Used by the server side
-    /// after <see cref="LegacyHandshake.PerformServerAsync"/> has run. The
+    /// the cipher state stays in sync with the peer). Used by the server side
+    /// after <see cref="LegacyHandshake.PerformAsync"/> has run. The
     /// peer owns <paramref name="tcp"/> and <paramref name="streams"/> from
     /// here on; dispose the peer, not them.
     /// </summary>
@@ -387,6 +398,31 @@ public sealed class LegacyPeer : IPeer
         catch (Exception ex) when (ex is ObjectDisposedException or System.Net.Sockets.SocketException)
         {
             // Diagnostics only: a socket that died before the first read has no endpoint.
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Where the peer listens for clipboard transfers. MWB uses the port below
+    /// its control port, and every machine of a pool uses the same pair: for a
+    /// session the peer dialled, ours says what the peer's is.
+    /// </summary>
+    private static IPEndPoint? TryFindClipboardPort(TcpClient tcp, PeerDirection direction, int? configured)
+    {
+        try
+        {
+            if (tcp.Client?.RemoteEndPoint is not IPEndPoint remote || tcp.Client.LocalEndPoint is not IPEndPoint local)
+            {
+                return null;
+            }
+
+            var control = direction == PeerDirection.Outbound ? remote.Port : local.Port;
+            var address = remote.Address.IsIPv4MappedToIPv6 ? remote.Address.MapToIPv4() : remote.Address;
+            return new IPEndPoint(address, configured ?? control - 1);
+        }
+        catch (Exception ex) when (ex is ObjectDisposedException or SocketException)
+        {
+            // The socket died before the first read; so does the session.
             return null;
         }
     }
@@ -694,14 +730,24 @@ public sealed class LegacyPeer : IPeer
 
                 var ts = _context.Clock.UnixNanosNow();
 
-                // Clipboard text is streamed as a sequence of ClipboardText
-                // chunks + a ClipboardDataEnd terminator. Run them through the
-                // reassembler instead of the single-packet converter.
-                if (frame.Packet.Type is LegacyPackageType.ClipboardText or LegacyPackageType.ClipboardDataEnd)
+                if (frame.Packet.Type == LegacyPackageType.Clipboard)
+                {
+                    PullAnnounced(frame.Packet);
+                    continue;
+                }
+
+                // Clipboard content is streamed as a sequence of ClipboardText
+                // or ClipboardImage chunks + a ClipboardDataEnd terminator. Run
+                // them through the reassembler instead of the single-packet
+                // converter.
+                if (frame.Packet.Type is LegacyPackageType.ClipboardText
+                    or LegacyPackageType.ClipboardImage
+                    or LegacyPackageType.ClipboardDataEnd)
                 {
                     var clip = _clipboardReassembler.TryConsume(frame.Packet, ts);
                     if (clip is not null)
                     {
+                        _context.ClipboardPulls?.ContentArrived(Id);
                         await _incoming.Writer.WriteAsync(clip, ct).ConfigureAwait(false);
                     }
                     else if (frame.Packet.Type == LegacyPackageType.ClipboardDataEnd
@@ -710,10 +756,10 @@ public sealed class LegacyPeer : IPeer
                         var tooLarge = drop.Failure == MwbClipboardDecodeFailure.TooLarge;
                         _logger.LogWarning(
                             KvmLogEvents.ClipboardDropped,
-                            "Clipboard text from peer {PeerId} dropped: {Direction} {Reason}, {Size} bytes "
+                            "Clipboard {Kind} from peer {PeerId} dropped: {Direction} {Reason}, {Size} bytes "
                                 + "({Failure}; {Chunks} chunks, first Src {FirstSrc:X8} Id {FirstPacketId}, "
                                 + "{IdGaps} Id gaps, {ForeignSrcChunks} foreign-Src chunks, {SkippedPackets} skipped packets)",
-                            Id, "Inbound", tooLarge ? "TooLarge" : "Undecodable", drop.Bytes,
+                            drop.Kind, Id, "Inbound", tooLarge ? "TooLarge" : "Undecodable", drop.Bytes,
                             drop.Failure, drop.Chunks, drop.FirstSrc, drop.FirstPacketId,
                             drop.IdGaps, drop.ForeignSrcChunks, skippedPackets);
                     }
@@ -758,6 +804,29 @@ public sealed class LegacyPeer : IPeer
     }
 
     /// <summary>
+    /// The peer copied something it does not send by itself: an image or text
+    /// over <see cref="LegacyClipboardFraming.MaxInlineBytes"/>, or files.
+    /// Fetch it if it is an image.
+    /// </summary>
+    private void PullAnnounced(in LegacyDATA announcement)
+    {
+        if (announcement.Src != Id.Value)
+        {
+            return;
+        }
+
+        var packetId = announcement.Id;
+        _context.ClipboardPulls?.Announced(Id, packetId, async superseded =>
+        {
+            if (await _imageChannel.PullAsync(packetId, superseded).ConfigureAwait(false) is { } image
+                && !_incoming.Writer.TryWrite(image))
+            {
+                _imageChannel.LogPulledTooLate(image);
+            }
+        });
+    }
+
+    /// <summary>
     /// The packets that only say the peer is alive. MWB sends one every 1 to
     /// 5 minutes, otak-kvm every 5 s; see <see cref="LegacyLivenessWatchdog"/>.
     /// </summary>
@@ -780,38 +849,15 @@ public sealed class LegacyPeer : IPeer
                     StartSwitchTrace();
                 }
 
+                if (evt is ClipboardTextEvent or ClipboardImageEvent)
+                {
+                    await SendClipboardAsync(evt, ct).ConfigureAwait(false);
+                    continue;
+                }
+
                 await _writeGate.WaitAsync(ct).ConfigureAwait(false);
                 try
                 {
-                    if (evt is ClipboardTextEvent clip)
-                    {
-                        var packets = LegacyClipboardFraming.Encode(
-                            clip.Text,
-                            _context.SelfId,
-                            clip.Target,
-                            LegacyPacketIds.Next);
-                        if (packets.Count == 0)
-                        {
-                            _logger.LogWarning(
-                                KvmLogEvents.ClipboardDropped,
-                                "Clipboard text to peer {PeerId} dropped: {Direction} {Reason}, {Size} chars",
-                                Id, "Outbound", "TooLarge", clip.Text.Length);
-                            continue;
-                        }
-
-                        // One deadline per packet: a large clipboard is many
-                        // packets, and each one only has to make progress.
-                        foreach (var p in packets)
-                        {
-                            await WriteTracedAsync(p, StartWriteDeadline()).ConfigureAwait(false);
-                            EndWriteDeadline();
-                        }
-
-                        await _writer.FlushAsync(StartWriteDeadline()).ConfigureAwait(false);
-                        EndWriteDeadline();
-                        continue;
-                    }
-
                     var id = LegacyPacketIds.Next();
                     var packet = LegacyEventConverter.FromInputEvent(evt, _context.SelfMachineName, id);
                     if (packet is null)
@@ -840,6 +886,60 @@ public sealed class LegacyPeer : IPeer
         {
             ReportPumpFailure("Write", ex);
             State = PeerState.Lost;
+        }
+    }
+
+    /// <summary>
+    /// Sends clipboard content the way MWB does: up to
+    /// <see cref="LegacyClipboardFraming.MaxInlineBytes"/> on this connection,
+    /// a larger image over the peer's clipboard port without holding up input.
+    /// </summary>
+    private async Task SendClipboardAsync(InputEvent content, CancellationToken ct)
+    {
+        IReadOnlyList<LegacyDATA> packets;
+        if (content is ClipboardImageEvent image)
+        {
+            if (image.Data.Length > LegacyClipboardFraming.MaxInlineBytes)
+            {
+                _imageChannel.Push(image.Data);
+                return;
+            }
+
+            packets = LegacyClipboardFraming.EncodeImage(
+                image.Data.Span, _context.SelfId, image.Target, LegacyPacketIds.Next);
+        }
+        else
+        {
+            var text = ((ClipboardTextEvent)content).Text;
+            packets = LegacyClipboardFraming.Encode(text, _context.SelfId, content.Target, LegacyPacketIds.Next);
+            if (packets.Count == 0)
+            {
+                _logger.LogWarning(
+                    KvmLogEvents.ClipboardDropped,
+                    "Clipboard text to peer {PeerId} dropped: {Direction} {Reason}, {Size} chars",
+                    Id, "Outbound", "TooLarge", text.Length);
+                return;
+            }
+        }
+
+        _imageChannel.CancelPush();
+        await _writeGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            // One deadline per packet: a large clipboard is many packets, and
+            // each one only has to make progress.
+            foreach (var packet in packets)
+            {
+                await WriteTracedAsync(packet, StartWriteDeadline()).ConfigureAwait(false);
+                EndWriteDeadline();
+            }
+
+            await _writer.FlushAsync(StartWriteDeadline()).ConfigureAwait(false);
+            EndWriteDeadline();
+        }
+        finally
+        {
+            _writeGate.Release();
         }
     }
 

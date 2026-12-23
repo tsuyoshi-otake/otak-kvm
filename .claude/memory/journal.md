@@ -799,3 +799,62 @@
   - Scratchpad emptied: the local-CI script and logs, the squash message, the notes, the msiexec log and the check scripts.
   - The verifier's cmp_notes.ps1 was deleted with them.
   - build/installer/output/otak-kvm-0.1.13.msi and its .sha256 are kept: the build installed here and released.
+
+## 2026-12-23 Bug hunt: wrong keys and buttons with MWB, and six quieter defects (branch fix/mwb-input-fidelity, not committed, no Issue yet)
+- Request: 「不具合を改善してほしいみつけて」. Sources: the installed service's logs (no ERR in 14 days, nothing pointing at these), MWB's current source, key measurements on this PC, and two read-only review agents whose findings were each checked in the code before fixing.
+- Input:
+  - Keys from MWB (no scan code) were injected by a looked-up scan code. Pause pressed Left Ctrl; Right Shift, PrtSc, NumLock, CapsLock and Hankaku/Zenkaku did nothing or pressed another key. From a QUIC peer, and for the local release at a switch, Right Shift, Pause, NumLock and IME on/off were wrong. Fixed in `InputInjector.BuildKeyInput`.
+  - Side buttons: otak-kvm sent MWB no button number (nothing pressed) and read "forward" as "back". Fixed in `LegacyEventConverter`.
+  - MWB's "Move mouse relatively" arrived as a position and threw the cursor into a corner; the keep-awake nudge put MWB's cursor at the top left. Same file.
+  - A held Ctrl+Alt+A / E toggled with every key repeat (`HotkeyProcessor`).
+  - `MachineFocusEvent` had no case in `NativeEventCodec`, so after a hotkey switch the cursor on a QUIC peer stayed where it was.
+- Clipboard: a text copied while no peer was connected counted as shared, so copying it again sent nothing; over about 175,000 Japanese characters passed the pipe's 1 MiB line limit and dropped the tray's connection.
+- App: a PC put back into the layout lost its name and then its slot; a profile created while the Service was away could overwrite a stored one of that name; a finished restart was reported as "サービスが停止しませんでした".
+- Verification: every new test was seen failing against the old behaviour (old code, or the old line put back); 34 keys measured through the built DLL. Nothing was tried with a second PC or a real MWB.
+  - 1,918 tests in 8 assemblies passed, build 0 warnings. rubric-verifier (fresh context): overall pass, C1-C9 on the first iteration (.claude/goal-loop/input-fidelity/rubric.md).
+- Learning: the first sweep (inject each scan code, re-inject what the hook reported) missed Pause and NumLock, because a physical key reports a different code than an injected one. Found only by testing Microsoft's documented codes.
+- Not fixed, found on the way:
+  - A file dropped on an MWB peer is never delivered but reported as sent: the handshake says Clipboard (69) where MWB receives only on ClipboardPush (79), and the label `file:name` would become an NTFS stream. Uploads also ignore a peer's own security code.
+  - The same text is not sent again after the other PC copied something else; MWB re-sends after a switch (`HasSwitchedMachineSinceLastCopy`).
+  - `getState` reports the profile of the next start as the current one.
+  - A received `Awake` does not keep this PC awake.
+
+## 2026-12-23 Clipboard images between peers (#75, branch fix/mwb-input-fidelity, not committed)
+- Request: 「画像共有を先に作る」. Before: only text was shared; a picture was never read from the clipboard, and MWB's image packets were dropped. CLAUDE.md claimed the feature existed.
+- Design: PNG everywhere, at most 10 MiB and 64 Mi pixels (`ClipboardPng`). App `UserClipboard` / `ClipboardImageCodec` -> pipe (`publishClipboardImage`, `clipboardImage`) -> `ClipboardRelay` -> `PacketRouter` -> QUIC in one frame, or MWB: up to 1 MiB inline, above that a push to 15100 (`LegacyImageChannel`); an image MWB announces is pulled (`LegacyClipboardPulls`, one per machine). A waiting image is dropped for newer content (`PeerSendQueue`).
+- Found and fixed on the way:
+  - Three machines all connected over MWB passed one copied text round again and again (4-5 deliveries in 5 s instead of one). `ClipboardLoopGuard` compares content hashes. Existed for text before this work.
+  - `SetImage` with a picture decoded on another thread leaves the bitmap entries empty, without an error. Only a run against a real clipboard showed it; the unit tests were green.
+  - A pull that threw before its first await blocked every later pull of that machine.
+- Verification: 1,994 tests in 8 assemblies passed, build 0 warnings; independent agents graded the rubric (.claude/goal-loop/clipboard-image/rubric.md). Clipboard code run on an isolated window station (12 cases: PrtScn bitmap, DIB with alpha 0, padded and broken PNG, text next to a picture, do-not-share mark). 10 planted faults: 7 caught at first, 3 only after the tests were repaired.
+- Not verified: no second PC and no real MWB took part.
+- Learning:
+  - A test named "as MWB does" passed with the wrong handshake type, because our own server accepts both; a double must refuse what the real peer refuses.
+  - A worst-case sample must assert that it is the worst case: "all plus in base64" was shifted by two bytes and tested nothing.
+- Limits: over 10 MiB is refused; a copy with text and a picture shares the text; the same content copied on two machines within the window (10 s text, 2 min image) is passed on once; a large image delays input on QUIC (#43); PowerToys 0.103 uses another handshake (AuthenticatedStream), so it probably cannot connect at all (from reading its source, not tried).
+
+## 2026-12-23 - PowerToys 0.103 cannot connect to otak-kvm: confirmed, design in #76 (no code change)
+
+- Symptom: while working on #75, a reading of the PowerToys source suggested that its newest MWB no longer speaks any scheme otak-kvm knows.
+- Finding: true for the stable release v0.103.3551 (2026-12-22); previews up to v0.103.3501 and everything up to 0.102 still speak the salted scheme. Microsoft says so too: "This release can't connect to older versions".
+- Verification: `AuthenticatedStream.cs` of the release tag, compiled unchanged in a throwaway project, against the built `OtakKvm.Transport.Legacy.dll` over loopback. otak dialling as Garage / PowerToys / PowerToysSalted was cut within 50-60 ms (`UnsupportedProtocolVersionException`); 0.103 dialling otak waited 10 s (1033 DetectTimeout). A 60-line sketch of the new scheme written from the description exchanged 20,000 bytes and the end marker in both directions for both purposes, and a wrong code failed on both sides. The layers above the stream (identification, clipboard end markers) were only read, and no machine with 0.103 was involved.
+- Decision: a fourth `MwbCompat` value beside the three old ones; nothing implemented until the user agrees with the design, because it is encryption and authentication. The machine this was done on has PowerToys 0.101.2362 installed, which still connects.
+- Learning: a claim read from two sources ("the peer cuts on the first 4 bytes") was only half right: that is the outbound case, inbound both sides wait for each other. Running the released file against our own server took one minute and showed it.
+
+## 2026-12-23 PowerToys 0.103 scheme implemented (#76, branch feat/76-powertoys-103, on top of fa2f9c6)
+- Request: 「この設計で作る」, then 「リリースまで頼むぞ」 and 「再インストールしてな」.
+- Design: a fourth `MwbCompat` value, `PowerToysAuthenticated`, next to the three older ones; no new package.
+  - `Crypto/MwbAuthenticatedStream.cs` is the record layer. `Crypto/MwbSecureStreams.cs` picks the scheme and owns "end of writing" (`CompleteWritingAsync` / `ReadEndAsync`, nothing to do in the older schemes).
+  - `LegacyHandshake.PerformAsync` runs the 0.103 identification or the old Handshake / HandshakeAck; `LegacyClipboardChannel` keeps 0.103's order on 15100.
+  - Dial order after the configured scheme: newest first. An inbound `MWB\x01` is never continued in an older scheme.
+  - A peer set to 「PowerToys 0.103 以降」 is dialled in that scheme only, so nobody in between can push it down to an older one.
+- Verification:
+  - Microsoft's `AuthenticatedStream.cs` (release tag, unchanged) against the built DLL over loopback: control in both directions, 3 MB clipboard push both ways and a pull, wrong code reported on both sides as `SecurityCodeMismatch`.
+  - 28 planted faults: every one caught, and the run without a fault passed.
+  - rubric-verifier (fresh context): C1-C10 pass on the first iteration (.claude/goal-loop/powertoys-103/rubric.md). It rebuilt the recorded session from Microsoft's file itself. 2,059 tests in 8 assemblies passed, build 0 warnings.
+  - A separate adversarial review named 5 points; none needed a change after checking each in the code. Two of its claims were wrong (that 0.103 is dialled last, and that a deeper failure could hide a wrong code).
+  - The ci.yml steps run locally with the tests pinned to two cores: 7 of 2,059 failed, all on a time limit, while other work on this PC kept those two cores at 100% (86% over all 16). The 7 passed alone three times each, and their 4 projects passed whole. One was new, the 10 MiB image over the pipe: about 1 s normally, over 10 s then; it is about size, so its test now waits 60 s.
+- Found on the way: the compat selectors in the profile page cut off their labels, the old ones too; the column widths and the padding were corrected and checked by drawing the row at its real width.
+- Not verified: no machine with PowerToys 0.103 installed and no second PC took part.
+- Limits: a file sent to a 0.103 peer is refused with an error before it connects (older MWB peers still report "sent" without receiving it); the older schemes are still accepted, so someone able to disturb the connection can force one unless the peer is fixed to 0.103.
+- Learning: `dotnet test -v q` writes the failing test names to stderr, so a fault-injection script that reads only stdout shows a failure without a name; check that it is a test failure and not a build error. Before reading an affinity-3 run as a CI forecast, look at the load of those two cores: a CI runner has them to itself.

@@ -13,12 +13,15 @@ otak-kvm speaks the Mouse Without Borders (MWB) TCP protocol byte-for-byte so
 that otak-kvm hosts can appear in an MWB machine pool as native peers. The
 wire format has been stable since 2008 (`DATA.cs` and `Encryption.cs` both
 carry the comment `2008 created by Truong Do`), which is why this spec is
-viable as a long-term compatibility target.
+viable as a long-term compatibility target. PowerToys 0.103 kept the packets
+but replaced the encryption and the handshake (§7.5, §10.5, §12); §16.1 lists
+which version speaks what.
 
 This document covers:
 
 - On-the-wire packet layout (small 32-byte and big 64-byte frames)
-- AES-256-CBC encryption and magic-number derivation
+- Encryption (AES-256-CBC, AES-256-GCM from PowerToys 0.103) and
+  magic-number derivation
 - Handshake, keep-alive, reconnection
 - Two-socket topology (control + clipboard)
 - Minimum viable packet set for a first interop test
@@ -228,6 +231,11 @@ All other known types use `PACKAGE_SIZE = 32`.
 
 ## 7. Encryption
 
+§7.1-7.3 describe PowerToys up to 0.100. Garage and PowerToys 0.101-0.102
+vary the key derivation and the IV (§16.1); PowerToys 0.103 replaced all
+three sections with §7.5. The magic number (§7.4) and the packet checksum
+(§8) apply to every version.
+
 ### 7.1 Key derivation — PBKDF2
 
 Source: `Core/Encryption.cs:117-138`.
@@ -235,14 +243,14 @@ Source: `Core/Encryption.cs:117-138`.
 ```csharp
 Rfc2898DeriveBytes key = new(
     passphrase: UserSecurityCode,                           // string, min 16 chars
-    salt:       Encoding.ASCII.GetBytes("18446744073709551615"),   // 20 bytes; "ulong.MaxValue"
+    salt:       Encoding.Unicode.GetBytes("18446744073709551615"), // 40 bytes; "ulong.MaxValue"
     iterations: 50_000,
     hashAlgorithm: HashAlgorithmName.SHA512);
 byte[] aesKey = key.GetBytes(32);   // 256-bit AES key
 ```
 
 - **Salt constant**: `ulong.MaxValue.ToString(CultureInfo.InvariantCulture)` →
-  the ASCII string `18446744073709551615` (20 bytes). Never changes.
+  the string `18446744073709551615` in UTF-16LE (40 bytes). Never changes.
 - **Iterations**: 50,000.
 - **HMAC**: SHA-512.
 - **Output**: 32 bytes → AES-256 key.
@@ -316,23 +324,86 @@ byte[] h = SHA512.Create().ComputeHash(padded);
 for (int i = 0; i < 50_000; i++)
     h = SHA512.Create().ComputeHash(h);             // Hash 50,000 additional times
 
-uint magic = ((uint)h[0]   << 23) |                 // Note: <<23, not <<24 — MWB bug or deliberate?
-             ((uint)h[1]   << 16) |
-             ((uint)h[^1]  <<  8) |
+uint magic = ((uint)h[0]   << 23) +                 // Note: <<23, not <<24 — MWB bug or deliberate?
+             ((uint)h[1]   << 16) +
+             ((uint)h[^1]  <<  8) +
              ((uint)h[2]);
 ```
 
 - **Input**: security code ASCII, zero-padded to exactly 32 bytes. If the
   code is longer than 32 bytes, it is truncated. If shorter, zero-padded.
 - **SHA-512 initial hash + 50,000 iterations**. Result is a 64-byte digest.
-- **Bit extraction**: `h[0] << 23 | h[1] << 16 | h[63] << 8 | h[2]`. Note
-  the `<< 23` (not `<< 24`) — bit 31 is always 0, so the magic only
-  occupies bits 0-30, effectively 31 bits. **This is a quirk of the
-  reference implementation and must be replicated exactly** for interop.
+- **Packing**: `(h[0] << 23) + (h[1] << 16) + (h[63] << 8) + h[2]`. Note
+  the `<< 23` (not `<< 24`): `h[0]` and `h[1]` overlap in bit 23, so the
+  sum carries where an OR would not. **This is a quirk of the reference
+  implementation and must be replicated exactly** for interop.
 - Only the **upper 16 bits** (`MagicNumber & 0xFFFF0000`) end up on the
   wire (as bytes 2 and 3 of each packet), so `h[2]` and `h[63]` do not
   affect interop directly, but they do affect internal consistency if we
   ever log `MagicNumber`.
+
+### 7.5 PowerToys 0.103 and later: authenticated records (#76)
+
+Source: `Core/AuthenticatedStream.cs` at tag v0.103.3551 (PowerToys #52944).
+otak-kvm: `Crypto/MwbAuthenticatedStream.cs`,
+`MwbCompat.PowerToysAuthenticated`. Both TCP connections (15101 and 15100)
+are set up the same way. "Client" is the side that dialled.
+
+1. **Hello.** Each side at once sends 38 bytes in the clear, then reads the
+   other's:
+
+   | Offset | Size | Value |
+   |--------|------|-------|
+   | 0 | 4 | `"MWB"`, then `0x01` |
+   | 4 | 1 | purpose: 0 control (15101), 1 clipboard (15100) |
+   | 5 | 1 | role of the sender: 1 client, 0 server |
+   | 6 | 32 | random |
+
+   The purpose must be the same on both sides and the role the opposite one.
+2. **Keys.** 64 bytes = PBKDF2-SHA512(password = security code in UTF-8,
+   salt = client hello ‖ server hello, 100,000 iterations). The first 32 are
+   the AES-256 key for client → server, the last 32 for server → client.
+3. **Records.** Everything after the hellos travels as
+
+   ```
+   length (uint16, big-endian) ‖ AES-256-GCM ciphertext (length bytes) ‖ tag (16)
+   ```
+
+   with at most 16,384 bytes of plaintext and the two length bytes as
+   associated data. The nonce is 8 zero bytes, then the record's number in
+   its direction as uint32 big-endian, counting from 0. It is not sent, so a
+   changed, missing, repeated or reordered record fails to authenticate.
+   Record boundaries mean nothing to the packets inside.
+4. **Record 0 of each direction is empty** and confirms the key. A tag that
+   does not verify here means that the security codes differ.
+5. **Any later empty record is the end of writing**: its sender writes
+   nothing more. A connection that closes without one was cut.
+
+A failed record ends the connection. So does running out of record numbers
+(2^32 - 1), because a nonce must never repeat under one key. Hellos and
+record 0 must be exchanged within 10 seconds.
+
+0.103 speaks nothing else. It closes a connection whose first 4 bytes differ,
+and it tells the user ("Update Mouse Without Borders on both computers to the
+same version") only when it was the one that dialled, once.
+
+otak-kvm keeps the older schemes beside this one:
+
+- **Accepting** (`MwbSecureStreams.AcceptAsync`): the first 4 bytes decide.
+  `"MWB\x01"` is this scheme; anything else goes on to the trial decryption
+  of the older ones, whose first bytes are random (a 2^-32 chance of being
+  taken for this scheme). A peer that opened with this scheme is never
+  answered in an older one.
+- **Dialling**: one scheme per connection. A peer without a fixed scheme is
+  dialled again with the next one (`LegacyCompatPlanner`).
+
+An attacker who can disturb the connections can therefore still push such a
+peer to an older scheme, which needs the security code too but does not detect
+changed data. Fixing the peer's scheme to PowerToys 0.103 prevents that.
+
+> Checked against the published `AuthenticatedStream.cs` over loopback. Not
+> yet tried with an installed PowerToys 0.103; the parts of §10.5 and §12 on
+> 0.103 come from reading its source.
 
 ---
 
@@ -394,7 +465,7 @@ Default `TcpPort = 15100`, so:
 | Port  | Role            | Connection lifetime |
 |-------|-----------------|---------------------|
 | 15101 | Control & input | **Persistent** per peer pair. All encrypted steady-state packets (`Mouse`, `Keyboard`, `Heartbeat`, `Hello`, `Handshake`, `Clipboard` signaling) flow here. |
-| 15100 | Clipboard bulk  | **Ad hoc**. Opened by the receiver side after a `ClipboardAsk`, used to transfer the actual clipboard payload, then closed. Each transfer uses its own TCP connection. |
+| 15100 | Clipboard bulk  | **Ad hoc**. Opened per transfer, then closed. The side that wants the content connects and pulls (handshake type `Clipboard`, 69), or the side that has it connects and pushes (`ClipboardPush`, 79). See §12. |
 
 > MWB lets the user change `TcpPort` via settings (PowerToys default 15100,
 > `MouseWithoutBordersProperties.TCPPort`). otak-kvm configures the two
@@ -417,6 +488,8 @@ socket.SendTimeout       = 500;                     // ms
 ---
 
 ## 10. Handshake
+
+§10.1-10.4 hold up to PowerToys 0.102; for 0.103 and later see §10.5.
 
 Purpose: mutual proof that both sides possess the same AES key. Uses four
 random 32-bit nonces (`Machine1..4` slots) that the server bit-inverts and
@@ -547,6 +620,25 @@ receiving side the bridge keeps a machine's second connection as the
 standby of the first and drops the second copy of each event (DESIGN.md
 §6.3).
 
+### 10.5 PowerToys 0.103 and later: one Handshake each way (#76)
+
+`Class/SocketStuff.cs:1318-1345` (v0.103.3551). The streams have already
+proved the security code (§7.5), so the packets only say who is there. Both
+sides do the same:
+
+1. Send one `Handshake (126)` with `Src` = own machine id and `MachineName`
+   = own name. There are no nonces, and here `Src` is real, unlike in §10.1.
+2. Read the peer's. Anything but a Handshake, a `Src` of 0 (`ID.NONE`) or
+   255 (`ID.ALL`), or a blank name closes the connection.
+
+No `HandshakeAck (127)` follows. From then on 0.103 closes the connection on
+any `Handshake`, `HandshakeAck` or packet with a wrong magic number or
+checksum; the error counters of §11.1 are gone.
+
+otak-kvm does the same in `LegacyHandshake.IdentifyAsync`
+(`InvalidIdentification`), and refuses its own machine id as `Reflected`.
+The packet Ids of §10.4 are unchanged.
+
 ## 11. Reconnection and error handling
 
 ### 11.1 Error counters (`Class/SocketStuff.cs:531-556`, `1331-1365`)
@@ -589,35 +681,80 @@ standby of the first and drops the second copy of each event (DESIGN.md
 
 `Core/Clipboard.cs`, `Class/SocketStuff.cs:1633-1720`.
 
-Clipboard metadata flows on the **15101 control stream** (`Clipboard`,
-`ClipboardAsk`, `ClipboardPush`, `ClipboardDataEnd`, etc.). The actual
-bulk data (text / image / files) uses a **separate ad-hoc TCP connection
-to port 15100**.
+Up to 1 MiB, MWB sends clipboard content inline on the **15101 control
+stream** (`ClipboardText`, `ClipboardImage`, `ClipboardDataEnd`). Above
+that, and for files, it announces on 15101 (`Clipboard`) and the content
+moves over a **separate ad-hoc TCP connection to port 15100**.
 
 ### Flow
 
 1. Local clipboard changes on host A.
-2. A sends `PackageType.Clipboard` (type 69, big packet) on 15101 to B,
-   containing a `PostAction` hint (Other / Desktop / Mspaint) and
-   optionally size info in the payload.
-3. B wants the data → sends `PackageType.ClipboardAsk` (type 78) back on
-   15101.
-4. A opens a **new TCP connection to B on port 15100**.
-5. Both sides run `Clipboard.ShakeHand`, which is a brief encrypted
-   handshake over this new connection (different from the 15101 handshake
-   because it needs to convey the clipboard intent — push/ask direction,
-   `PostAction`, expected size, etc.).
-6. A streams the raw clipboard bytes. For text/small data this is a few
-   `ClipboardText (124)` / `ClipboardImage (125)` big packets terminated
-   by `ClipboardDataEnd (76)`. For large binary (files) the stream format
-   is documented in `Core/Clipboard.cs` — to be mapped to spec in M3.
-7. A closes the 15100 connection. The 15101 connection stays up throughout.
+2. If the content fits inline (compressed text, or an image PNG, at most
+   1 MiB), A streams it on the existing 15101 connection as a sequence of
+   `ClipboardText (124)` or `ClipboardImage (125)` big packets (48 payload
+   bytes each) terminated by `ClipboardDataEnd (76)`. No subconnection is
+   used; the flow ends here.
+3. Otherwise (bigger content, or any file), A sends `PackageType.Clipboard`
+   (type 69, big packet) on 15101 to announce it, with a `PostAction` hint
+   (Other / Desktop / Mspaint).
+4. B opens a **new TCP connection to A on port 15100** and shakes hands
+   with handshake type `Clipboard` (69) — a pull.
+5. A's 15100 listener replies with its own handshake, then writes a
+   1024-byte `{size}*{label}` header (label `image`, `text`, or a full file
+   path) followed by the raw bytes. MWB writes the whole `MemoryStream`
+   buffer it encoded the content into, so a PNG can be followed by zero
+   bytes.
+6. When B has no connection to A that B dialled itself, it does not expect
+   to reach A: instead of step 4 it sends `ClipboardAsk` (78) on 15101, and
+   A connects to B's 15100 with handshake type `ClipboardPush` (79) and
+   sends the same header and bytes (`Receiver.cs` ~314). A listener takes
+   content only on a handshake of type 79; on 69 it sends its own clipboard.
+7. The 15100 connection closes once the payload is delivered. The 15101
+   connection stays up throughout.
+
+### PowerToys 0.103 and later: the end of writing (#76)
+
+`Core/Clipboard.cs:1165-1330` (v0.103.3551). The flow, the two 64-byte
+handshake packets and the 1024-byte header are the same, inside the records of
+§7.5. New is who may write when:
+
+- The accepting side always answers with type 69, also to a push. The dialling
+  side refuses an answer of type 79.
+- The handshake settles which side sends: the dialling side after a 79, the
+  accepting side after a 69.
+- The side that does **not** send ends its writing (an empty record) right
+  after the handshake.
+- The side that sends waits for that before its header and payload, and ends
+  its own writing after the last byte.
+- The receiver needs that end right after the announced number of bytes and
+  drops the whole transfer when more data or a closed connection comes instead.
+- 0.103 also refuses a handshake whose `Src` is not the id it knows for that
+  machine name, or whose machine has no live control connection.
 
 ### otak-kvm decision
 
-For v1 (`M3`) we implement **text-only** clipboard interop. Images and
-files are left as TODO. The subconnection lifecycle itself must still be
-wired up because the control packets arrive regardless of payload type.
+otak-kvm implements the inline path for both text and images (at most
+`LegacyClipboardFraming.MaxInlineBytes`, 1 MiB) and, for images only, the
+subconnection path above that size:
+
+- Outbound: an image over 1 MiB is pushed straight to the peer's 15100
+  (`LegacyImageChannel.Push`, handshake type 79). otak-kvm never sends a
+  `Clipboard` (69) announcement for its own content.
+- Inbound: an image a peer announces (`Clipboard`, 69) is pulled from its
+  15100 (`LegacyClipboardPulls`, handshake type 69); our own 15100 listener
+  also accepts a peer's unsolicited push.
+- Not implemented: text or files over the pull path (an announced transfer
+  that is not an image is read only as far as its header, then dropped as
+  `Unsupported`), sending our own announcement, and answering
+  `ClipboardAsk` (78) — the packet type is recognized but otak-kvm neither
+  sends nor reacts to it.
+- Files: `FileUploadHandler` still sends them with handshake type 69, which
+  otak-kvm peers accept and MWB does not. Towards a PowerToys 0.103 peer
+  `LegacyClipboardChannelClient.SendAsync` refuses that before it connects
+  (`NotSupportedException`): the peer would wait for our request.
+- A PowerToys 0.103 peer that connects to our 15100 with type 69 wants our
+  clipboard. otak-kvm does not serve it and closes the connection (6004
+  `Unsupported`).
 
 ---
 
@@ -647,14 +784,16 @@ Reference for `LegacyEventConverter.cs` in M2-e.
 
 | `PackageType`            | `InputEvent`                        | Conversion notes |
 |--------------------------|-------------------------------------|------------------|
-| `Mouse (123)`            | `MouseMoveEvent` / `MouseButtonEvent` / `MouseWheelEvent` | Dispatch based on `Md.dwFlags`: if `WM_MOUSEMOVE` bit set → move with virtual coords `(Md.X, Md.Y)`; if button mask → button event; `WM_MOUSEWHEEL` → wheel with `Md.WheelDelta`. |
-| `Keyboard (122)`         | `KeyEvent`                          | `VirtualKey = Kd.wVk`, `ScanCode = MapVirtualKey(wVk)`, `State = (Kd.dwFlags & LLKHF_UP) ? Up : Down`, `Extended = (Kd.dwFlags & LLKHF_EXTENDED) != 0`. |
+| `Mouse (123)`            | `MouseMoveEvent` / `MouseButtonEvent` / `MouseWheelEvent` | Dispatch based on `Md.dwFlags`: `WM_MOUSEMOVE` → move with virtual coords `(Md.X, Md.Y)`, or a relative move when both are 100000 or more away from 0 (MWB "Move mouse relatively": each delta is moved 100000 away from 0, `Event.MOVE_MOUSE_RELATIVE`); button message → button event, where `WM_XBUTTONDOWN` / `WM_XBUTTONUP` carry the button number (1 or 2) in `Md.WheelDelta` (0, from otak-kvm up to 0.1.13, is read as 1); `WM_MOUSEWHEEL` → wheel with `Md.WheelDelta`. Sending: a relative move of (0, 0), the keep-awake nudge, goes out as `Awake`, because MWB takes any `Mouse` packet as being controlled. |
+| `Keyboard (122)`         | `KeyEvent`                          | `VirtualKey = Kd.wVk`, `ScanCode = 0` (MWB sends none; `InputInjector` then injects by virtual key, as MWB does), `State = (Kd.dwFlags & LLKHF_UP) ? Up : Down`, `Extended = (Kd.dwFlags & LLKHF_EXTENDED) != 0`. |
 | `Hello (3)`              | `PeerHelloEvent`                    | `DisplayName = DATA.MachineName` (trimmed), `Version = "mwb-legacy"`. |
 | `Heartbeat (20)`, `Heartbeat_ex (51..53)` | `PeerHeartbeatEvent`    | All four heartbeat variants normalize to the same event. |
 | `ByeBye (4)`             | `PeerGoodbyeEvent`                  | `Reason = null`. |
-| `Clipboard (69)` / `ClipboardAsk (78)` / `ClipboardPush (79)` / `ClipboardText (124)` / `ClipboardImage (125)` / `ClipboardDataEnd (76)` | (M3: `ClipboardTextEvent` / `ClipboardImageEvent`) | v1: **drop**. v2 (M3): reassemble multi-packet clipboard transfer, emit one event per complete payload. |
+| `ClipboardText (124)` / `ClipboardImage (125)` / `ClipboardDataEnd (76)` | `ClipboardTextEvent` / `ClipboardImageEvent` | Reassembled by `LegacyClipboardReassembler`: chunks accumulate per connection and the terminator emits one event (`ClipboardImage` payload decoded as a PNG). |
+| `Clipboard (69)`         | (none directly)                     | Read only to trigger a pull of the announced image (`PullAnnounced` → `LegacyImageChannel.PullAsync`); otherwise not converted. |
+| `ClipboardAsk (78)` / `ClipboardPush (79)` | —                     | Recognized, not emitted as `InputEvent`. `ClipboardPush` only marks the handshake of the 15100 subconnection (see §12); otak-kvm never sends or answers `ClipboardAsk`. |
 | `Matrix (128)` + flags   | `MatrixUpdateEvent`                 | v1: **drop** (otak-kvm carries its own matrix in UI). v2: parse `Machine1..4` as the matrix slots and emit. |
-| `NextMachine (121)`, `MachineSwitched (77)`, `HideMouse (50)`, `Awake (21)` | —     | Drop for MVP. Optionally pass through as diagnostic logs. |
+| `NextMachine (121)`, `MachineSwitched (77)`, `HideMouse (50)`, `Awake (21)` | —     | Received: dropped (`Awake` still counts as a sign of life). `Awake` is sent for a keep-awake nudge, see `Mouse`. |
 | `Handshake (126)` / `HandshakeAck (127)` | —                          | Consumed by `LegacyHandshake`, never emitted as `InputEvent`. |
 | `Hi (2)`                 | —                                   | Drop. MWB uses it rarely. |
 | `Invalid (0xFF)` / `Error (0xFE)` | —                           | Signals to the framer; never emitted as `InputEvent`. |
@@ -691,13 +830,31 @@ shallow clone was taken (2026-04 snapshot).
 
 ## 16. Compatibility notes
 
-### 16.1 MWB versions tested
+### 16.1 MWB versions
+
+| `MwbCompat` | Versions | Key | Encryption and handshake |
+|-------------|----------|-----|--------------------------|
+| `Garage` | Standalone MWB up to 2.2.1.x | PBKDF2-SHA1, fixed salt, 50,000 | AES-256-CBC, fixed IV; Handshake / HandshakeAck |
+| `PowerToys` | PowerToys 0.64 to 0.100 | PBKDF2-SHA512, fixed salt, 50,000 | as Garage |
+| `PowerToysSalted` | PowerToys 0.101 and 0.102 | PBKDF2-SHA512, 100,000; each direction starts with 32 clear bytes, a random salt and a random IV | AES-256-CBC; Handshake / HandshakeAck |
+| `PowerToysAuthenticated` | PowerToys 0.103 (0.103.3551) and later | §7.5 | AES-256-GCM records; one Handshake each way (§10.5) |
+
+The magic number uses SHA-256 for Garage and SHA-512 for the rest (§7.4).
+otak-kvm accepts all four whatever is configured. MWB itself connects only to
+its own kind, so 0.103 and older versions cannot share a pool directly.
+
+Tested or targeted:
 
 - **MWB 2.2.1.327** (standalone Microsoft Garage MSI, 2021-03) — primary
   interop target. otak-kvm M2 exit criterion.
 - **MWB in PowerToys v0.98.x** (2026) — same wire format, same ports,
   minor codebase refactors but protocol unchanged. Should interoperate
   without changes.
+- **MWB in PowerToys v0.101.2362** — connected as `PowerToysSalted`
+  (2026-10-08).
+- **MWB in PowerToys v0.103.3551** (2026-12-22) — not yet tried with an
+  installed copy; only its `AuthenticatedStream.cs` was run against
+  otak-kvm's side of §7.5.
 - **MWB 1.x (XP SP3 era)** — target for M3. The protocol was stable
   before 2.x; the main risk is any `Heartbeat_ex_*` variants that older
   builds may not send or handle. Mitigation: emit plain `Heartbeat (20)`
@@ -724,6 +881,13 @@ the UI must explicitly enable Legacy per peer; it is not the default.
   or only for display? If required, we must synthesize a minimal matrix.
 - **Q4**: How does `ClipboardAsk` resolve which host:port to connect back
   on? Is the source IP taken from the control socket, or is there a
-  field in the packet? (Needs `Core/Clipboard.cs` read in M3.)
+  field in the packet? Answered for otak-kvm's own push/pull path, which
+  never uses `ClipboardAsk`: `LegacyPeer.TryFindClipboardPort` takes the
+  peer's address from the already-connected 15101 socket and assumes its
+  clipboard listener is one port below its control port (the pair MWB
+  uses). MWB does the same for its pull and its `ClipboardAsk` answer
+  (`ConnectToRemoteClipboardSocket`): the address of the control connection
+  to that machine name, or the name itself when it has none, and its own
+  `TcpPort`.
 
 These are testable against a real MWB 2.2.1 instance during M2-g.

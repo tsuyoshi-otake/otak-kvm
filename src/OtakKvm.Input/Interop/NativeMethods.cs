@@ -243,7 +243,7 @@ internal static partial class NativeMethods
     [LibraryImport("user32.dll", EntryPoint = "MapVirtualKeyW")]
     public static partial uint MapVirtualKeyW(uint uCode, uint uMapType);
 
-    public const uint MAPVK_VK_TO_VSC_EX = 0x04;
+    public const uint MAPVK_VK_TO_VSC = 0x00;
 
     // ---------- Screen metrics (user32) ----------
 

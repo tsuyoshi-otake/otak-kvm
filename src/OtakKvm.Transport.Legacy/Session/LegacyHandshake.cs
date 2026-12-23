@@ -1,6 +1,8 @@
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using OtakKvm.Core;
+using OtakKvm.Transport.Legacy.Bridge;
+using OtakKvm.Transport.Legacy.Crypto;
 using OtakKvm.Transport.Legacy.Protocol;
 using OtakKvm.Transport.Legacy.Wire;
 
@@ -23,8 +25,14 @@ public enum HandshakeOutcome
     PeerClosed,
     TooManyInvalidPackets,
     NonceMismatch,
-    UnexpectedPackageType,
     Cancelled,
+
+    /// <summary>
+    /// A peer that proved the security code did not say who it is: something
+    /// other than a Handshake, a reserved machine id, or no name
+    /// (<see cref="MwbCompat.PowerToysAuthenticated"/> only).
+    /// </summary>
+    InvalidIdentification,
 
     /// <summary>
     /// The peer's Handshake carried this host's own machine id or nonces:
@@ -35,14 +43,19 @@ public enum HandshakeOutcome
 }
 
 /// <summary>
-/// Implements the MWB handshake: 10 Handshake packets with random nonces,
-/// then verify the server's HandshakeAck contains bit-inverted nonces.
+/// Learns who is at the other end of a control connection. Up to PowerToys
+/// 0.102: 10 Handshake packets with random nonces, then verify the server's
+/// HandshakeAck contains bit-inverted nonces. From PowerToys 0.103, whose
+/// streams already proved the security code: one Handshake packet each way.
 /// See docs/PROTOCOL-LEGACY.md §10 and MWB <c>SocketStuff.cs:1089-1450</c>.
 /// </summary>
 public static class LegacyHandshake
 {
     private const int HandshakeRepeats = 10;
     private const int PreTrustErrorLimit = PacketErrorCounter.MaxPreTrustErrors;
+
+    /// <summary>The 15101 control connection, for <see cref="MwbSecureStreams"/>.</summary>
+    public static MwbChannel Channel { get; } = new(Purpose: 0, IsHandshakeFrameHead);
 
     /// <summary>
     /// <see cref="Crypto.MwbFirstPacketValidator"/> for the 15101 control
@@ -55,6 +68,86 @@ public static class LegacyHandshake
         packetHead.Length >= LegacyDATA.SmallSize
         && packetHead[0] == (byte)LegacyPackageType.Handshake
         && PackageHeader.Validate(packetHead, magic);
+
+    /// <summary>
+    /// The handshake <paramref name="streams"/>' scheme calls for, on either
+    /// side of a connection whose streams have just been set up.
+    /// </summary>
+    public static Task<HandshakeResult> PerformAsync(
+        MwbSecureStreams streams,
+        MachineId selfId,
+        string selfMachineName,
+        PeerDirection direction,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(streams);
+        var reader = new LegacyFrameReader(streams.DecryptStream, streams.Magic);
+        var writer = new LegacyFrameWriter(streams.EncryptStream, streams.Magic);
+        if (streams.Compat == MwbCompat.PowerToysAuthenticated)
+        {
+            return IdentifyAsync(reader, writer, selfId, selfMachineName, ct);
+        }
+
+        return direction == PeerDirection.Outbound
+            ? PerformClientAsync(reader, writer, selfId, selfMachineName, ct)
+            : PerformServerAsync(reader, writer, selfId, selfMachineName, ct);
+    }
+
+    /// <summary>
+    /// PowerToys 0.103's exchange (<c>SocketStuff.OpenMessageConnection</c>),
+    /// the same on both sides: send one Handshake with our id and name, read
+    /// the peer's. There is no HandshakeAck, and PowerToys closes a connection
+    /// that brings another Handshake later.
+    /// </summary>
+    internal static async Task<HandshakeResult> IdentifyAsync(
+        LegacyFrameReader reader,
+        LegacyFrameWriter writer,
+        MachineId selfId,
+        string selfMachineName,
+        CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(reader);
+        ArgumentNullException.ThrowIfNull(writer);
+        ArgumentException.ThrowIfNullOrEmpty(selfMachineName);
+
+        var hello = new LegacyDATA { Type = LegacyPackageType.Handshake, Src = selfId.Value };
+        hello.WriteMachineName(selfMachineName);
+        FrameReadResult frame;
+        try
+        {
+            await writer.WriteAsync(hello, ct).ConfigureAwait(false);
+            frame = await reader.ReadAsync(ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            return new HandshakeResult(HandshakeOutcome.Cancelled, default, null, "cancelled");
+        }
+
+        if (frame.Outcome is FrameReadOutcome.EndOfStream or FrameReadOutcome.TruncatedFrame)
+        {
+            return new HandshakeResult(HandshakeOutcome.PeerClosed, default, null, frame.Outcome.ToString());
+        }
+
+        if (frame.Outcome != FrameReadOutcome.Valid || frame.Packet.Type != LegacyPackageType.Handshake)
+        {
+            return new HandshakeResult(HandshakeOutcome.InvalidIdentification, default, null,
+                $"expected a Handshake, got {(frame.Outcome == FrameReadOutcome.Valid ? frame.Packet.Type : frame.Outcome)}");
+        }
+
+        var peerId = new MachineId(frame.Packet.Src);
+        var peerName = frame.Packet.ReadMachineName();
+        if (peerId.Value is (uint)LegacyIdReserved.None or (uint)LegacyIdReserved.All
+            || string.IsNullOrWhiteSpace(peerName))
+        {
+            return new HandshakeResult(HandshakeOutcome.InvalidIdentification, default, null,
+                "the peer's Handshake carried no usable machine id or name");
+        }
+
+        return peerId == selfId
+            ? new HandshakeResult(HandshakeOutcome.Reflected, default, null,
+                "peer Handshake carried this host's own machine id")
+            : new HandshakeResult(HandshakeOutcome.Ok, peerId, peerName, null);
+    }
 
     /// <summary>
     /// Client-side handshake. MWB is symmetric: both sides open by sending

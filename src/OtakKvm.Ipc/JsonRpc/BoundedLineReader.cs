@@ -1,4 +1,5 @@
 using System.Text;
+using OtakKvm.Core;
 
 namespace OtakKvm.Ipc.JsonRpc;
 
@@ -10,12 +11,26 @@ namespace OtakKvm.Ipc.JsonRpc;
 /// </summary>
 internal sealed class BoundedLineReader
 {
-    /// <summary>1 MiB of characters: far above any control request the App sends.</summary>
-    public const int DefaultMaxLineChars = 1024 * 1024;
+    /// <summary>
+    /// Room for the largest message, a clipboard image of
+    /// <see cref="ClipboardPng.MaxBytes"/> in base64 or a clipboard text of
+    /// <see cref="OtakKvmIpcConstants.MaxClipboardTextChars"/>, where JSON
+    /// writes a char as up to the six of <c>\uXXXX</c>. The rest is for the
+    /// envelope.
+    /// </summary>
+    public const int DefaultMaxLineChars =
+        (LongestImageChars > LongestTextChars ? LongestImageChars : LongestTextChars) + (64 * 1024);
+
+    private const int LongestImageChars = (ClipboardPng.MaxBytes + 2) / 3 * 4;
+    private const int LongestTextChars = 6 * OtakKvmIpcConstants.MaxClipboardTextChars;
+
+    // A cleared StringBuilder keeps its memory. Connections live for days,
+    // so one that held an image is replaced instead.
+    private const int KeptLineChars = 64 * 1024;
 
     private readonly TextReader _reader;
     private readonly char[] _buffer = new char[4096];
-    private readonly StringBuilder _line = new();
+    private StringBuilder _line = new();
     private int _start;
     private int _end;
 
@@ -36,7 +51,15 @@ internal sealed class BoundedLineReader
     /// </summary>
     public async Task<string?> ReadLineAsync(CancellationToken ct)
     {
-        _line.Clear();
+        if (_line.Capacity > KeptLineChars)
+        {
+            _line = new StringBuilder();
+        }
+        else
+        {
+            _line.Clear();
+        }
+
         while (true)
         {
             if (_start == _end)

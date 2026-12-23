@@ -742,6 +742,30 @@ public class ProfilesViewModelTests
         vm.NeedsRestart.ShouldBeFalse("work stays the profile the Service loads");
     }
 
+    [Fact]
+    public async Task Create_WhileTheServiceIsAway_NeverOverwritesAStoredProfileOfThatName()
+    {
+        await using var svc = TwoProfiles();
+        using var _pipe = ServiceConnection.UsePipe(svc.PipeName);
+        using var _prompt = UserPrompt.Use(_ => Task.FromResult(true));
+        var vm = await LoadedAsync();
+        var stored = svc.Profiles["home"];
+        await svc.StopAsync();
+        await vm.RefreshCommand.ExecuteAsync(null);
+        vm.NewProfileName = "HOME";   // the emptied list cannot tell that it exists
+        await vm.CreateProfileCommand.ExecuteAsync(null);
+        svc.Resume();
+        await vm.RefreshCommand.ExecuteAsync(null);
+
+        await vm.SaveCommand.ExecuteAsync(null);
+
+        svc.Count("saveProfile").ShouldBe(0);
+        svc.Profiles["home"].ShouldBe(stored);
+        vm.StatusSeverity.ShouldBe("Error");
+        vm.Status.ShouldContain("既にある");
+        vm.IsNewProfile.ShouldBeTrue("the user's edit stays, unsaved");
+    }
+
     // ------------------------------------------------------------------
     // Test doubles
     // ------------------------------------------------------------------

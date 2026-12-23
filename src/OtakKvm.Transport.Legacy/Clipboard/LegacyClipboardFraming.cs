@@ -6,28 +6,37 @@ using OtakKvm.Transport.Legacy.Protocol;
 namespace OtakKvm.Transport.Legacy.Clipboard;
 
 /// <summary>
-/// Helpers that serialize a clipboard text payload as a sequence of MWB
-/// big-packets (<see cref="LegacyPackageType.ClipboardText"/> chunks +
-/// terminating <see cref="LegacyPackageType.ClipboardDataEnd"/>), and
-/// reassemble the reverse direction. Mirrors <c>Core/Clipboard.cs:253-373</c>.
+/// Helpers that serialize clipboard content as a sequence of MWB big-packets
+/// (<see cref="LegacyPackageType.ClipboardText"/> or
+/// <see cref="LegacyPackageType.ClipboardImage"/> chunks + terminating
+/// <see cref="LegacyPackageType.ClipboardDataEnd"/>), and reassemble the
+/// reverse direction for text. Mirrors <c>Core/Clipboard.cs:253-373</c>.
 /// </summary>
 /// <remarks>
 /// <para>
 /// MWB's "small data" clipboard path streams these packets on the
 /// <b>control</b> TCP connection (port 15101) — no separate clipboard port
-/// hand-shake is needed for payloads up to
-/// <see cref="MwbClipboardTextCodec.MaxInlineCompressedBytes"/>. See
-/// <c>Core/Receiver.cs:361-379</c>.
+/// hand-shake is needed for payloads up to <see cref="MaxInlineBytes"/>. See
+/// <c>Core/Receiver.cs:361-379</c>. A receiver gives up on a transfer once
+/// about 100 other packets arrived inside it, so the sender writes all of
+/// its packets without a break.
 /// </para>
 /// <para>
 /// The chunked payload is <see cref="MwbClipboardTextCodec"/>'s Deflate
-/// stream. The final chunk is zero-padded to
-/// <see cref="LegacyDATA.ClipboardChunkSize"/>; the Deflate end-of-stream
-/// marker makes the padding harmless.
+/// stream for text and the PNG file for an image. The final chunk is
+/// zero-padded to <see cref="LegacyDATA.ClipboardChunkSize"/>; both formats
+/// mark their own end, which makes the padding harmless.
 /// </para>
 /// </remarks>
 public static class LegacyClipboardFraming
 {
+    /// <summary>
+    /// Largest payload MWB sends this way
+    /// (<c>MAX_CLIPBOARD_DATA_SIZE_CAN_BE_SENT_INSTANTLY_TCP</c>); above it
+    /// the content goes over the clipboard port.
+    /// </summary>
+    public const int MaxInlineBytes = 1024 * 1024;
+
     /// <summary>
     /// Encode <paramref name="text"/> into a sequence of
     /// <see cref="LegacyPackageType.ClipboardText"/> packets followed by
@@ -40,8 +49,8 @@ public static class LegacyClipboardFraming
     /// packet id per packet.</param>
     /// <returns>
     /// Packets in wire order, or an empty list when the compressed text
-    /// exceeds <see cref="MwbClipboardTextCodec.MaxInlineCompressedBytes"/>
-    /// (MWB's pull path for large data is not implemented).
+    /// exceeds <see cref="MaxInlineBytes"/> (larger text is not sent over the
+    /// clipboard port).
     /// </returns>
     public static IReadOnlyList<LegacyDATA> Encode(
         string text,
@@ -53,11 +62,34 @@ public static class LegacyClipboardFraming
         ArgumentNullException.ThrowIfNull(nextPacketId);
 
         var bytes = MwbClipboardTextCodec.Encode(text);
-        if (bytes.Length > MwbClipboardTextCodec.MaxInlineCompressedBytes)
-        {
-            return [];
-        }
+        return bytes.Length > MaxInlineBytes
+            ? []
+            : Split(LegacyPackageType.ClipboardText, bytes, selfId, target, nextPacketId);
+    }
 
+    /// <summary>
+    /// Like <see cref="Encode"/> for an image: <paramref name="png"/> as
+    /// <see cref="LegacyPackageType.ClipboardImage"/> packets and the
+    /// terminator. At most <see cref="MaxInlineBytes"/>.
+    /// </summary>
+    public static IReadOnlyList<LegacyDATA> EncodeImage(
+        ReadOnlySpan<byte> png,
+        MachineId selfId,
+        MachineId target,
+        Func<int> nextPacketId)
+    {
+        ArgumentNullException.ThrowIfNull(nextPacketId);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(png.Length, MaxInlineBytes, nameof(png));
+        return Split(LegacyPackageType.ClipboardImage, png, selfId, target, nextPacketId);
+    }
+
+    private static List<LegacyDATA> Split(
+        LegacyPackageType type,
+        ReadOnlySpan<byte> bytes,
+        MachineId selfId,
+        MachineId target,
+        Func<int> nextPacketId)
+    {
         var chunkCount = (bytes.Length + LegacyDATA.ClipboardChunkSize - 1) / LegacyDATA.ClipboardChunkSize;
         var packets = new List<LegacyDATA>(chunkCount + 1);
         var des = target == MachineId.None ? (uint)LegacyIdReserved.All : target.Value;
@@ -67,11 +99,11 @@ public static class LegacyClipboardFraming
         {
             var len = Math.Min(LegacyDATA.ClipboardChunkSize, bytes.Length - offset);
             chunk.Clear();
-            bytes.AsSpan(offset, len).CopyTo(chunk);
+            bytes.Slice(offset, len).CopyTo(chunk);
 
             var packet = new LegacyDATA
             {
-                Type = LegacyPackageType.ClipboardText,
+                Type = type,
                 Id = nextPacketId(),
                 Src = selfId.Value,
                 Des = des,

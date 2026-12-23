@@ -5,18 +5,18 @@ namespace OtakKvm.App.Tests;
 
 /// <summary>
 /// The App half of clipboard sharing, driven through a fake clipboard and a
-/// fake Service: local copies go out once, peer text is applied, and applied
-/// text never bounces back to the peers.
+/// fake Service: local copies go out once, peer content is applied, and
+/// applied content never bounces back to the peers.
 /// </summary>
 public sealed class ClipboardSyncTests
 {
     private sealed class Fakes
     {
-        public string? Clipboard;
+        public ClipboardContent? Clipboard;
         public bool ClipboardLocked;
         public bool ServiceDown;
         public bool ServiceRefuses;
-        public List<string> Published { get; } = [];
+        public List<ClipboardContent> Published { get; } = [];
         public ClipboardSync? Sync;
 
         // Set to raise the clipboard-change notification from inside the
@@ -28,14 +28,14 @@ public sealed class ClipboardSyncTests
         {
             Sync = new ClipboardSync(
                 () => Task.FromResult(ClipboardLocked ? null : Clipboard),
-                text =>
+                content =>
                 {
                     if (ClipboardLocked)
                     {
                         return Task.FromResult(false);
                     }
 
-                    Clipboard = text;
+                    Clipboard = content;
                     if (NotifyDuringWrite)
                     {
                         NotificationDuringWrite = Sync!.OnLocalClipboardChangedAsync();
@@ -43,7 +43,7 @@ public sealed class ClipboardSyncTests
 
                     return Task.FromResult(true);
                 },
-                text =>
+                content =>
                 {
                     if (ServiceDown)
                     {
@@ -55,7 +55,7 @@ public sealed class ClipboardSyncTests
                         return Task.FromResult(false);
                     }
 
-                    Published.Add(text);
+                    Published.Add(content);
                     return Task.FromResult(true);
                 });
             return Sync;
@@ -67,12 +67,12 @@ public sealed class ClipboardSyncTests
     {
         var f = new Fakes();
         using var sync = f.Create();
-        f.Clipboard = "copied";
+        f.Clipboard = new ClipboardText("copied");
 
         (await sync.OnLocalClipboardChangedAsync()).ShouldBeTrue();
         (await sync.OnLocalClipboardChangedAsync()).ShouldBeFalse();
 
-        f.Published.ShouldBe(["copied"]);
+        f.Published.ShouldBe([new ClipboardText("copied")]);
     }
 
     [Fact]
@@ -81,8 +81,8 @@ public sealed class ClipboardSyncTests
         var f = new Fakes();
         using var sync = f.Create();
 
-        (await sync.ApplyRemoteAsync("from peer")).ShouldBeTrue();
-        f.Clipboard.ShouldBe("from peer");
+        (await sync.ApplyRemoteAsync(new ClipboardText("from peer"))).ShouldBeTrue();
+        f.Clipboard.ShouldBe(new ClipboardText("from peer"));
 
         // WM_CLIPBOARDUPDATE for our own write arrives afterwards.
         (await sync.OnLocalClipboardChangedAsync()).ShouldBeFalse();
@@ -95,7 +95,7 @@ public sealed class ClipboardSyncTests
         var f = new Fakes { NotifyDuringWrite = true };
         using var sync = f.Create();
 
-        (await sync.ApplyRemoteAsync("from peer")).ShouldBeTrue();
+        (await sync.ApplyRemoteAsync(new ClipboardText("from peer"))).ShouldBeTrue();
         (await f.NotificationDuringWrite.ShouldNotBeNull()).ShouldBeFalse();
 
         f.Published.ShouldBeEmpty();
@@ -106,31 +106,31 @@ public sealed class ClipboardSyncTests
     {
         var f = new Fakes();
         using var sync = f.Create();
-        await sync.ApplyRemoteAsync("from peer");
+        await sync.ApplyRemoteAsync(new ClipboardText("from peer"));
 
-        f.Clipboard = "my own copy";
+        f.Clipboard = new ClipboardText("my own copy");
         (await sync.OnLocalClipboardChangedAsync()).ShouldBeTrue();
 
-        f.Published.ShouldBe(["my own copy"]);
+        f.Published.ShouldBe([new ClipboardText("my own copy")]);
     }
 
     [Fact]
     public async Task ServiceUnreachable_DoesNotThrow_AndTheSameTextIsRetriedNextTime()
     {
-        var f = new Fakes { ServiceDown = true, Clipboard = "copied" };
+        var f = new Fakes { ServiceDown = true, Clipboard = new ClipboardText("copied") };
         using var sync = f.Create();
 
         (await sync.OnLocalClipboardChangedAsync()).ShouldBeFalse();
 
         f.ServiceDown = false;
         (await sync.OnLocalClipboardChangedAsync()).ShouldBeTrue();
-        f.Published.ShouldBe(["copied"]);
+        f.Published.ShouldBe([new ClipboardText("copied")]);
     }
 
     [Fact]
     public async Task ServiceRefusal_IsNotRememberedAsShared()
     {
-        var f = new Fakes { ServiceRefuses = true, Clipboard = "copied" };
+        var f = new Fakes { ServiceRefuses = true, Clipboard = new ClipboardText("copied") };
         using var sync = f.Create();
 
         (await sync.OnLocalClipboardChangedAsync()).ShouldBeFalse();
@@ -146,7 +146,51 @@ public sealed class ClipboardSyncTests
         using var sync = f.Create();
 
         (await sync.OnLocalClipboardChangedAsync()).ShouldBeFalse();
-        (await sync.ApplyRemoteAsync("x")).ShouldBeFalse();
+        (await sync.ApplyRemoteAsync(new ClipboardText("x"))).ShouldBeFalse();
         f.Published.ShouldBeEmpty();
+    }
+
+    // Two arrays with the same bytes, as two reads of one clipboard give.
+    private static ClipboardImage Image(byte seed) => new([seed, 2, 3]);
+
+    [Fact]
+    public async Task LocalImage_IsPublishedOnce_EvenWhenTheChangeRepeats()
+    {
+        var f = new Fakes { Clipboard = Image(1) };
+        using var sync = f.Create();
+
+        (await sync.OnLocalClipboardChangedAsync()).ShouldBeTrue();
+        f.Clipboard = Image(1);
+        (await sync.OnLocalClipboardChangedAsync()).ShouldBeFalse();
+        f.Clipboard = Image(9);
+        (await sync.OnLocalClipboardChangedAsync()).ShouldBeTrue();
+
+        f.Published.Count.ShouldBe(2);
+    }
+
+    [Fact]
+    public async Task RemoteImage_IsApplied_AndIsNotEchoed()
+    {
+        var f = new Fakes();
+        using var sync = f.Create();
+        var image = Image(1);
+
+        (await sync.ApplyRemoteAsync(image)).ShouldBeTrue();
+        f.Clipboard.ShouldBeSameAs(image);
+        (await sync.OnLocalClipboardChangedAsync()).ShouldBeFalse();
+
+        f.Published.ShouldBeEmpty();
+    }
+
+    [Fact]
+    public async Task TextSharedBeforeAnImage_IsPublishedWhenCopiedAgain()
+    {
+        var f = new Fakes { Clipboard = new ClipboardText("copied") };
+        using var sync = f.Create();
+        (await sync.OnLocalClipboardChangedAsync()).ShouldBeTrue();
+        await sync.ApplyRemoteAsync(Image(1));
+
+        f.Clipboard = new ClipboardText("copied");
+        (await sync.OnLocalClipboardChangedAsync()).ShouldBeTrue();
     }
 }

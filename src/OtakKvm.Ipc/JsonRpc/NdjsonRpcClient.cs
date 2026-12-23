@@ -17,11 +17,6 @@ namespace OtakKvm.Ipc.JsonRpc;
 /// </remarks>
 public sealed class NdjsonRpcClient : IAsyncDisposable
 {
-    private static readonly JsonSerializerOptions Options = new(JsonSerializerDefaults.Web)
-    {
-        DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull,
-    };
-
     private readonly string _pipeName;
     private readonly NamedPipeClientStream _pipe;
     private readonly StreamReader _reader;
@@ -94,9 +89,9 @@ public sealed class NdjsonRpcClient : IAsyncDisposable
         var id = Interlocked.Increment(ref _nextId);
         var paramsElement = parameters is null
             ? (JsonElement?)null
-            : JsonSerializer.SerializeToElement(parameters, Options);
+            : JsonSerializer.SerializeToElement(parameters, RpcJson.Options);
         var req = new RpcRequest("2.0", id, method, paramsElement);
-        var reqJson = JsonSerializer.Serialize(req, Options);
+        var reqJson = JsonSerializer.Serialize(req, RpcJson.Options);
 
         var tcs = new TaskCompletionSource<RpcResponse>(TaskCreationOptions.RunContinuationsAsynchronously);
         _pending[id] = tcs;
@@ -139,7 +134,7 @@ public sealed class NdjsonRpcClient : IAsyncDisposable
             throw new InvalidDataException("IPC response had no result.");
         }
 
-        return result.Deserialize<TResult>(Options)
+        return result.Deserialize<TResult>(RpcJson.Options)
             ?? throw new InvalidDataException("IPC response deserialized to null.");
     }
 
@@ -201,7 +196,7 @@ public sealed class NdjsonRpcClient : IAsyncDisposable
 
             if (hasId)
             {
-                var resp = root.Deserialize<RpcResponse>(Options);
+                var resp = root.Deserialize<RpcResponse>(RpcJson.Options);
                 if (resp?.Id is { } id && _pending.TryRemove(id, out var tcs))
                 {
                     tcs.TrySetResult(resp);
@@ -209,7 +204,7 @@ public sealed class NdjsonRpcClient : IAsyncDisposable
             }
             else
             {
-                var req = root.Deserialize<RpcRequest>(Options);
+                var req = root.Deserialize<RpcRequest>(RpcJson.Options);
                 if (req?.Method is not null)
                 {
                     try

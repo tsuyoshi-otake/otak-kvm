@@ -22,14 +22,6 @@ public static class MwbClipboardTextCodec
     public const string FormatSeparator = "{4CFF57F7-BEDD-43d5-AE8F-27A61E886F2F}";
 
     /// <summary>
-    /// Largest compressed payload MWB sends inline
-    /// (<c>MAX_CLIPBOARD_DATA_SIZE_CAN_BE_SENT_INSTANTLY_TCP</c>). Above it
-    /// MWB switches to the clipboard-port pull path, which this codec does
-    /// not cover.
-    /// </summary>
-    public const int MaxInlineCompressedBytes = 1024 * 1024;
-
-    /// <summary>
     /// Upper bound on decompressed bytes accepted from a peer, so a small
     /// hostile Deflate stream cannot expand without limit.
     /// </summary>
@@ -154,4 +146,7 @@ public enum MwbClipboardDecodeFailure
 
     /// <summary>It inflated, but holds only RTF / HTML (or empty) segments.</summary>
     NoTextSegment,
+
+    /// <summary>An image that is not a complete PNG.</summary>
+    InvalidPng,
 }

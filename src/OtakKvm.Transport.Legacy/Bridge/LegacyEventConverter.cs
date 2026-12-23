@@ -31,6 +31,13 @@ public static class LegacyEventConverter
     private const int LLKHF_EXTENDED = 0x01;
     private const int LLKHF_UP = 0x80;
 
+    // MWB's Event.MOVE_MOUSE_RELATIVE: a relative move carries each delta this
+    // far away from 0, on both axes, so it cannot be read as a position.
+    private const int RelativeMoveOffset = 100_000;
+
+    // Number of the second X button, carried in WheelDelta (as in mouseData).
+    private const int XButton2Number = 2;
+
     private const string LegacyPeerVersion = "mwb-legacy";
 
     /// <summary>
@@ -111,12 +118,19 @@ public static class LegacyEventConverter
 
         switch (evt)
         {
+            case MouseMoveEvent { Absolute: false, DeltaX: 0, DeltaY: 0 }:
+                // A keep-awake nudge (ScreenSaverGuard). MWB's packet for it is
+                // Awake; any Mouse packet tells MWB it is being controlled.
+                data.Type = LegacyPackageType.Awake;
+                data.WriteMachineName(myMachineName);
+                return data;
+
             case MouseMoveEvent m:
                 data.Type = LegacyPackageType.Mouse;
                 data.Md = new MouseData
                 {
-                    X = m.Absolute ? m.VirtualX : m.DeltaX,
-                    Y = m.Absolute ? m.VirtualY : m.DeltaY,
+                    X = m.Absolute ? m.VirtualX : EncodeRelative(m.DeltaX),
+                    Y = m.Absolute ? m.VirtualY : EncodeRelative(m.DeltaY),
                     WheelDelta = 0,
                     DwFlags = WM_MOUSEMOVE,
                 };
@@ -128,7 +142,7 @@ public static class LegacyEventConverter
                 {
                     X = 0,
                     Y = 0,
-                    WheelDelta = 0,
+                    WheelDelta = ButtonToXButtonNumber(b.Button),
                     DwFlags = ButtonToWm(b.Button, b.State),
                 };
                 return data;
@@ -178,6 +192,17 @@ public static class LegacyEventConverter
         var flags = p.Md.DwFlags;
         return flags switch
         {
+            WM_MOUSEMOVE when IsRelative(p.Md.X) && IsRelative(p.Md.Y) => new MouseMoveEvent
+            {
+                Origin = origin,
+                Target = target,
+                TimestampUnixNs = ts,
+                DeltaX = DecodeRelative(p.Md.X),
+                DeltaY = DecodeRelative(p.Md.Y),
+                Absolute = false,
+                VirtualX = 0,
+                VirtualY = 0,
+            },
             WM_MOUSEMOVE => new MouseMoveEvent
             {
                 Origin = origin,
@@ -203,7 +228,7 @@ public static class LegacyEventConverter
                 TimestampUnixNs = ts,
                 DeltaH = p.Md.WheelDelta,
             },
-            _ => WmToButton(flags) is (MouseButton button, ButtonState state)
+            _ => WmToButton(flags, p.Md.WheelDelta) is (MouseButton button, ButtonState state)
                 ? new MouseButtonEvent
                 {
                     Origin = origin,
@@ -222,12 +247,32 @@ public static class LegacyEventConverter
         Target = target,
         TimestampUnixNs = ts,
         VirtualKey = (ushort)p.Kd.WVk,
-        ScanCode = 0,   // resolved at the injection side via MapVirtualKey
+        ScanCode = 0,   // MWB sends none; the injector then goes by virtual key
         State = (p.Kd.DwFlags & LLKHF_UP) != 0 ? KeyState.Up : KeyState.Down,
         Extended = (p.Kd.DwFlags & LLKHF_EXTENDED) != 0,
     };
 
-    private static (MouseButton, ButtonState)? WmToButton(int wm) => wm switch
+    private static bool IsRelative(int coordinate) =>
+        coordinate is >= RelativeMoveOffset or <= -RelativeMoveOffset;
+
+    private static int EncodeRelative(int delta) =>
+        delta < 0 ? delta - RelativeMoveOffset : delta + RelativeMoveOffset;
+
+    private static int DecodeRelative(int coordinate) =>
+        coordinate < 0 ? coordinate + RelativeMoveOffset : coordinate - RelativeMoveOffset;
+
+    private static int ButtonToXButtonNumber(MouseButton button) => button switch
+    {
+        MouseButton.XButton1 => 1,
+        MouseButton.XButton2 => XButton2Number,
+        _ => 0,
+    };
+
+    // otak-kvm up to 0.1.13 sent the X buttons without a number.
+    private static MouseButton XButtonFromNumber(int number) =>
+        number == XButton2Number ? MouseButton.XButton2 : MouseButton.XButton1;
+
+    private static (MouseButton, ButtonState)? WmToButton(int wm, int xButtonNumber) => wm switch
     {
         WM_LBUTTONDOWN => (MouseButton.Left, ButtonState.Down),
         WM_LBUTTONUP => (MouseButton.Left, ButtonState.Up),
@@ -235,8 +280,8 @@ public static class LegacyEventConverter
         WM_RBUTTONUP => (MouseButton.Right, ButtonState.Up),
         WM_MBUTTONDOWN => (MouseButton.Middle, ButtonState.Down),
         WM_MBUTTONUP => (MouseButton.Middle, ButtonState.Up),
-        WM_XBUTTONDOWN => (MouseButton.XButton1, ButtonState.Down),
-        WM_XBUTTONUP => (MouseButton.XButton1, ButtonState.Up),
+        WM_XBUTTONDOWN => (XButtonFromNumber(xButtonNumber), ButtonState.Down),
+        WM_XBUTTONUP => (XButtonFromNumber(xButtonNumber), ButtonState.Up),
         _ => null,
     };
 

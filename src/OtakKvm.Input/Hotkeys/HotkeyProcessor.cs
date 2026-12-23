@@ -28,7 +28,9 @@ public enum HotkeyAction
 /// State machine that watches keyboard events from
 /// <see cref="LowLevelKeyboardHook"/>, tracks modifier state via
 /// <see cref="ModifierState"/>, and fires <see cref="HotkeyFired"/>
-/// whenever a recognized combo is pressed.
+/// once per press of a recognized combo: the key-downs Windows repeats
+/// while the key is held are absorbed, or a held toggle would flip with
+/// each of them.
 ///
 /// Mirrors MWB's <c>Class/InputHook.cs:516-624</c>. The hook absorbs
 /// the key event (returns <see langword="true"/> from
@@ -38,6 +40,10 @@ public enum HotkeyAction
 public sealed class HotkeyProcessor
 {
     private readonly ModifierState _mods = new();
+
+    // The key whose press fired last, until it is released or any other key
+    // is pressed; 0 = none. Its further key-downs are repeats.
+    private ushort _firedKey;
 
     public ModifierState Modifiers => _mods;
 
@@ -53,21 +59,34 @@ public sealed class HotkeyProcessor
         if (ModifierState.IsModifier(evt.VirtualKey))
         {
             _mods.Update(evt.VirtualKey, isDown);
+            _firedKey = 0;
             return false; // never absorb modifier keys — other apps need them
         }
 
         if (!isDown)
         {
             // Only fire on KeyDown, matching MWB's behaviour.
+            if (evt.VirtualKey == _firedKey)
+            {
+                _firedKey = 0;
+            }
+
             return false;
         }
 
         var action = Classify(evt.VirtualKey);
         if (action == HotkeyAction.None)
         {
+            _firedKey = 0;
             return false;
         }
 
+        if (evt.VirtualKey == _firedKey)
+        {
+            return true;
+        }
+
+        _firedKey = evt.VirtualKey;
         HotkeyFired?.Invoke(action);
         return true;
     }
