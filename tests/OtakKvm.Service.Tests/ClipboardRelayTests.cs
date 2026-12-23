@@ -429,7 +429,9 @@ public sealed class ClipboardRelayTests
         server.RegisterMethod<bool>(OtakKvmIpcConstants.PublishClipboardImageMethod, relay.HandlePublishImageRequestAsync);
         server.RegisterMethod<string>("ping", (_, _) => Task.FromResult("pong"));
         server.Start();
-        await using var client = await OtakKvmServiceClient.ConnectAsync(TimeSpan.FromSeconds(5), pipeName: pipe);
+        // About size, not speed: a second here, but over ten on two starved cores.
+        var patience = TimeSpan.FromSeconds(60);
+        await using var client = await OtakKvmServiceClient.ConnectAsync(patience, pipeName: pipe, callTimeout: patience);
         var received = new TaskCompletionSource<byte[]>(TaskCreationOptions.RunContinuationsAsynchronously);
         client.ClipboardImageReceived += (_, e) => received.TrySetResult(e.Png);
         var largest = PngSample.AllPlusInBase64(ClipboardPng.MaxBytes);
@@ -439,7 +441,7 @@ public sealed class ClipboardRelayTests
             .Data.Span.SequenceEqual(largest).ShouldBeTrue();
 
         relay.TryDeliverRemote(PngSample.Event(Peer, largest)).ShouldBeTrue();
-        (await received.Task.WaitAsync(TimeSpan.FromSeconds(10))).AsSpan().SequenceEqual(largest).ShouldBeTrue();
+        (await received.Task.WaitAsync(patience)).AsSpan().SequenceEqual(largest).ShouldBeTrue();
 
         (await client.PublishClipboardImageAsync(PngSample.OfLength(ClipboardPng.MaxBytes + 1))).ShouldBeFalse();
         (await client.PingAsync()).ShouldBe("pong");
