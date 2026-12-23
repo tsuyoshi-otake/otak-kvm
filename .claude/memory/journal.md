@@ -858,3 +858,15 @@
 - Not verified: no machine with PowerToys 0.103 installed and no second PC took part.
 - Limits: a file sent to a 0.103 peer is refused with an error before it connects (older MWB peers still report "sent" without receiving it); the older schemes are still accepted, so someone able to disturb the connection can force one unless the peer is fixed to 0.103.
 - Learning: `dotnet test -v q` writes the failing test names to stderr, so a fault-injection script that reads only stdout shows a failure without a name; check that it is a test failure and not a build error. Before reading an affinity-3 run as a CI forecast, look at the load of those two cores: a CI runner has them to itself.
+
+## 2026-12-23 v0.1.14 release from a local build (#75, #76, PR #77)
+- Request: 「リリースまで頼むぞ」, 「再インストールしてな」.
+- Pre-release checks (in parallel): no personal data in tracked files beyond the repo commit identity and made-up paths in tests; one local user path was found in a new rubric and removed before the commit; identities unchanged; repo PRIVATE, latest release v0.1.13; LICENSE present.
+- PR #77: `git push` and `gh pr ready` in one command. The push's draft run started after the ready run and cancelled it through `concurrency` (runs 51340108916 cancelled, 51340108804 skipped). The rerun of 51340108916 did not start: billing, as in October.
+- Local CI on 7c1af6f: locked restore without a changed lock file, 0 vulnerable packages, Release build `--no-incremental` 0 warnings, 2,059 tests in 8 assemblies passed, no test process left.
+- Squash-merged as 295d97f with `--match-head-commit`; its tree equals 7c1af6f's. #75 closed; #76 stays open for the check with a real 0.103.
+- MSI from 295d97f: 9,404,416 bytes, SHA-256 f8e4ac92…, 86 files as in 0.1.13.
+- Local install (elevated `msiexec /qb`, 22:13:15-22:14:15, exit 0): DisplayVersion and both files 0.1.14+295d97f; launcher and agent started 22:14:13; the tray replaced itself at 22:14:22; machine id, profile, matrix and Easy Mouse mode kept; both firewall rules present; no WRN or ERR since the start.
+- Seen with a second PC for the first time in this work: the MWB peer that speaks the 0.101-0.102 scheme (`PowerToysSalted`) reconnected both ways within 9 s of the start, so the older scheme still works after #76. Keys, pictures and 0.103 were not tried with it.
+- Tag v0.1.14 on 295d97f; release run 51341228617 not started (billing). Released by hand (rules.md [release]): https://github.com/tsuyoshi-otake/otak-kvm/releases/tag/v0.1.14, asset digest equal to the local MSI, notes equal to the section.
+- Learning: rules.md [ci] (push, wait for the draft run, then `gh pr ready`).
