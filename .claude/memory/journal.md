@@ -870,3 +870,30 @@
 - Seen with a second PC for the first time in this work: the MWB peer that speaks the 0.101-0.102 scheme (`PowerToysSalted`) reconnected both ways within 9 s of the start, so the older scheme still works after #76. Keys, pictures and 0.103 were not tried with it.
 - Tag v0.1.14 on 295d97f; release run 51341228617 not started (billing). Released by hand (rules.md [release]): https://github.com/tsuyoshi-otake/otak-kvm/releases/tag/v0.1.14, asset digest equal to the local MSI, notes equal to the section.
 - Learning: rules.md [ci] (push, wait for the draft run, then `gh pr ready`).
+
+## 2026-12-23 - History rewritten before making the repository public (#19)
+
+- Symptom: the pre-publication check found a real MWB security code and the name of a real PC in the history (the once-tracked `appsettings.Development.json`), the same code in two current test files, and the PC name in this journal and in issue #64.
+- Root cause: #19 only stopped tracking the file; its history and the tests that copied the value were left. Pattern scans (tokens, e-mails, paths) miss such a value.
+- Fix: fast-export / same-length replacement / fast-import of 8 branches and 10 tags, pushed with `--atomic` and one `--force-with-lease` per ref while the CI and Release workflows were disabled. Every commit SHA changed: SHAs written before this entry belong to the old history.
+- Verification: a fresh mirror has the code in no branch or tag; 62 commits and 10 tags kept, authors, dates and subjects the same; ProfileStoreTests and LegacyClipboardChannelTests pass (24); releases and the v0.1.14 MSI digest unchanged.
+- Not done: 18 `refs/pull/*` still hold the old commits (only GitHub Support can remove them), and issue #64 keeps its edit history. The code must be changed on both PCs before the repository goes public.
+- Learning: rules.md [publish].
+
+## 2026-12-23 Files sent to an MWB peer arrive (#78, branch fix/78-mwb-file-send, not in v0.1.14)
+
+- Symptom: a file sent to an MWB peer never arrived, and the App said "sent".
+- Root cause: the 15100 handshake was type 69 (`Clipboard`), which asks an MWB peer for its own clipboard, and the label `file:name` is no file name to MWB; "all bytes written" was taken for "received"; and only the shared code and port were used, never those of the peer.
+- Fix: always handshake 79 (`ClipboardPush`) with the label `file:\name`, which MWB and released otak-kvm versions both accept. A send succeeds only once the peer has read everything and closed; a reset or 30 s of silence is `LegacyTransferNotReceivedException`. Our own listener resets the connection when it did not keep the file. The App shows the reason (`FileUploadFailure`).
+- Verification: 19 of 35 cases of `FileUploadToMwbTests` (four schemes) failed before the fix, none after; 9 planted faults all caught; rubric-verifier C1-C9 pass (.claude/goal-loop/file-send/rubric.md); an adversarial review found one low-risk point, fixed with a test that fails without it: a name with several addresses now means the one that is connected.
+- Not verified: no real MWB and no second PC took part. A save that fails in MWB after it read everything cannot be seen from here.
+- Learning: closing a `TcpClient` sends a normal end first; a receiver that wants to report a failure has to set `LingerState(true, 0)` and dispose the `Socket` itself.
+
+## 2026-12-23 The MSI says that .NET 10 is missing (#79, same branch, not in v0.1.14)
+
+- Symptom: on a PC with only .NET 3.1, 6.0 and 9.0 the MSI stopped with "Service ... failed to start. Verify that you have sufficient privileges to start system services".
+- Root cause: both programs are framework-dependent and nothing checked for the runtime, so the first sign was the service start, after the files were copied. The privileges in the text are Windows Installer's fixed wording.
+- Fix: `DotNetCompatibilityCheck` (WixToolset.NetFx.wixext 5.0.2: desktop, x64, 10.0.0, minor) and a `<Launch>` condition with the download address; the check is overridden to `NOT Installed`, so an uninstall never runs it.
+- Verification: the contract test failed before the change. rubric-verifier: C1-C7 pass; C8 failed on a missing line in CLAUDE.md, since added (.claude/goal-loop/installer-runtime/rubric.md). 2,113 tests in 8 assemblies passed, build 0 warnings. Package from build-msi.ps1: value 0 on this PC; the same package asking for 99.0.0 stopped in LaunchConditions with the message and 1603, before anything was changed. A per-user prototype with the same check: install, upgrade refused without the runtime with the old version kept, upgrade, uninstall without the runtime.
+- Not verified: an elevated install of the real package, and a PC that really has no .NET 10.
+- Learning: rules.md [installer].

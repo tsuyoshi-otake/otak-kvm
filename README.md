@@ -40,8 +40,9 @@ technical design.
 
 ## Install
 
-Run the release MSI as an administrator (the machine needs the .NET 10
-Desktop Runtime):
+Run the release MSI as an administrator. The machine needs the
+[.NET 10 Desktop Runtime](https://dotnet.microsoft.com/download/dotnet/10.0)
+(x64); without it the MSI says so and stops before it changes anything:
 
 ```
 msiexec /i otak-kvm-X.Y.Z.msi

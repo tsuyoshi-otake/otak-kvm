@@ -26,10 +26,12 @@
 
   Built by build-msi.ps1, which publishes both projects into
   $(PayloadDir)\service and $(PayloadDir)\app first. Both are
-  framework-dependent: the machine needs the .NET 10 Desktop Runtime.
+  framework-dependent: the machine needs the .NET 10 Desktop Runtime, and
+  the install stops before it copies anything when that is missing (#79).
 -->
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
      xmlns:fw="http://wixtoolset.org/schemas/v4/wxs/firewall"
+     xmlns:netfx="http://wixtoolset.org/schemas/v4/wxs/netfx"
      xmlns:util="http://wixtoolset.org/schemas/v4/wxs/util">
 
   <Package Name="otak-kvm"
@@ -47,6 +49,32 @@
     <Property Id="ARPPRODUCTICON" Value="AppIcon" />
     <Property Id="AUTOSTART" Value="1" Secure="yes" />
     <Property Id="KEEPDATA" Secure="yes" />
+
+    <!-- Without the runtime the Service cannot start, and Windows Installer
+         only says "failed to start. Verify that you have sufficient
+         privileges" once the files are copied (#79). This runs Microsoft's
+         NetCoreCheck, which asks the real .NET host: the registry's
+         InstalledVersions keys can still name runtimes that are gone. The
+         version is the one in the App's runtimeconfig.json, "minor" is the
+         roll-forward an app gets by default, and the Desktop Runtime brings
+         the Microsoft.NETCore.App the Service needs.
+         An installed product is never stopped, so it can always be removed.
+         The extension schedules its action without a condition, and that
+         action ends the run when the check itself fails, hence the override
+         in both sequences. A major upgrade is a new product here: it is
+         checked before the old version is removed. -->
+    <netfx:DotNetCompatibilityCheck Property="DOTNETDESKTOPCHECK"
+                                    RuntimeType="desktop"
+                                    Platform="x64"
+                                    Version="10.0.0"
+                                    RollForward="minor" />
+    <Launch Condition="Installed OR DOTNETDESKTOPCHECK=&quot;0&quot;"
+            Message="otak-kvm を使うには .NET 10 Desktop Runtime (x64) が必要ですが、このPCで見つかりませんでした。https://dotnet.microsoft.com/download/dotnet/10.0 から「.NET Desktop Runtime」の x64 版をインストールしてから、もう一度実行してください。" />
+    <InstallUISequence>
+      <Custom Action="override Wix4NetFxDotNetCompatibilityCheck_X64"
+              Before="LaunchConditions"
+              Condition="NOT Installed" />
+    </InstallUISequence>
 
     <!-- Uninstall deletes %ProgramData%\otak-kvm (profiles, MWB codes, pinned
          peer keys, logs) unless KEEPDATA=1 (#39); the old version's removal
@@ -85,6 +113,9 @@
                   Return="check" />
 
     <InstallExecuteSequence>
+      <Custom Action="override Wix4NetFxDotNetCompatibilityCheck_X64"
+              Before="LaunchConditions"
+              Condition="NOT Installed" />
       <Custom Action="SetServiceFailureFlag"
               After="InstallServices"
               Condition="NOT REMOVE~=&quot;ALL&quot;" />

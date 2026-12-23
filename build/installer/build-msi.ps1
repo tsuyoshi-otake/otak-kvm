@@ -14,7 +14,8 @@
 # publish の前に止まる。
 #
 # 必要なもの: .NET SDK (global.json), WiX Toolset v5 (wix.exe) と
-# WixToolset.Firewall.wixext / WixToolset.Util.wixext 5.0.2 のグローバルキャッシュ
+# WixToolset.Firewall.wixext / WixToolset.NetFx.wixext /
+# WixToolset.Util.wixext 5.0.2 のグローバルキャッシュ
 # (7.x が同居していると v5 はそちらを掴んで失敗するので版を固定している)。
 
 param(
@@ -107,6 +108,7 @@ $msi = Join-Path $output "otak-kvm-$Version.msi"
 & $Wix build (Join-Path $PSScriptRoot "Product.wxs") `
     -arch x64 `
     -ext WixToolset.Firewall.wixext/5.0.2 `
+    -ext WixToolset.NetFx.wixext/5.0.2 `
     -ext WixToolset.Util.wixext/5.0.2 `
     -d "ProductVersion=$Version" `
     -d "PayloadDir=$payload" `

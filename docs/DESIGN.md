@@ -528,6 +528,7 @@ otak-kvm ホスト A が Native ピア B と Legacy ピア XP の両方に接続
 ## 12. 配布と更新
 
 - 配布は per-machine の MSI 1 種類 (`build/installer/`、WiX v5)。`vX.Y.Z` タグで `release.yml` が MSI を作り、GitHub Release に添付する (docs/RELEASES.md)
+- .NET 10 Desktop Runtime (x64) がなければ、ファイルのコピーと旧版の削除より前に、入手先を書いたメッセージで止まる (`/qn` では 1603 とログの行、#79)。確かめずに進むと、サービスの起動で「権限を確認してください」と出るだけで原因が分からない。判定は WiX の `DotNetCompatibilityCheck` (Microsoft の NetCoreCheck) で、実際の .NET ホストに聞く。レジストリの `InstalledVersions` には消えた版も残るので使わない。インストール済みのとき (アンインストール、修復) は確認も条件も働かない
 - 更新は新しい版の MSI を上書きインストールする (MajorUpgrade)。Service と App は同じ MSI に入るので、版がずれない
 - アプリ内の自動更新は持たない。以前の Velopack の Updater は、MSI でインストールした環境では動かず、動いても App だけを更新して Service と版がずれるため削除した (#39)
 - トレイ (App) は HKLM の Run キー (`"…\App\otak-kvm.exe" --autostart`) で、全利用者のサインイン時にトレイアイコンだけで起動する (`AppLaunch`)。スタートメニューからの起動は従来どおり設定画面を開き、2 つ目の自動起動は何もせずに終わる。`msiexec /i otak-kvm-X.Y.Z.msi AUTOSTART=0` で Run キーを作らない。MSI はこの値を覚えないので、更新のたびに渡す (#39)
@@ -644,7 +645,7 @@ otak-kvm/
 1. **Protobuf vs MessagePack**: Native プロトコルのシリアライゼーション。Protobuf は schema tooling が強いが依存が重い。MessagePack-CSharp は軽量だが schema evolution がゆるい。現状は Protobuf 寄りだがベンチ次第。
 2. **MachineId 衝突**: MWB は 32bit。otak-kvm Native は 64bit にするか? → 互換性のため 32bit で揃える方針でいくが、Native-only 運用では 128bit UUID も持てるようにする余地は残す。
 3. **ARM64 ビルド**: WinUI 3 は ARM64 対応するが、NativeAOT + WinUI 3 の組み合わせはまだ癖がある。M7 で検証。
-4. **Legacy クリップボードのファイル送信**: MWB は 15100 の都度コネクションで 100MB 超のファイルも転送可能。受信 (相手からの push) は実装済みで、`Downloads\otak-kvm` に保存する (`ReceivedTransferHandler`)。こちらからの送信 (`FileUploadHandler`) は otak-kvm 同士なら届くが、ハンドシェイク種別が 69 のままなので、79 (`ClipboardPush`) でしか受信しない MWB には届かない。PowerToys 0.103 以降の方式の相手には、つなぐ前にエラーで断る。
+4. **Legacy クリップボードのファイル送信**: MWB は 15100 の都度コネクションで 100MB 超のファイルも転送可能。受信 (相手からの push) は実装済みで、`Downloads\otak-kvm` に保存する (`ReceivedTransferHandler`)。こちらからの送信 (`FileUploadHandler`、100 MB まで) は、otak-kvm にも MWB にもハンドシェイク種別 79 (`ClipboardPush`) で送り、相手が読み終えて接続を閉じたのを確かめてから成功とする (#78、`docs/PROTOCOL-LEGACY.md` §12)。MWB からのドラッグ&ドロップは、announcement に応えて取りに行く経路がまだないので受け取れない。
 5. **MWB との UX 互換**: MWB のホットキー (`Ctrl×4`) 等を既定でサポートするかどうか。Legacy ユーザの移行体験のためには推奨。
 
 ---

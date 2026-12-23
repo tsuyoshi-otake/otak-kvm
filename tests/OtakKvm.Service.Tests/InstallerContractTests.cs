@@ -8,12 +8,15 @@ namespace OtakKvm.Service.Tests;
 /// its data (#39): SCM restarts the service after a stop with an error exit
 /// code (what <see cref="LauncherFaultExitCode"/> produces), and uninstall
 /// removes the data root the Service writes to, as SYSTEM at commit, never
-/// during a major upgrade and never with KEEPDATA=1.
+/// during a major upgrade and never with KEEPDATA=1. It also says that the
+/// .NET runtime is missing before it copies a file (#79).
 /// </summary>
 public sealed class InstallerContractTests
 {
     private static readonly XNamespace Wix = "http://wixtoolset.org/schemas/v4/wxs";
     private static readonly XNamespace Util = "http://wixtoolset.org/schemas/v4/wxs/util";
+
+    private static readonly XNamespace NetFx = "http://wixtoolset.org/schemas/v4/wxs/netfx";
 
     private static readonly Lazy<XDocument> Product = new(() =>
         XDocument.Load(Path.Combine(RepositoryRoot(), "build", "installer", "Product.wxs")));
@@ -83,6 +86,38 @@ public sealed class InstallerContractTests
         var keep = wxs.Descendants(Wix + "Property").Single(p => (string?)p.Attribute("Id") == "KEEPDATA");
         keep.Attribute("Secure")!.Value.ShouldBe("yes");
         keep.Attribute("Value").ShouldBeNull();
+    }
+
+    [Fact]
+    public void AMissingRuntime_StopsAnInstallWithADownloadLink_AndNeverAnUninstall()
+    {
+        var wxs = Product.Value;
+        var project = XDocument.Load(Path.Combine(RepositoryRoot(), "src", "OtakKvm.App", "OtakKvm.App.csproj"));
+        var framework = project.Descendants("TargetFramework").Single().Value;
+        var version = framework["net".Length..framework.IndexOf('-', StringComparison.Ordinal)];
+
+        // What the published App asks its host for (WindowsDesktop brings
+        // NETCore.App, all the Service needs).
+        var check = wxs.Descendants(NetFx + "DotNetCompatibilityCheck").ShouldHaveSingleItem();
+        check.Attribute("RuntimeType")!.Value.ShouldBe("desktop");
+        check.Attribute("Platform")!.Value.ShouldBe("x64");
+        check.Attribute("Version")!.Value.ShouldBe($"{version}.0");
+        check.Attribute("RollForward")!.Value.ShouldBe("minor");
+
+        var launch = wxs.Descendants(Wix + "Launch").ShouldHaveSingleItem();
+        launch.Attribute("Condition")!.Value.ShouldBe($"Installed OR {check.Attribute("Property")!.Value}=\"0\"");
+        var message = launch.Attribute("Message")!.Value;
+        message.ShouldContain($".NET {version.Split('.')[0]} Desktop Runtime (x64)");
+        message.ShouldContain($"https://dotnet.microsoft.com/download/dotnet/{version}");
+
+        // The check itself may fail, and its action then ends the run: it
+        // must not run at all once the product is installed.
+        var scheduled = wxs.Descendants(Wix + "Custom")
+            .Where(c => (string?)c.Attribute("Action") == "override Wix4NetFxDotNetCompatibilityCheck_X64")
+            .ToList();
+        scheduled.Select(c => c.Parent!.Name.LocalName).ShouldBe(["InstallUISequence", "InstallExecuteSequence"], ignoreOrder: true);
+        scheduled.ShouldAllBe(c =>
+            (string?)c.Attribute("Before") == "LaunchConditions" && (string?)c.Attribute("Condition") == "NOT Installed");
     }
 
     private static string RepositoryRoot()
