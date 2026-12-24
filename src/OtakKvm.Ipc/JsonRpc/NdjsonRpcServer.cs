@@ -102,9 +102,16 @@ public sealed class NdjsonRpcServer : IAsyncDisposable
         _methods[method] = async (p, context, ct) => await handler(p, context, ct).ConfigureAwait(false);
     }
 
+    /// <summary>
+    /// Start accepting clients. The pipe exists when this returns (unless
+    /// creating it failed, which is logged and retried): the accept loop runs
+    /// here up to its first wait. Left to the thread pool, creating it could
+    /// starve on a machine with few CPUs, because a client that waits for a
+    /// missing pipe keeps a pool thread busy the whole time.
+    /// </summary>
     public void Start()
     {
-        _acceptLoop = Task.Run(() => RunAcceptLoopAsync(_cts.Token));
+        _acceptLoop = RunAcceptLoopAsync(_cts.Token);
     }
 
     private async Task RunAcceptLoopAsync(CancellationToken ct)

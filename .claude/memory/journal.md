@@ -881,3 +881,11 @@
 - Verification: build 0 warnings; 8 test projects green after one new test was corrected (it asserted an id that only `Start` sets); each of 5 parts of the fix taken out in a copy made at least one test fail; an independent verifier passed 8 of 8 criteria.
 - Not verified: the installed agent is still the old build, and no second PC took part. The live measurement (agent 0.3-0.7% of one core) was with one peer connected.
 - Learning: the test for "no callback without peers" passed with the fix taken out, because its engine had a no-op `installHooks`; it now installs the real hooks (rules.md [test]).
+
+## 2026-12-24 PR #82's first CI run: 4 IPC tests timed out (#81)
+- Symptom: run 51466678246 failed 4 of 53 IPC tests, none in code the PR had touched. Each was among the first to open a pipe in its process and timed out while connecting (5 or 10 s); the later ones passed in under 0.5 s.
+- Root cause: `NdjsonRpcServer.Start` left creating the pipe to a `Task.Run`, while a client waiting for a missing pipe keeps a pool thread busy. On 2 cores the waiting clients took the whole pool. The Service had the same race at its start.
+- Fix: `Start` runs the accept loop itself up to its first wait, so the pipe exists when it returns.
+- Verification: a throwaway program with 2 pool threads and 4 server/client pairs hung before and connected in about 0.1 s after. The CI message itself was not reproduced: the IPC tests alone passed 3/3 on 2 cores with the old code. `Start_ReturnsWithThePipeThere` fails on the old code. Release suite pinned to 2 cores: 2,075 passed.
+- Found by that pinned run: the 10 MiB image test waited 60 s in vain. The server's 2 s `NotifyTimeout` had dropped the client as stalled; a 1 ms budget failed on the same line. The test now gives the push its own patience. The production value is unchanged.
+- Learning: rules.md [ipc] and [test]. The note of 2026-12-23 that this image test was only slow was wrong; it was this drop.
