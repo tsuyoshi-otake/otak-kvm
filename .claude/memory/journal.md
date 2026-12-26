@@ -881,3 +881,11 @@
 - Not verified: the flush to disk and the locking (both read in the patch, unchanged in effect).
 - Trade-off: one owner of the layout and its revision, and one commit path, but `EnsurePeer` grows from 97 to 110 lines because the ghost removal and the same-name search moved into it.
 - Learning: rules.md [Verification] (compare a rewrite side by side) and [Tooling] (building this solution in the Codex sandbox).
+
+## 2026-12-26 The smaller MatrixStore and MatrixFile applied (#83, 4dd6400)
+- Request: 「適用する」, after the patch of the entry above.
+- Change: the two files as in the patch, plus three method names in docs/VERIFICATION.md that no longer exist (C_MAT_13, C_MAT_14, the `saveMatrix` size limit).
+- Verification in the checkout: Release build `--no-incremental` with 0 warnings; 2,069 tests in 8 assemblies, one of which failed in the first run: `ClipboardRelayTests.OverTheWire_TheLargestImage_...` timed out after 60 s at line 444. It failed again in 1 of 10 runs of the whole Service project and in 0 of 10 with the original code, so the cause was looked for instead of blaming the load.
+- Root cause (older than this change): `NdjsonRpcServerOptions.NotifyTimeout` is 2 s, so a starved PC drops the client during the 14 MB push, and the test then waits for an image that never comes. Its own 60 s patience does not cover that limit. Proof, one core per run with the CPU at 100%: original 2 of 8 failed at line 444, rewrite 2 of 8 at the same line, original with the limit at 60 s 0 of 8 (two of those took 26 s and 41 s).
+- Not changed here: PR #82 already gives the test's server `NotifyTimeout = patience`.
+- Learning: rules.md [Verification] (a failure seen on one version only).
