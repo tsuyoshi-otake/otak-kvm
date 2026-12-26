@@ -870,3 +870,22 @@
 - Seen with a second PC for the first time in this work: the MWB peer that speaks the 0.101-0.102 scheme (`PowerToysSalted`) reconnected both ways within 9 s of the start, so the older scheme still works after #76. Keys, pictures and 0.103 were not tried with it.
 - Tag v0.1.14 on 295d97f; release run 51341228617 not started (billing). Released by hand (rules.md [release]): https://github.com/tsuyoshi-otake/otak-kvm/releases/tag/v0.1.14, asset digest equal to the local MSI, notes equal to the section.
 - Learning: rules.md [ci] (push, wait for the draft run, then `gh pr ready`).
+
+## 2026-12-26 Matrix tests for eleven unnoticed behaviours, and a smaller rewrite as a patch (#83, 6a33ec2)
+- Request: `/slim-rewrite` without a target, then 「テストを追加」 for the gaps. Target chosen: `MatrixStore.cs` and `MatrixFile.cs`, because their tests need only files; the App and Ipc tests need a named pipe, which the sandbox refuses.
+- Symptom: with 65 deliberate breaks in the two files, their 92 tests noticed 54.
+- Root cause: no test for the 4x4 start and the default path, merging an old edit (smaller layout, a peer the edit already holds, reading order), renamed and blank names, names in an edit, and the last-seen write when there is no room.
+- Fix: 10 tests (6a33ec2), no production change. All 65 breaks are noticed now, with 102 tests.
+- Rewrite: accepted in the first round, 7,317 to 6,604 tokens (-9.7%), 1.30 USD. It is a patch only; nothing in `src/` changed.
+- Verification of the rewrite, outside the sandbox on a copy of 6a33ec2 with the patch: solution build with 0 warnings, 2,069 tests in 8 assemblies passed, no test process left. The original and the rewrite then ran the same random operations side by side: 56,843 on real files and 2,751,880 on in-memory files, with equal results, layouts, names, logs and file contents. Eight planted faults were all found by the in-memory run.
+- Not verified: the flush to disk and the locking (both read in the patch, unchanged in effect).
+- Trade-off: one owner of the layout and its revision, and one commit path, but `EnsurePeer` grows from 97 to 110 lines because the ghost removal and the same-name search moved into it.
+- Learning: rules.md [Verification] (compare a rewrite side by side) and [Tooling] (building this solution in the Codex sandbox).
+
+## 2026-12-26 The smaller MatrixStore and MatrixFile applied (#83, 4dd6400)
+- Request: 「適用する」, after the patch of the entry above.
+- Change: the two files as in the patch, plus three method names in docs/VERIFICATION.md that no longer exist (C_MAT_13, C_MAT_14, the `saveMatrix` size limit).
+- Verification in the checkout: Release build `--no-incremental` with 0 warnings; 2,069 tests in 8 assemblies, one of which failed in the first run: `ClipboardRelayTests.OverTheWire_TheLargestImage_...` timed out after 60 s at line 444. It failed again in 1 of 10 runs of the whole Service project and in 0 of 10 with the original code, so the cause was looked for instead of blaming the load.
+- Root cause (older than this change): `NdjsonRpcServerOptions.NotifyTimeout` is 2 s, so a starved PC drops the client during the 14 MB push, and the test then waits for an image that never comes. Its own 60 s patience does not cover that limit. Proof, one core per run with the CPU at 100%: original 2 of 8 failed at line 444, rewrite 2 of 8 at the same line, original with the limit at 60 s 0 of 8 (two of those took 26 s and 41 s).
+- Not changed here: PR #82 already gives the test's server `NotifyTimeout = patience`.
+- Learning: rules.md [Verification] (a failure seen on one version only).
