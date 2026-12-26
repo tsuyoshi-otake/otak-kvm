@@ -17,6 +17,8 @@ namespace OtakKvm.Ipc.JsonRpc;
 /// </remarks>
 public sealed class NdjsonRpcClient : IAsyncDisposable
 {
+    private static readonly TimeSpan ConnectRetryDelay = TimeSpan.FromMilliseconds(50);
+
     private readonly string _pipeName;
     private readonly NamedPipeClientStream _pipe;
     private readonly StreamReader _reader;
@@ -69,7 +71,7 @@ public sealed class NdjsonRpcClient : IAsyncDisposable
 
         try
         {
-            await pipe.ConnectAsync(timeoutCts.Token).ConfigureAwait(false);
+            await ConnectAsync(pipe, timeoutCts.Token).ConfigureAwait(false);
             PipeAccess.VerifyServerOwner(pipe);
         }
         catch
@@ -79,6 +81,35 @@ public sealed class NdjsonRpcClient : IAsyncDisposable
         }
 
         return new NdjsonRpcClient(pipeName, pipe);
+    }
+
+    /// <summary>
+    /// Try until the pipe accepts, waiting between tries without a thread.
+    /// <see cref="NamedPipeClientStream.ConnectAsync(CancellationToken)"/>
+    /// holds a pool thread for the whole wait: on a machine with 2 CPUs, four
+    /// clients waiting for a missing Service delayed every other pool work,
+    /// a connect to a running server included, by 2 s.
+    /// </summary>
+    private static async Task ConnectAsync(NamedPipeClientStream pipe, CancellationToken ct)
+    {
+        while (!await Task.Run(() => TryConnect(pipe), ct).ConfigureAwait(false))
+        {
+            await Task.Delay(ConnectRetryDelay, ct).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>One try; false when the pipe is missing or all its instances are busy.</summary>
+    private static bool TryConnect(NamedPipeClientStream pipe)
+    {
+        try
+        {
+            pipe.Connect(0);
+            return true;
+        }
+        catch (TimeoutException)
+        {
+            return false;
+        }
     }
 
     public async Task<TResult> CallAsync<TResult>(

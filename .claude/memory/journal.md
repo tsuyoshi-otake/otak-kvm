@@ -935,3 +935,10 @@
 - Root cause (older than this change): `NdjsonRpcServerOptions.NotifyTimeout` is 2 s, so a starved PC drops the client during the 14 MB push, and the test then waits for an image that never comes. Its own 60 s patience does not cover that limit. Proof, one core per run with the CPU at 100%: original 2 of 8 failed at line 444, rewrite 2 of 8 at the same line, original with the limit at 60 s 0 of 8 (two of those took 26 s and 41 s).
 - Not changed here: PR #82 already gives the test's server `NotifyTimeout = patience`.
 - Learning: rules.md [Verification] (a failure seen on one version only).
+
+## 2026-12-26 PR #80's CI: a client waiting for a missing pipe held a pool thread (#80)
+- Symptom: run 51922759801 failed 1 test, `ProfilesViewModelTests.Restart_WhenTheServiceNeverStops_KeepsTheNotice`, on its precondition: the first refresh did not load within the App's 2 s connect timeout. The fake server was listening.
+- Root cause: `NamedPipeClientStream.ConnectAsync` holds a thread-pool thread for the whole wait. The "Service is down" tests ran next to it, and CI has 2 cores. Measured on 2 cores: with 0 waiting clients a connect to a running server took 2 ms, with 2 it took 1,011 ms, with 4 2,050 ms, with 8 4,122 ms. The App itself waits the same way while the Service is down.
+- Fix: `NdjsonRpcClient` tries once on the pool, then waits 50 ms without a thread, until the timeout. The timeouts and the exceptions are unchanged. This is the client half of the race fixed in `Start` for #81.
+- Verification: `Connect_ReachesTheServer_WhileManyOthersWaitForAMissingPipe` did not pass in 3 of 3 runs on the old code (1 failed, 2 were stopped after 50 s) and passed 3 of 3 with the fix, in 0.2 s. Six App classes on 2 cores: 1 of 4 runs failed before (another test, same kind), 0 of 6 after.
+- Learning: rules.md [ipc]. The first version of the new test passed on the old code: work queued from a pool thread is taken newest first, so the client under test overtook the waiting ones. It now queues from a thread of its own.

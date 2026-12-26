@@ -26,8 +26,8 @@ public class NdjsonRpcTests
     [Fact]
     public async Task Start_ReturnsWithThePipeThere()
     {
-        // A client that waits for a missing pipe keeps a pool thread busy, so
-        // on a 2-core machine a pipe created later on the pool may never come.
+        // On a 2-core machine with a busy pool, a pipe created later on the
+        // pool may come too late for a client.
         for (var i = 0; i < 20; i++)
         {
             var pipeName = UniquePipeName();
@@ -38,6 +38,43 @@ public class NdjsonRpcTests
                 ".", pipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
             client.Connect(0);      // one try, no waiting
             client.IsConnected.ShouldBeTrue();
+        }
+    }
+
+    [Fact]
+    public async Task Connect_ReachesTheServer_WhileManyOthersWaitForAMissingPipe()
+    {
+        // More waiting clients than the pool has threads: if each one held a
+        // thread while it waits, the last client could not even start.
+        var pipeName = UniquePipeName();
+        await using var server = new NdjsonRpcServer(pipeName);
+        server.Start();
+        using var stopWaiting = new CancellationTokenSource();
+        var missing = UniquePipeName();
+        Task<NdjsonRpcClient>[] waiting = [];
+
+        try
+        {
+            // From a thread of its own, so the pool takes the work in this
+            // order; work queued on a pool thread is taken newest first.
+            await using var client = await Task.Factory.StartNew(
+                () =>
+                {
+                    waiting = [.. Enumerable.Range(0, Environment.ProcessorCount + 8)
+                        .Select(_ => NdjsonRpcClient.ConnectAsync(missing, TimeSpan.FromMinutes(1), stopWaiting.Token))];
+                    return NdjsonRpcClient.ConnectAsync(pipeName, TimeSpan.FromSeconds(2));
+                },
+                CancellationToken.None,
+                TaskCreationOptions.LongRunning,
+                TaskScheduler.Default).Unwrap();
+        }
+        finally
+        {
+            stopWaiting.Cancel();
+            foreach (var one in waiting)
+            {
+                await Should.ThrowAsync<OperationCanceledException>(one);
+            }
         }
     }
 
