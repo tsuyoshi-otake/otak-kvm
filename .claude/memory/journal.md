@@ -959,3 +959,13 @@
 - Not verified: the button on an installed build through UAC to the replaced tray. That needs a release newer than an installed version that has the button, so two releases from now at the earliest on a published one.
 - Scope (A): App only: TrayHost, App.xaml.cs, AboutView, InstalledVersionWatch, Product.wxs (AUTOSTART), release.yml (names). (B) No expansion beyond that. (C) `AppUpdater` owns the update state, `LatestRelease` the contract with release.yml; the Service, IPC and transports know nothing of it. (D) A change to what counts as an update needs `LatestRelease` and its tests only; new to know: renaming the tag or the MSI in release.yml breaks updates of installed versions.
 - Learning: rules.md [WPF] (testing bindings) and [release] (asset names).
+
+## 2026-12-26 v0.1.16 release: the update button (#86, PRs #87, #88)
+- Request: 「リリースまで進める」, after an offer that named the install on this PC.
+- PR #87: CI passed, automatic review without findings; squashed as ccbd95f, same content as the verified head. Notes in 52e35a1.
+- Pre-release checks: no secret or real account name in the tracked files; identities unchanged; repository public; LICENSE present.
+- First install attempt failed with 1603 and changed nothing: Restart Manager needed 269 s (12 s for v0.1.15) to list who uses the files, and the `timeout 280` around my command ended msiexec during that. Process queries (`tasklist`) hung at the same time and took under 1 s a few minutes later, so the PC was slow, not the package. Which program slowed it was not found; another session was testing the MSI of another product.
+- Second attempt without a limit: 19:48:28-19:48:48, exit 0. DisplayVersion and both files 0.1.16+52e35a1; the peer was back over QUIC 1 s after the agent started; machine id, profile, layout, Easy Mouse mode and pairing kept; Run entry and both firewall rules present.
+- The tray replaced itself 52 s after the install instead of 8 s, because it waits while any Windows Installer transaction runs and the other product's test installs followed one another. As designed (#50).
+- Not verified: pressing the button on an installed version. v0.1.16 is the first one with it, so the next release is the first chance.
+- Learning: rules.md [release] (no time limit around msiexec).
