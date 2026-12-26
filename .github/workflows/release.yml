@@ -74,6 +74,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "wix install failed" }
           .tools\wix.exe extension add -g WixToolset.Firewall.wixext/5.0.2
           if ($LASTEXITCODE -ne 0) { throw "firewall extension failed" }
+          .tools\wix.exe extension add -g WixToolset.NetFx.wixext/5.0.2
+          if ($LASTEXITCODE -ne 0) { throw "netfx extension failed" }
           .tools\wix.exe extension add -g WixToolset.Util.wixext/5.0.2
           if ($LASTEXITCODE -ne 0) { throw "util extension failed" }
 

@@ -60,6 +60,7 @@ public sealed class LegacyClipboardHeaderTests
     [InlineData("text", LegacyClipboardKind.Text, null)]
     [InlineData("image", LegacyClipboardKind.Image, null)]
     [InlineData("file:report.bin", LegacyClipboardKind.File, "report.bin")]
+    [InlineData(@"file:\report.bin", LegacyClipboardKind.File, "report.bin")]
     [InlineData(@"file:..\x", LegacyClipboardKind.File, @"..\x")]
     [InlineData(@"C:\tmp\hello.txt", LegacyClipboardKind.Other, null)]
     public void Kind_AndFileName_ComeFromTheLabel(string label, LegacyClipboardKind kind, string? fileName)
@@ -112,7 +113,7 @@ public sealed class LegacyClipboardChannelTests
 
         var client = new LegacyClipboardChannelClient(ctx);
         await client.SendAsync(endpoint, header, payload,
-            push: true, ct: TestContext.Current.CancellationToken);
+            TestContext.Current.CancellationToken);
 
         var transfer = await server.NextAsync(TestContext.Current.CancellationToken);
         Assert.Equal(payload.Length, transfer.Header.DataSize);
@@ -146,7 +147,7 @@ public sealed class LegacyClipboardChannelTests
 
         var client = new LegacyClipboardChannelClient(ctx);
         await client.SendAsync(endpoint, header, payload,
-            push: true, ct: TestContext.Current.CancellationToken);
+            TestContext.Current.CancellationToken);
 
         var transfer = await server.NextAsync(TestContext.Current.CancellationToken);
         Assert.Equal(payload.Length, transfer.Header.DataSize);
@@ -178,11 +179,11 @@ public sealed class LegacyClipboardChannelTests
             var header = LegacyClipboardHeader.ForFile(payload.Length, "report.bin");
 
             await new LegacyClipboardChannelClient(senderCtx).SendAsync(
-                server.EndPoint, header, payload, push: true, ct: ct);
+                server.EndPoint, header, payload, ct);
 
             var transfer = await server.NextAsync(ct);
             transfer.Header.DataSize.ShouldBe(payload.Length, $"{compat}");
-            transfer.Header.Label.ShouldBe("file:report.bin", $"{compat}");
+            transfer.Header.Label.ShouldBe(@"file:\report.bin", $"{compat}");
             transfer.Payload.ShouldBe(payload, $"{compat}");
             transfer.PeerName.ShouldBe($"sender-{compat}");
         }

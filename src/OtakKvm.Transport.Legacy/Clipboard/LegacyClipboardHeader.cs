@@ -38,11 +38,18 @@ public sealed record LegacyClipboardHeader(long DataSize, string Label)
     public const long MaxDataSize = 100L * 1024 * 1024;
 
     private const string FilePrefix = "file:";
+    private const char NameSeparator = '\\';
     private const string ImageLabel = "image";
 
-    /// <summary>The header of a file transfer: the label is <c>file:</c> and the name.</summary>
+    /// <summary>
+    /// The header of a file transfer: the label is <c>file:\</c> and the name.
+    /// MWB takes the label for a path and saves under its last part, which
+    /// needs the separator: <c>file:a.txt</c> is a name with a colon in it. A
+    /// bare name would be clipboard content to MWB when it starts with
+    /// "image" or "text".
+    /// </summary>
     public static LegacyClipboardHeader ForFile(long dataSize, string fileName) =>
-        new(dataSize, FilePrefix + fileName);
+        new(dataSize, FilePrefix + NameSeparator + fileName);
 
     /// <summary>The header of an image transfer, as MWB writes it.</summary>
     public static LegacyClipboardHeader ForImage(long dataSize) => new(dataSize, ImageLabel);
@@ -54,10 +61,15 @@ public sealed record LegacyClipboardHeader(long DataSize, string Label)
         : LegacyClipboardKind.Other;
 
     /// <summary>
-    /// The name the sender gave a file transfer, exactly as sent (it may hold
-    /// a path or characters Windows does not allow); null for other kinds.
+    /// The name the sender gave a file transfer, as sent (it may hold a path or
+    /// characters Windows does not allow) without the separator of
+    /// <see cref="ForFile"/>, which otak-kvm up to 0.1.14 did not write; null
+    /// for other kinds.
     /// </summary>
-    public string? FileName => Kind == LegacyClipboardKind.File ? Label[FilePrefix.Length..] : null;
+    public string? FileName =>
+        Kind != LegacyClipboardKind.File ? null
+        : Label.AsSpan(FilePrefix.Length).StartsWith([NameSeparator]) ? Label[(FilePrefix.Length + 1)..]
+        : Label[FilePrefix.Length..];
 
     /// <summary>True when <see cref="DataSize"/> is between 0 and <see cref="MaxDataSize"/>.</summary>
     public bool HasAcceptableSize => DataSize is >= 0 and <= MaxDataSize;

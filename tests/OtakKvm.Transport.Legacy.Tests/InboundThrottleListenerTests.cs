@@ -208,7 +208,7 @@ public sealed class InboundThrottleListenerTests
 
     private static Task SendFileAsync(IPEndPoint endpoint, CancellationToken ct) =>
         new LegacyClipboardChannelClient(new LegacyPeerLite(ClientId, "HOST-A", Code)).SendAsync(
-            endpoint, LegacyClipboardHeader.ForFile(16, "a.txt"), new byte[16], push: true, ct: ct);
+            endpoint, LegacyClipboardHeader.ForFile(16, "a.txt"), new byte[16], ct);
 
     // Opens perSecond connections from the attacker every second for the
     // whole duration, each sending random bytes; returns how many were

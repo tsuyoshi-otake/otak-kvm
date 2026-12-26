@@ -14,13 +14,12 @@ namespace OtakKvm.Transport.Legacy.Clipboard;
 /// </summary>
 /// <remarks>
 /// A transfer never throws and never outlives <see cref="TransferTimeout"/>
-/// or the session. Each one ends in a log line: 6007 for a push that arrived,
+/// or the session. Each one ends in a log line: 6007 for a push the peer took,
 /// 6003 with the reason for everything else.
 /// </remarks>
 internal sealed class LegacyImageChannel(
-    LegacyPeerLite context,
     MachineId peerId,
-    IPEndPoint? endpoint,
+    LegacyClipboardRoute? route,
     IOtakKvmClock clock,
     ILogger logger,
     CancellationToken sessionEnded)
@@ -28,7 +27,6 @@ internal sealed class LegacyImageChannel(
     /// <summary>10 MiB at about 1.4 Mbit/s.</summary>
     private static readonly TimeSpan TransferTimeout = TimeSpan.FromSeconds(60);
 
-    private readonly LegacyClipboardChannelClient _client = new(context, logger);
     private CancellationTokenSource? _pushSuperseded;
     private Task _push = Task.CompletedTask;
 
@@ -66,7 +64,7 @@ internal sealed class LegacyImageChannel(
     {
         LegacyImagePull? pulled = null;
         var failure = await TransferAsync(
-            async (port, ct) => pulled = await _client.PullImageAsync(port, ct).ConfigureAwait(false),
+            async (client, port, ct) => pulled = await client.PullImageAsync(port, ct).ConfigureAwait(false),
             superseded).ConfigureAwait(false);
         if (failure is { } failed)
         {
@@ -103,7 +101,7 @@ internal sealed class LegacyImageChannel(
         await previous.ConfigureAwait(false);
         var startedAt = Stopwatch.GetTimestamp();
         var failure = await TransferAsync(
-            (port, ct) => _client.SendAsync(port, LegacyClipboardHeader.ForImage(png.Length), png, push: true, ct),
+            (client, port, ct) => client.SendAsync(port, LegacyClipboardHeader.ForImage(png.Length), png, ct),
             superseded).ConfigureAwait(false);
         if (failure is { } failed)
         {
@@ -119,9 +117,9 @@ internal sealed class LegacyImageChannel(
 
     /// <summary>Null when <paramref name="transfer"/> succeeded, otherwise why it did not.</summary>
     private async Task<Failure?> TransferAsync(
-        Func<IPEndPoint, CancellationToken, Task> transfer, CancellationToken superseded)
+        Func<LegacyClipboardChannelClient, IPEndPoint, CancellationToken, Task> transfer, CancellationToken superseded)
     {
-        if (endpoint is null)
+        if (route is null)
         {
             return new Failure("PeerUnreachable");
         }
@@ -131,7 +129,8 @@ internal sealed class LegacyImageChannel(
         try
         {
             ends.Token.ThrowIfCancellationRequested();
-            await transfer(endpoint, ends.Token).ConfigureAwait(false);
+            var client = new LegacyClipboardChannelClient(route.Context, logger);
+            await transfer(client, route.EndPoint, ends.Token).ConfigureAwait(false);
             return null;
         }
         catch (Exception ex)
@@ -139,6 +138,7 @@ internal sealed class LegacyImageChannel(
             return sessionEnded.IsCancellationRequested ? new Failure("SessionEnded")
                 : superseded.IsCancellationRequested ? new Failure("Superseded")
                 : ends.IsCancellationRequested ? new Failure("TransferTimeout")
+                : ex is LegacyTransferNotReceivedException ? new Failure("NotReceived", ex)
                 : new Failure("PeerUnreachable", ex);
         }
     }

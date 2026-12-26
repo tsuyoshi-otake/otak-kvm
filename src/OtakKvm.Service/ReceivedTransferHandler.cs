@@ -26,8 +26,11 @@ internal sealed class ReceivedTransferHandler(
     IOtakKvmClock clock,
     Func<ClipboardImageEvent, bool> deliverImage)
 {
-    /// <summary>Handle one transfer. Never throws for a failed save; cancellation propagates.</summary>
-    public async Task HandleAsync(LegacyClipboardTransfer transfer, CancellationToken ct)
+    /// <summary>
+    /// Handle one transfer: true when the file was saved or the image shared.
+    /// Never throws for a failed save; cancellation propagates.
+    /// </summary>
+    public async Task<bool> HandleAsync(LegacyClipboardTransfer transfer, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(transfer);
         var bytes = transfer.Payload.Length;
@@ -39,9 +42,10 @@ internal sealed class ReceivedTransferHandler(
                     KvmLogEvents.ClipboardDropped,
                     "Clipboard transfer not shared: {Direction} {Reason}, {Size} bytes",
                     "Inbound", refusal, bytes);
+                return false;
             }
 
-            return;
+            return true;
         }
 
         string? saved = null;
@@ -60,7 +64,7 @@ internal sealed class ReceivedTransferHandler(
                 KvmLogEvents.ReceivedFile,
                 "Received file from {PeerId}: {Outcome}, {Bytes} bytes ({ExceptionType} 0x{ErrorCode:X8})",
                 transfer.PeerId, "WriteFailed", bytes, ex.GetType().Name, ErrorCodeOf(ex));
-            return;
+            return false;
         }
 
         if (!hasUser)
@@ -69,7 +73,7 @@ internal sealed class ReceivedTransferHandler(
                 KvmLogEvents.ReceivedFile,
                 "Received file from {PeerId}: {Outcome}, {Bytes} bytes",
                 transfer.PeerId, "NoUserSession", bytes);
-            return;
+            return false;
         }
 
         if (saved is null)
@@ -78,13 +82,14 @@ internal sealed class ReceivedTransferHandler(
                 KvmLogEvents.ReceivedFile,
                 "Received file from {PeerId}: {Outcome}, {Bytes} bytes",
                 transfer.PeerId, "UnsafeName", bytes);
-            return;
+            return false;
         }
 
         logger.LogInformation(
             KvmLogEvents.ReceivedFile,
             "Received file from {PeerId}: {Outcome}, {Bytes} bytes",
             transfer.PeerId, "Saved", bytes);
+        return true;
     }
 
     // Delivers an image; otherwise the reason why the transfer was not shared.

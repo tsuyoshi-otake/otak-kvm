@@ -44,28 +44,51 @@ public sealed class LegacyClipboardChannelClient
     /// </summary>
     private const int MaxPulledBytes = 2 * ClipboardPng.MaxBytes;
 
+    /// <summary>
+    /// Longest wait for the peer to do its part of a push: answer the
+    /// handshake, take the next <see cref="WriteChunkBytes"/>, or close once it
+    /// has everything. An MWB that is busy with another transfer does none of
+    /// these and leaves the connection open.
+    /// </summary>
+    public static readonly TimeSpan DefaultStallTimeout = TimeSpan.FromSeconds(30);
+
+    private const int WriteChunkBytes = 64 * 1024;
+
+    /// <summary>
+    /// A peer that refuses closes before our last bytes reach it, and they
+    /// answer with a reset. Its close can arrive first, so this is how long a
+    /// reset may follow: a round trip.
+    /// </summary>
+    private static readonly TimeSpan ResetGrace = TimeSpan.FromMilliseconds(200);
+
     private readonly LegacyPeerLite _context;
     private readonly ILogger _logger;
+    private readonly TimeSpan _stallTimeout;
 
-    public LegacyClipboardChannelClient(LegacyPeerLite context, ILogger? logger = null)
+    public LegacyClipboardChannelClient(LegacyPeerLite context, ILogger? logger = null, TimeSpan? stallTimeout = null)
     {
         _context = context ?? throw new ArgumentNullException(nameof(context));
         _logger = logger ?? NullLogger.Instance;
+        _stallTimeout = stallTimeout ?? DefaultStallTimeout;
     }
 
-    /// <summary>Dial <paramref name="endpoint"/> and push one payload.</summary>
-    /// <param name="push">Whether the handshake says that a payload follows.
-    /// MWB takes one only then. Without it an otak-kvm peer still does, except
-    /// under <see cref="MwbCompat.PowerToysAuthenticated"/>, where the
-    /// handshake settles which side sends.</param>
-    /// <exception cref="NotSupportedException">No <paramref name="push"/>
-    /// towards a <see cref="MwbCompat.PowerToysAuthenticated"/> peer: it would
-    /// wait for this host to ask for something.</exception>
+    /// <summary>
+    /// Dial <paramref name="endpoint"/> and push one payload. Returns once the
+    /// peer has read all of it and closed the connection.
+    /// </summary>
+    /// <remarks>
+    /// MWB has no answer that says "received": it closes in good order when it
+    /// has read everything, and a refusal shows only as a connection cut with
+    /// bytes still unread. A failure on its side after that (a full disk) stays
+    /// unknown; an otak-kvm peer resets the connection then.
+    /// </remarks>
+    /// <exception cref="SocketException">No connection to the peer.</exception>
+    /// <exception cref="LegacyTransferNotReceivedException">The peer has another
+    /// security code or scheme, refused, or stopped taking part.</exception>
     public async Task SendAsync(
         IPEndPoint endpoint,
         LegacyClipboardHeader header,
         ReadOnlyMemory<byte> payload,
-        bool push = false,
         CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(endpoint);
@@ -77,33 +100,71 @@ public sealed class LegacyClipboardChannelClient
                 nameof(payload));
         }
 
-        if (!push && _context.Compat == MwbCompat.PowerToysAuthenticated)
+        using var stall = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var connected = false;
+        try
         {
-            throw new NotSupportedException(
-                "Files cannot be sent to a peer that uses the PowerToys 0.103 encryption scheme yet.");
+            await ConnectAsync(endpoint, SendOverAsync, stall.Token).ConfigureAwait(false);
         }
-
-        await ConnectAsync(endpoint, SendOverAsync, ct).ConfigureAwait(false);
+        catch (Exception ex) when (connected && !ct.IsCancellationRequested)
+        {
+            throw new LegacyTransferNotReceivedException(ex);
+        }
 
         async Task<bool> SendOverAsync(TcpClient tcp)
         {
+            connected = true;
+            stall.CancelAfter(_stallTimeout);
+
             // Disposal flushes the final zero-padded CBC block, so the payload
             // is only complete on the wire once this scope ends without error.
-            await using var streams = await OpenAsync(tcp, ct).ConfigureAwait(false);
-            await ShakeHandsAsync(streams, push, ct).ConfigureAwait(false);
-            await streams.ReadEndAsync(ct).ConfigureAwait(false);
-
-            var enc = streams.EncryptStream;
-            await enc.WriteAsync(header.ToBytes(), ct).ConfigureAwait(false);
-            if (!payload.IsEmpty)
+            await using (var streams = await OpenAsync(tcp, stall.Token).ConfigureAwait(false))
             {
-                await enc.WriteAsync(payload, ct).ConfigureAwait(false);
+                await ShakeHandsAsync(streams, PushHandshake(header), stall.Token).ConfigureAwait(false);
+                await streams.ReadEndAsync(stall.Token).ConfigureAwait(false);
+
+                var enc = streams.EncryptStream;
+                await enc.WriteAsync(header.ToBytes(), stall.Token).ConfigureAwait(false);
+                for (var sent = 0; sent < payload.Length; sent += WriteChunkBytes)
+                {
+                    stall.CancelAfter(_stallTimeout);
+                    var chunk = payload.Slice(sent, Math.Min(WriteChunkBytes, payload.Length - sent));
+                    await enc.WriteAsync(chunk, stall.Token).ConfigureAwait(false);
+                }
+
+                await enc.FlushAsync(stall.Token).ConfigureAwait(false);
+                await streams.CompleteWritingAsync(stall.Token).ConfigureAwait(false);
             }
 
-            await enc.FlushAsync(ct).ConfigureAwait(false);
-            await streams.CompleteWritingAsync(ct).ConfigureAwait(false);
+            stall.CancelAfter(_stallTimeout);
+            await WaitUntilTakenAsync(tcp.Client, stall.Token).ConfigureAwait(false);
             return true;
         }
+    }
+
+    private LegacyDATA PushHandshake(LegacyClipboardHeader header)
+    {
+        var packet = LegacyClipboardHandshake.Build(_context.SelfId, _context.SelfName, push: true);
+        if (header.Kind == LegacyClipboardKind.File)
+        {
+            packet.PostAction = LegacyClipboardHandshake.SaveToDesktopFolder;
+        }
+
+        return packet;
+    }
+
+    // Throws when the peer cuts the connection instead of closing it. What it
+    // still writes (its last cipher block) has no meaning here.
+    private static async Task WaitUntilTakenAsync(Socket socket, CancellationToken ct)
+    {
+        socket.Shutdown(SocketShutdown.Send);
+        var rest = new byte[256];
+        while (await socket.ReceiveAsync(rest, SocketFlags.None, ct).ConfigureAwait(false) > 0)
+        {
+        }
+
+        await Task.Delay(ResetGrace, ct).ConfigureAwait(false);
+        await socket.ReceiveAsync(rest, SocketFlags.None, ct).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -121,7 +182,7 @@ public sealed class LegacyClipboardChannelClient
             var streams = await OpenAsync(tcp, ct).ConfigureAwait(false);
             try
             {
-                await ShakeHandsAsync(streams, push: false, ct).ConfigureAwait(false);
+                await ShakeHandsAsync(streams, LegacyClipboardHandshake.Build(_context.SelfId, _context.SelfName), ct).ConfigureAwait(false);
                 await streams.CompleteWritingAsync(ct).ConfigureAwait(false);
                 var header = await LegacyClipboardChannelServer.ReadHeaderAsync(streams.DecryptStream, ct).ConfigureAwait(false);
                 if (header.Kind != LegacyClipboardKind.Image || header.DataSize is < 0 or > MaxPulledBytes)
@@ -164,9 +225,8 @@ public sealed class LegacyClipboardChannelClient
     private Task<MwbSecureStreams> OpenAsync(TcpClient tcp, CancellationToken ct) =>
         MwbSecureStreams.OpenAsync(tcp.GetStream(), _context.SecurityCode, _context.Compat, LegacyClipboardHandshake.Channel, ct);
 
-    private async Task ShakeHandsAsync(MwbSecureStreams streams, bool push, CancellationToken ct)
+    private async Task ShakeHandsAsync(MwbSecureStreams streams, LegacyDATA outgoing, CancellationToken ct)
     {
-        var outgoing = LegacyClipboardHandshake.Build(_context.SelfId, _context.SelfName, push);
         var peer = await LegacyClipboardHandshake.ExchangeAsync(streams.EncryptStream, streams.DecryptStream, outgoing, ct)
             .ConfigureAwait(false);
         _logger.LogDebug(
@@ -174,6 +234,12 @@ public sealed class LegacyClipboardChannelClient
             peer.ReadMachineName(), peer.Src);
     }
 }
+
+/// <summary>
+/// The peer answered but did not take the whole transfer.
+/// </summary>
+public sealed class LegacyTransferNotReceivedException(Exception reason)
+    : IOException("The peer did not take the transfer.", reason);
 
 /// <summary>
 /// Limits on the receiving side of the 15100 subconnection.
@@ -261,11 +327,13 @@ public sealed class LegacyClipboardChannelServer : IAsyncDisposable
     /// server is disposed, handing each complete one to
     /// <paramref name="onTransfer"/>. The handler runs inside the transfer's
     /// slot, so at most <see cref="LegacyClipboardLimits.MaxConcurrentTransfers"/>
-    /// payloads are held at once. Returns once every transfer in progress
-    /// has ended.
+    /// payloads are held at once. When it returns false or throws, the
+    /// connection is reset, which tells the sender that its content was not
+    /// kept (<see cref="LegacyClipboardChannelClient.SendAsync"/>). Returns
+    /// once every transfer in progress has ended.
     /// </summary>
     public async Task RunAsync(
-        Func<LegacyClipboardTransfer, CancellationToken, Task> onTransfer, CancellationToken ct)
+        Func<LegacyClipboardTransfer, CancellationToken, Task<bool>> onTransfer, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(onTransfer);
         var slots = new SemaphoreSlim(_limits.MaxConcurrentTransfers, _limits.MaxConcurrentTransfers);
@@ -325,7 +393,7 @@ public sealed class LegacyClipboardChannelServer : IAsyncDisposable
 
     private async Task ServeAsync(
         TcpClient tcp,
-        Func<LegacyClipboardTransfer, CancellationToken, Task> onTransfer,
+        Func<LegacyClipboardTransfer, CancellationToken, Task<bool>> onTransfer,
         SemaphoreSlim slots,
         CancellationToken ct)
     {
@@ -369,7 +437,19 @@ public sealed class LegacyClipboardChannelServer : IAsyncDisposable
                     KvmLogEvents.ClipboardTransferReceived,
                     "Received a {Kind} transfer of {Bytes} bytes from {PeerId} {Name} ({Compat}) in {ElapsedMs} ms",
                     transfer.Header.Kind, transfer.Payload.Length, transfer.PeerId, transfer.PeerName, outcome.Compat, ElapsedMs(startedAt));
-                await onTransfer(transfer, ct).ConfigureAwait(false);
+                var kept = false;
+                try
+                {
+                    kept = await onTransfer(transfer, ct).ConfigureAwait(false);
+                }
+                finally
+                {
+                    // Also when the handler throws or the service stops.
+                    if (!kept)
+                    {
+                        Reset(tcp.Client);
+                    }
+                }
             }
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -383,6 +463,14 @@ public sealed class LegacyClipboardChannelServer : IAsyncDisposable
         {
             slots.Release();
         }
+    }
+
+    // Closes the socket itself: closing the TcpClient shuts the connection
+    // down in good order first, and the sender takes that for success.
+    private static void Reset(Socket socket)
+    {
+        socket.LingerState = new LingerOption(enable: true, seconds: 0);
+        socket.Dispose();
     }
 
     private readonly record struct ReceiveOutcome(
@@ -419,7 +507,8 @@ public sealed class LegacyClipboardChannelServer : IAsyncDisposable
 
             // Under this scheme only the side with the payload writes from here
             // on, and a peer that does not push wants ours. Older schemes leave
-            // it open: otak-kvm sends files without announcing a push.
+            // it open: otak-kvm up to 0.1.14 sends files without announcing a
+            // push.
             if (streams.Compat == MwbCompat.PowerToysAuthenticated && peer.Type != LegacyPackageType.ClipboardPush)
             {
                 await DisposeQuietlyAsync(streams).ConfigureAwait(false);
@@ -567,3 +656,6 @@ public sealed record LegacyPeerLite(
     string SelfName,
     string SecurityCode,
     MwbCompat Compat = MwbCompat.Garage);
+
+/// <summary>Where a peer takes clipboard transfers, and how to speak to it.</summary>
+public sealed record LegacyClipboardRoute(IPEndPoint EndPoint, LegacyPeerLite Context);

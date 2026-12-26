@@ -126,9 +126,11 @@ public sealed class LegacyPeer : IPeer
 
         Id = remoteId;
         DisplayName = remoteName;
-        _imageChannel = new LegacyImageChannel(
-            new LegacyPeerLite(context.SelfId, context.SelfMachineName, context.SecurityCode, streams.Compat),
-            remoteId, TryFindClipboardPort(tcp, direction, context.RemoteClipboardPort), context.Clock, _logger, _cts.Token);
+        ClipboardRoute = TryFindClipboardPort(tcp, direction, context.RemoteClipboardPort) is { } clipboardPort
+            ? new LegacyClipboardRoute(
+                clipboardPort, new LegacyPeerLite(context.SelfId, context.SelfMachineName, context.SecurityCode, streams.Compat))
+            : null;
+        _imageChannel = new LegacyImageChannel(remoteId, ClipboardRoute, context.Clock, _logger, _cts.Token);
 
         var refused = LegacyTcpProbes.Apply(tcp.Client);
         if (refused.Count > 0)
@@ -138,6 +140,12 @@ public sealed class LegacyPeer : IPeer
                 Id, PeerKind.Legacy, string.Join(",", refused));
         }
     }
+
+    /// <summary>
+    /// The peer's clipboard port, with the code and scheme of this session;
+    /// null when the connection died before its address could be read.
+    /// </summary>
+    public LegacyClipboardRoute? ClipboardRoute { get; }
 
     /// <summary>The connection's socket, for tests that check its options.</summary>
     internal Socket Socket => _tcp.Client;

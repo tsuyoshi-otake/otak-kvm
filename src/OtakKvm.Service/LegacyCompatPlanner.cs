@@ -1,4 +1,3 @@
-using System.Net;
 using OtakKvm.Transport.Legacy.Crypto;
 using OtakKvm.Transport.Legacy.Session;
 
@@ -60,37 +59,4 @@ public static class LegacyCompatPlanner
     /// <summary>The port to dial for a declared legacy peer port.</summary>
     internal static int ControlPort(int declaredPort) =>
         declaredPort == MwbBasePort ? MwbControlPort : declaredPort;
-
-    /// <summary>
-    /// Scheme for a one-off file upload to <paramref name="target"/>: the
-    /// scheme of an established control connection with that address
-    /// (dialled or accepted — both prove what the peer speaks), else
-    /// <paramref name="fallback"/>.
-    /// </summary>
-    /// <param name="connections">Remote endpoint text
-    /// (<c>address:port</c>, as <see cref="OtakKvm.Core.IPeer.RemoteEndpoint"/>)
-    /// and scheme of each live legacy connection.</param>
-    public static MwbCompat ForUpload(
-        IEnumerable<(string? RemoteEndpoint, MwbCompat Compat)> connections,
-        IPAddress target,
-        MwbCompat fallback)
-    {
-        ArgumentNullException.ThrowIfNull(connections);
-        ArgumentNullException.ThrowIfNull(target);
-
-        var wanted = Normalize(target);
-        foreach (var (remoteEndpoint, compat) in connections)
-        {
-            if (IPEndPoint.TryParse(remoteEndpoint ?? string.Empty, out var endpoint)
-                && Normalize(endpoint.Address).Equals(wanted))
-            {
-                return compat;
-            }
-        }
-
-        return fallback;
-    }
-
-    private static IPAddress Normalize(IPAddress address) =>
-        address.IsIPv4MappedToIPv6 ? address.MapToIPv4() : address;
 }

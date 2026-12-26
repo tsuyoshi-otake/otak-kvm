@@ -106,8 +106,8 @@ public sealed class NdjsonRpcServer : IAsyncDisposable
     /// Start accepting clients. The pipe exists when this returns (unless
     /// creating it failed, which is logged and retried): the accept loop runs
     /// here up to its first wait. Left to the thread pool, creating it could
-    /// starve on a machine with few CPUs, because a client that waits for a
-    /// missing pipe keeps a pool thread busy the whole time.
+    /// starve on a machine with few CPUs while other work keeps the pool's
+    /// threads busy.
     /// </summary>
     public void Start()
     {

@@ -871,6 +871,33 @@
 - Tag v0.1.14 on 295d97f; release run 51341228617 not started (billing). Released by hand (rules.md [release]): https://github.com/tsuyoshi-otake/otak-kvm/releases/tag/v0.1.14, asset digest equal to the local MSI, notes equal to the section.
 - Learning: rules.md [ci] (push, wait for the draft run, then `gh pr ready`).
 
+## 2026-12-23 - History rewritten before making the repository public (#19)
+
+- Symptom: the pre-publication check found a real MWB security code and the name of a real PC in the history (the once-tracked `appsettings.Development.json`), the same code in two current test files, and the PC name in this journal and in issue #64.
+- Root cause: #19 only stopped tracking the file; its history and the tests that copied the value were left. Pattern scans (tokens, e-mails, paths) miss such a value.
+- Fix: fast-export / same-length replacement / fast-import of 8 branches and 10 tags, pushed with `--atomic` and one `--force-with-lease` per ref while the CI and Release workflows were disabled. Every commit SHA changed: SHAs written before this entry belong to the old history.
+- Verification: a fresh mirror has the code in no branch or tag; 62 commits and 10 tags kept, authors, dates and subjects the same; ProfileStoreTests and LegacyClipboardChannelTests pass (24); releases and the v0.1.14 MSI digest unchanged.
+- Not done: 18 `refs/pull/*` still hold the old commits (only GitHub Support can remove them), and issue #64 keeps its edit history. The code must be changed on both PCs before the repository goes public.
+- Learning: rules.md [publish].
+
+## 2026-12-23 Files sent to an MWB peer arrive (#78, branch fix/78-mwb-file-send, not in v0.1.14)
+
+- Symptom: a file sent to an MWB peer never arrived, and the App said "sent".
+- Root cause: the 15100 handshake was type 69 (`Clipboard`), which asks an MWB peer for its own clipboard, and the label `file:name` is no file name to MWB; "all bytes written" was taken for "received"; and only the shared code and port were used, never those of the peer.
+- Fix: always handshake 79 (`ClipboardPush`) with the label `file:\name`, which MWB and released otak-kvm versions both accept. A send succeeds only once the peer has read everything and closed; a reset or 30 s of silence is `LegacyTransferNotReceivedException`. Our own listener resets the connection when it did not keep the file. The App shows the reason (`FileUploadFailure`).
+- Verification: 19 of 35 cases of `FileUploadToMwbTests` (four schemes) failed before the fix, none after; 9 planted faults all caught; rubric-verifier C1-C9 pass (.claude/goal-loop/file-send/rubric.md); an adversarial review found one low-risk point, fixed with a test that fails without it: a name with several addresses now means the one that is connected.
+- Not verified: no real MWB and no second PC took part. A save that fails in MWB after it read everything cannot be seen from here.
+- Learning: closing a `TcpClient` sends a normal end first; a receiver that wants to report a failure has to set `LingerState(true, 0)` and dispose the `Socket` itself.
+
+## 2026-12-23 The MSI says that .NET 10 is missing (#79, same branch, not in v0.1.14)
+
+- Symptom: on a PC with only .NET 3.1, 6.0 and 9.0 the MSI stopped with "Service ... failed to start. Verify that you have sufficient privileges to start system services".
+- Root cause: both programs are framework-dependent and nothing checked for the runtime, so the first sign was the service start, after the files were copied. The privileges in the text are Windows Installer's fixed wording.
+- Fix: `DotNetCompatibilityCheck` (WixToolset.NetFx.wixext 5.0.2: desktop, x64, 10.0.0, minor) and a `<Launch>` condition with the download address; the check is overridden to `NOT Installed`, so an uninstall never runs it.
+- Verification: the contract test failed before the change. rubric-verifier: C1-C7 pass; C8 failed on a missing line in CLAUDE.md, since added (.claude/goal-loop/installer-runtime/rubric.md). 2,113 tests in 8 assemblies passed, build 0 warnings. Package from build-msi.ps1: value 0 on this PC; the same package asking for 99.0.0 stopped in LaunchConditions with the message and 1603, before anything was changed. A per-user prototype with the same check: install, upgrade refused without the runtime with the old version kept, upgrade, uninstall without the runtime.
+- Not verified: an elevated install of the real package, and a PC that really has no .NET 10.
+- Learning: rules.md [installer].
+
 ## 2026-12-24 The mouse hook only while it has a use (#81, branch perf/idle-cpu)
 - Request: 「CPU使用率が下がるようにして。特に未接続時。」, SIMD where it fits, no waste.
 - Symptom: the agent used CPU for every mouse event with no peer connected.
@@ -908,3 +935,10 @@
 - Root cause (older than this change): `NdjsonRpcServerOptions.NotifyTimeout` is 2 s, so a starved PC drops the client during the 14 MB push, and the test then waits for an image that never comes. Its own 60 s patience does not cover that limit. Proof, one core per run with the CPU at 100%: original 2 of 8 failed at line 444, rewrite 2 of 8 at the same line, original with the limit at 60 s 0 of 8 (two of those took 26 s and 41 s).
 - Not changed here: PR #82 already gives the test's server `NotifyTimeout = patience`.
 - Learning: rules.md [Verification] (a failure seen on one version only).
+
+## 2026-12-26 PR #80's CI: a client waiting for a missing pipe held a pool thread (#80)
+- Symptom: run 51922759801 failed 1 test, `ProfilesViewModelTests.Restart_WhenTheServiceNeverStops_KeepsTheNotice`, on its precondition: the first refresh did not load within the App's 2 s connect timeout. The fake server was listening.
+- Root cause: `NamedPipeClientStream.ConnectAsync` holds a thread-pool thread for the whole wait. The "Service is down" tests ran next to it, and CI has 2 cores. Measured on 2 cores: with 0 waiting clients a connect to a running server took 2 ms, with 2 it took 1,011 ms, with 4 2,050 ms, with 8 4,122 ms. The App itself waits the same way while the Service is down.
+- Fix: `NdjsonRpcClient` tries once on the pool, then waits 50 ms without a thread, until the timeout. The timeouts and the exceptions are unchanged. This is the client half of the race fixed in `Start` for #81.
+- Verification: `Connect_ReachesTheServer_WhileManyOthersWaitForAMissingPipe` did not pass in 3 of 3 runs on the old code (1 failed, 2 were stopped after 50 s) and passed 3 of 3 with the fix, in 0.2 s. Six App classes on 2 cores: 1 of 4 runs failed before (another test, same kind), 0 of 6 after.
+- Learning: rules.md [ipc]. The first version of the new test passed on the old code: work queued from a pool thread is taken newest first, so the client under test overtook the waiting ones. It now queues from a thread of its own.

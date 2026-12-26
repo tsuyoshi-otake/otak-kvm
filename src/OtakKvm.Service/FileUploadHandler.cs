@@ -1,4 +1,5 @@
 using System.Net;
+using System.Net.Sockets;
 using System.Text.Json;
 using Microsoft.Extensions.Logging;
 using OtakKvm.Core;
@@ -33,6 +34,9 @@ internal sealed class FileUploadHandler
     /// <summary>MWB refuses to send a dropped file over 100 MB.</summary>
     public const long MaxFileBytes = LegacyClipboardHeader.MaxDataSize;
 
+    /// <summary>100 MB at about 1.4 Mbit/s, as long as an otak-kvm peer waits.</summary>
+    private static readonly TimeSpan TransferTimeout = LegacyClipboardLimits.Default.TransferTimeout;
+
     private readonly OtakKvmOptions _options;
     private readonly Func<IEnumerable<IPeer>> _livePeers;
     private readonly MachineId _selfId;
@@ -43,7 +47,11 @@ internal sealed class FileUploadHandler
 
     /// <summary>Sends one file payload; the default dials the MWB clipboard port.</summary>
     public delegate Task UploadSender(
-        IPEndPoint endpoint, LegacyClipboardHeader header, byte[] payload, LegacyPeerLite context, CancellationToken ct);
+        LegacyClipboardRoute route, LegacyClipboardHeader header, byte[] payload, CancellationToken ct);
+
+    /// <summary>A known peer.</summary>
+    /// <param name="Configured">Its outbound entry, when it has one.</param>
+    internal sealed record KnownTarget(IPAddress Address, LegacyOutboundPeer? Configured);
 
     public FileUploadHandler(
         OtakKvmOptions options,
@@ -64,15 +72,14 @@ internal sealed class FileUploadHandler
     }
 
     /// <summary>
-    /// Handles one request. False when no shared code is configured (the
-    /// App explains that case); a refused target, an unreadable file or an
-    /// oversized file throws, and the message reaches the App as the RPC
-    /// error.
+    /// Handles one request: true once the peer has taken the file, false when
+    /// there is no security code for it (the App explains that case). Every
+    /// other end throws, with a <see cref="FileUploadFailure"/> message.
     /// </summary>
     public async Task<bool> HandleAsync(JsonElement? p, RpcCallContext caller, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(caller);
-        if (p is null || !SecurityCodeRules.IsAcceptable(_options.LegacySecurityCode))
+        if (p is null)
         {
             return false;
         }
@@ -84,98 +91,156 @@ internal sealed class FileUploadHandler
             throw new ArgumentException("uploadFile needs a host and a path.");
         }
 
-        var port = p.Value.TryGetProperty("port", out var portProp)
-            ? portProp.GetInt32()
-            : _options.LegacyClipboardPort;
+        int? port = p.Value.TryGetProperty("port", out var portProp) ? portProp.GetInt32() : null;
         if (port is < 1 or > 65535)
         {
             throw new ArgumentException($"Port {port} is out of range.");
         }
 
-        var address = await ResolveKnownTargetAsync(host.Trim(), ct).ConfigureAwait(false);
-        var bytes = await ReadAsCallerAsync(caller, path, ct).ConfigureAwait(false);
-        var name = Path.GetFileName(path);
-        var header = LegacyClipboardHeader.ForFile(bytes.Length, name);
-        var compat = LegacyCompatPlanner.ForUpload(
-            _livePeers().OfType<LegacyPeer>().Select(peer => (peer.RemoteEndpoint, peer.Compat)),
-            address,
-            _options.LegacyCompat);
-        var context = new LegacyPeerLite(_selfId, _selfName, _options.LegacySecurityCode!, compat);
-        var endpoint = new IPEndPoint(address, port);
+        var target = await ResolveKnownTargetAsync(host.Trim(), ct).ConfigureAwait(false);
+        if (FindRoute(target, port) is not { } route)
+        {
+            return false;
+        }
 
-        await _send(endpoint, header, bytes, context, ct).ConfigureAwait(false);
-        _logger.LogInformation("Uploaded {Bytes} bytes to {Endpoint}", bytes.Length, endpoint);
+        var bytes = await ReadAsCallerAsync(caller, path, ct).ConfigureAwait(false);
+        var header = LegacyClipboardHeader.ForFile(bytes.Length, Path.GetFileName(path));
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        deadline.CancelAfter(TransferTimeout);
+        try
+        {
+            await _send(route, header, bytes, deadline.Token).ConfigureAwait(false);
+        }
+        catch (SocketException ex)
+        {
+            throw new FileUploadException(FileUploadFailure.Unreachable, ex);
+        }
+        catch (Exception ex) when (ex is LegacyTransferNotReceivedException
+            || (ex is OperationCanceledException && !ct.IsCancellationRequested))
+        {
+            throw new FileUploadException(FileUploadFailure.NotReceived, ex);
+        }
+
+        _logger.LogInformation("Uploaded {Bytes} bytes to {Endpoint}", bytes.Length, route.EndPoint);
         return true;
     }
 
     /// <summary>
-    /// The address of <paramref name="host"/> when it is a known peer;
-    /// otherwise throws <see cref="UnauthorizedAccessException"/>.
+    /// How to reach <paramref name="target"/>: as its live MWB connection
+    /// does, else with the settings it would be dialled with. Null when there
+    /// is no usable security code.
     /// </summary>
-    internal async Task<IPAddress> ResolveKnownTargetAsync(string host, CancellationToken ct)
+    private LegacyClipboardRoute? FindRoute(KnownTarget target, int? port)
     {
-        var targets = (await _resolve(host, ct).ConfigureAwait(false)).Select(Normalize).ToArray();
-        var known = new HashSet<IPAddress>();
-        foreach (var peer in _livePeers())
+        var live = _livePeers().OfType<LegacyPeer>()
+            .Select(peer => peer.ClipboardRoute)
+            .FirstOrDefault(route => route is not null && Normalize(route.EndPoint.Address).Equals(target.Address));
+        if (live is not null)
         {
-            if (IPEndPoint.TryParse(peer.RemoteEndpoint ?? string.Empty, out var endpoint))
+            return port is { } asked ? live with { EndPoint = new IPEndPoint(target.Address, asked) } : live;
+        }
+
+        var code = SecurityCodeRules.IsUnset(target.Configured?.SecurityCode)
+            ? _options.LegacySecurityCode
+            : target.Configured.SecurityCode;
+        return SecurityCodeRules.IsAcceptable(code)
+            ? new LegacyClipboardRoute(
+                new IPEndPoint(target.Address, port ?? _options.LegacyClipboardPort),
+                new LegacyPeerLite(_selfId, _selfName, code, target.Configured?.Compat ?? _options.LegacyCompat))
+            : null;
+    }
+
+    /// <summary>
+    /// <paramref name="host"/> when it is a known peer; otherwise throws
+    /// <see cref="FileUploadFailure.UnknownTarget"/>.
+    /// </summary>
+    internal async Task<KnownTarget> ResolveKnownTargetAsync(string host, CancellationToken ct)
+    {
+        IReadOnlyList<IPAddress> targets = await TryResolveAsync(host, ct).ConfigureAwait(false);
+
+        // A name can have several addresses: the one that is connected counts.
+        var live = _livePeers()
+            .Select(peer => IPEndPoint.TryParse(peer.RemoteEndpoint ?? string.Empty, out var endpoint) ? Normalize(endpoint.Address) : null)
+            .FirstOrDefault(address => address is not null && targets.Contains(address));
+        if (live is not null)
+        {
+            targets = [live];
+        }
+
+        foreach (var entry in _options.OutboundLegacyPeers)
+        {
+            if (await FindAsync(entry.Host).ConfigureAwait(false) is { } address)
             {
-                known.Add(Normalize(endpoint.Address));
+                return new KnownTarget(address, entry);
             }
         }
 
-        var configured = _options.OutboundLegacyPeers.Select(e => e.Host)
-            .Concat(_options.IpMappings.Values)
-            .Where(h => !string.IsNullOrWhiteSpace(h))
-            .Distinct(StringComparer.OrdinalIgnoreCase);
-        foreach (var name in configured)
+        foreach (var name in _options.IpMappings.Values)
         {
-            try
+            if (await FindAsync(name).ConfigureAwait(false) is { } address)
             {
-                foreach (var address in await _resolve(name, ct).ConfigureAwait(false))
-                {
-                    known.Add(Normalize(address));
-                }
-            }
-            catch (Exception ex) when (ex is System.Net.Sockets.SocketException or ArgumentException)
-            {
-                // A configured name that does not resolve now cannot match.
+                return new KnownTarget(address, null);
             }
         }
 
-        var match = targets.FirstOrDefault(known.Contains);
-        return match ?? throw new UnauthorizedAccessException(
-            $"'{host}' is not a connected or configured peer; files are only sent to known peers.");
+        return live is not null
+            ? new KnownTarget(live, null)
+            : throw new FileUploadException(FileUploadFailure.UnknownTarget);
+
+        async Task<IPAddress?> FindAsync(string? name) =>
+            string.IsNullOrWhiteSpace(name) || targets.Count == 0
+                ? null
+                : (await TryResolveAsync(name, ct).ConfigureAwait(false)).FirstOrDefault(targets.Contains);
+    }
+
+    // A name that does not resolve now matches nothing.
+    private async Task<IPAddress[]> TryResolveAsync(string host, CancellationToken ct)
+    {
+        try
+        {
+            return [.. (await _resolve(host, ct).ConfigureAwait(false)).Select(Normalize)];
+        }
+        catch (Exception ex) when (ex is SocketException or ArgumentException)
+        {
+            return [];
+        }
     }
 
     /// <summary>
     /// Reads the file through <paramref name="caller"/>, refusing more than
     /// <see cref="MaxFileBytes"/> before reading it all.
     /// </summary>
+    /// <remarks>The error leaves out why the file cannot be read: that text
+    /// holds the path, and the RPC server logs what a method throws.</remarks>
     internal static async Task<byte[]> ReadAsCallerAsync(RpcCallContext caller, string path, CancellationToken ct)
     {
-        await using var stream = caller.OpenReadAsClient(path);
-        if (stream.CanSeek && stream.Length > MaxFileBytes)
+        try
         {
-            throw new InvalidOperationException(
-                $"The file is larger than {MaxFileBytes / (1024 * 1024)} MB and cannot be sent.");
-        }
-
-        using var buffer = new MemoryStream();
-        var chunk = new byte[81920];
-        int read;
-        while ((read = await stream.ReadAsync(chunk, ct).ConfigureAwait(false)) > 0)
-        {
-            if (buffer.Length + read > MaxFileBytes)
+            await using var stream = caller.OpenReadAsClient(path);
+            if (stream.CanSeek && stream.Length > MaxFileBytes)
             {
-                throw new InvalidOperationException(
-                    $"The file is larger than {MaxFileBytes / (1024 * 1024)} MB and cannot be sent.");
+                throw new FileUploadException(FileUploadFailure.TooLarge);
             }
 
-            buffer.Write(chunk, 0, read);
-        }
+            using var buffer = new MemoryStream();
+            var chunk = new byte[81920];
+            int read;
+            while ((read = await stream.ReadAsync(chunk, ct).ConfigureAwait(false)) > 0)
+            {
+                if (buffer.Length + read > MaxFileBytes)
+                {
+                    throw new FileUploadException(FileUploadFailure.TooLarge);
+                }
 
-        return buffer.ToArray();
+                buffer.Write(chunk, 0, read);
+            }
+
+            return buffer.ToArray();
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            throw new FileUploadException(FileUploadFailure.Unreadable);
+        }
     }
 
     private static IPAddress Normalize(IPAddress address) =>
@@ -187,6 +252,10 @@ internal sealed class FileUploadHandler
             : await Dns.GetHostAddressesAsync(host, ct).ConfigureAwait(false);
 
     private Task SendOverClipboardChannelAsync(
-        IPEndPoint endpoint, LegacyClipboardHeader header, byte[] payload, LegacyPeerLite context, CancellationToken ct) =>
-        new LegacyClipboardChannelClient(context, _logger).SendAsync(endpoint, header, payload, push: false, ct);
+        LegacyClipboardRoute route, LegacyClipboardHeader header, byte[] payload, CancellationToken ct) =>
+        new LegacyClipboardChannelClient(route.Context, _logger).SendAsync(route.EndPoint, header, payload, ct);
 }
+
+/// <summary>A file that was not sent.</summary>
+/// <param name="failure">One of <see cref="FileUploadFailure"/>.</param>
+internal sealed class FileUploadException(string failure, Exception? inner = null) : Exception(failure, inner);

@@ -2,9 +2,11 @@ using System.Net;
 using System.Text.Json;
 using Microsoft.Extensions.Logging.Abstractions;
 using OtakKvm.Core;
+using OtakKvm.Ipc;
 using OtakKvm.Ipc.JsonRpc;
 using OtakKvm.Service;
 using OtakKvm.Transport.Legacy.Clipboard;
+using OtakKvm.Transport.Legacy.Crypto;
 
 namespace OtakKvm.Service.Tests;
 
@@ -19,7 +21,7 @@ public sealed class FileUploadHandlerTests : IDisposable
     private const string TestSecurityCode = "test-code-0123456789abcdef";
 
     private readonly string _dir = Path.Combine(Path.GetTempPath(), "otak-kvm-upload-" + Guid.NewGuid().ToString("N"));
-    private readonly List<(IPEndPoint Endpoint, LegacyClipboardHeader Header, int Bytes)> _sent = [];
+    private readonly List<(LegacyClipboardRoute Route, LegacyClipboardHeader Header, int Bytes)> _sent = [];
 
     public FileUploadHandlerTests() => Directory.CreateDirectory(_dir);
 
@@ -41,8 +43,9 @@ public sealed class FileUploadHandlerTests : IDisposable
         var handler = CreateHandler(new OtakKvmOptions { LegacySecurityCode = TestSecurityCode });
         var caller = new CountingContext();
 
-        await Should.ThrowAsync<UnauthorizedAccessException>(
-            () => handler.HandleAsync(Request("198.51.100.9", WriteFile("a.txt", 10)), caller, CancellationToken.None));
+        (await Should.ThrowAsync<FileUploadException>(
+            () => handler.HandleAsync(Request("198.51.100.9", WriteFile("a.txt", 10)), caller, CancellationToken.None)))
+            .Message.ShouldBe(FileUploadFailure.UnknownTarget);
 
         caller.Opens.ShouldBe(0);
         _sent.ShouldBeEmpty();
@@ -63,9 +66,35 @@ public sealed class FileUploadHandlerTests : IDisposable
             .ShouldBeTrue();
 
         var sent = _sent.ShouldHaveSingleItem();
-        sent.Endpoint.ShouldBe(new IPEndPoint(IPAddress.Parse("192.0.2.10"), 15198));
-        sent.Header.Label.ShouldBe("file:report.txt");
+        sent.Route.EndPoint.ShouldBe(new IPEndPoint(IPAddress.Parse("192.0.2.10"), 15198));
+        sent.Header.FileName.ShouldBe("report.txt");
         sent.Bytes.ShouldBe(1234);
+    }
+
+    [Theory]
+    [InlineData(null, null, TestSecurityCode, MwbCompat.PowerToys)]
+    [InlineData("peer-code-0123456789abcdef", MwbCompat.PowerToysAuthenticated, "peer-code-0123456789abcdef", MwbCompat.PowerToysAuthenticated)]
+    public async Task ConfiguredPeer_IsSentTo_WithTheSettingsItIsDialledWith(
+        string? peerCode, MwbCompat? peerCompat, string code, MwbCompat compat)
+    {
+        var handler = CreateHandler(new OtakKvmOptions
+        {
+            LegacySecurityCode = TestSecurityCode,
+            LegacyCompat = MwbCompat.PowerToys,
+            OutboundLegacyPeers =
+            [
+                new LegacyOutboundPeer { Host = "192.0.2.99", SecurityCode = "wrong-code-0123456789abcdef" },
+                new LegacyOutboundPeer { Host = "192.0.2.10", SecurityCode = peerCode, Compat = peerCompat },
+            ],
+        });
+
+        (await handler.HandleAsync(Request("peer-a.example", WriteFile("a.txt", 1), 2000), new CountingContext(), CancellationToken.None))
+            .ShouldBeTrue();
+
+        var route = _sent.ShouldHaveSingleItem().Route;
+        route.EndPoint.Port.ShouldBe(2000);
+        route.Context.SecurityCode.ShouldBe(code);
+        route.Context.Compat.ShouldBe(compat);
     }
 
     [Fact]
@@ -75,7 +104,20 @@ public sealed class FileUploadHandlerTests : IDisposable
         var handler = CreateHandler(new OtakKvmOptions { LegacySecurityCode = TestSecurityCode }, [live]);
 
         (await handler.ResolveKnownTargetAsync("192.0.2.20", CancellationToken.None))
-            .ShouldBe(IPAddress.Parse("192.0.2.20"));
+            .Address.ShouldBe(IPAddress.Parse("192.0.2.20"));
+    }
+
+    [Fact]
+    public async Task NameWithSeveralAddresses_MeansTheConnectedOne()
+    {
+        var live = new DiagnosticStubPeer(new MachineId(0x01020304u)) { RemoteEndpoint = "192.0.2.41:15101" };
+        var other = new LegacyOutboundPeer { Host = "192.0.2.40" };
+        var its = new LegacyOutboundPeer { Host = "192.0.2.41" };
+        var handler = CreateHandler(
+            new OtakKvmOptions { LegacySecurityCode = TestSecurityCode, OutboundLegacyPeers = [other, its] }, [live]);
+
+        (await handler.ResolveKnownTargetAsync("two-addresses.example", CancellationToken.None))
+            .ShouldBe(new FileUploadHandler.KnownTarget(IPAddress.Parse("192.0.2.41"), its));
     }
 
     [Fact]
@@ -88,11 +130,11 @@ public sealed class FileUploadHandlerTests : IDisposable
         };
 
         (await CreateHandler(options).ResolveKnownTargetAsync("192.0.2.30", CancellationToken.None))
-            .ShouldBe(IPAddress.Parse("192.0.2.30"));
+            .Address.ShouldBe(IPAddress.Parse("192.0.2.30"));
     }
 
     [Fact]
-    public async Task FileTheCallerCannotRead_PropagatesTheRefusal()
+    public async Task FileTheCallerCannotRead_IsRefused_WithoutNamingIt()
     {
         var options = new OtakKvmOptions
         {
@@ -100,8 +142,10 @@ public sealed class FileUploadHandlerTests : IDisposable
             OutboundLegacyPeers = [new LegacyOutboundPeer { Host = "192.0.2.10" }],
         };
 
-        await Should.ThrowAsync<UnauthorizedAccessException>(() => CreateHandler(options).HandleAsync(
+        var refusal = await Should.ThrowAsync<FileUploadException>(() => CreateHandler(options).HandleAsync(
             Request("192.0.2.10", Path.Combine(_dir, "secret.bin")), new DenyingContext(), CancellationToken.None));
+        refusal.Message.ShouldBe(FileUploadFailure.Unreadable);
+        refusal.ToString().ShouldNotContain("secret");
         _sent.ShouldBeEmpty();
     }
 
@@ -115,8 +159,9 @@ public sealed class FileUploadHandlerTests : IDisposable
         }
 
         var caller = new CountingContext();
-        await Should.ThrowAsync<InvalidOperationException>(
-            () => FileUploadHandler.ReadAsCallerAsync(caller, path, CancellationToken.None));
+        (await Should.ThrowAsync<FileUploadException>(
+            () => FileUploadHandler.ReadAsCallerAsync(caller, path, CancellationToken.None)))
+            .Message.ShouldBe(FileUploadFailure.TooLarge);
         caller.BytesRead.ShouldBe(0);
     }
 
@@ -159,12 +204,13 @@ public sealed class FileUploadHandlerTests : IDisposable
             resolve: (host, _) => Task.FromResult(host switch
             {
                 "peer-a.example" => new[] { IPAddress.Parse("192.0.2.10") },
+                "two-addresses.example" => [IPAddress.Parse("192.0.2.40"), IPAddress.Parse("192.0.2.41")],
                 _ when IPAddress.TryParse(host, out var ip) => [ip],
                 _ => throw new System.Net.Sockets.SocketException(11001),
             }),
-            send: (endpoint, header, payload, _, _) =>
+            send: (route, header, payload, _) =>
             {
-                _sent.Add((endpoint, header, payload.Length));
+                _sent.Add((route, header, payload.Length));
                 return Task.CompletedTask;
             });
 

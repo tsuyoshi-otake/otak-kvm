@@ -44,7 +44,7 @@ dotnet run --project src/OtakKvm.Service
 ```
 
 Installer (per-machine MSI with the Service registered as LocalSystem;
-needs WiX v5 + Firewall/Util 5.0.2 extensions, output under
+needs WiX v5 + Firewall/NetFx/Util 5.0.2 extensions, output under
 `build/installer/output/`, bump `-Version` for each reinstall):
 
 ```bash
@@ -55,7 +55,10 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File build/installer/build-msi.ps1 -Ver
 (optional, both or neither). MSI properties: `AUTOSTART=0` (no Run entry
 for the tray; not remembered, so pass it again with every update) and
 `KEEPDATA=1` (uninstall keeps `%ProgramData%\otak-kvm`); details in
-`docs/DESIGN.md` §12.
+`docs/DESIGN.md` §12. Without the .NET 10 Desktop Runtime (x64) the
+MSI stops with a download link before it copies a file, and never stops an
+uninstall (#79); when the target framework moves, move `Version` and the
+message in `Product.wxs` too (`InstallerContractTests` fails otherwise).
 
 The service installs as a real Windows Service via
 `Microsoft.Extensions.Hosting.WindowsServices`; during development just run it
@@ -256,10 +259,13 @@ something already exists:
   through `ReceivedFileStore` (safe name, never overwrites) into the
   signed-in user's `Downloads\otak-kvm\`; the installed agent (SYSTEM)
   writes it as that user through `ReceivedFilesLocation.cs`
-  (`WTSQueryUserToken` + impersonation). MWB receives only on a handshake
-  of type 79 (`push: true`); `FileUploadHandler` still sends 69, so files
-  reach otak-kvm peers but not MWB; towards a PowerToys 0.103 peer the send
-  fails with an error before it connects. Text and files over the pull path,
+  (`WTSQueryUserToken` + impersonation). `FileUploadHandler` pushes files
+  (handshake 79, label `file:\name`, #78) to otak-kvm and MWB alike, over the
+  route of the live session (`LegacyPeer.ClipboardRoute`) or else the
+  configured one. A send succeeds only once the peer has read everything and
+  closed; a reset or 30 s of silence is `LegacyTransferNotReceivedException`,
+  and our listener resets when a transfer was not kept. Upload errors reach the
+  App as `FileUploadFailure` messages. Text and files over the pull path,
   sending our own announcement, and answering `ClipboardAsk` are not
   implemented.
 - MWB encryption schemes (#76): the four `MwbCompat` values (versions in
