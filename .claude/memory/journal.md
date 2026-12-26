@@ -942,3 +942,12 @@
 - Fix: `NdjsonRpcClient` tries once on the pool, then waits 50 ms without a thread, until the timeout. The timeouts and the exceptions are unchanged. This is the client half of the race fixed in `Start` for #81.
 - Verification: `Connect_ReachesTheServer_WhileManyOthersWaitForAMissingPipe` did not pass in 3 of 3 runs on the old code (1 failed, 2 were stopped after 50 s) and passed 3 of 3 with the fix, in 0.2 s. Six App classes on 2 cores: 1 of 4 runs failed before (another test, same kind), 0 of 6 after.
 - Learning: rules.md [ipc]. The first version of the new test passed on the old code: work queued from a pool thread is taken newest first, so the client under test overtook the waiting ones. It now queues from a thread of its own.
+
+## 2026-12-26 v0.1.15 release, built by GitHub Actions (#78, #79, #81, PRs #80, #82, #84, #85)
+- Request: 「リリースする」, then 「入れてよい」 for the install on this PC.
+- Pre-release checks: no secret or real account name in the tracked files; identities unchanged; repository public; LICENSE present.
+- Install before the tag (local build of 2b4c860, elevated `msiexec /qb`, 18:58:20-18:59:09, exit 0): DisplayVersion and both files 0.1.15+2b4c860; the .NET check gave 0; launcher and agent started 18:59:07; the tray replaced itself at 18:59:17. Machine id (Stored), profile, layout, Easy Mouse mode and the paired peer kept; both firewall rules present. The peer was back over QUIC 3 s after the start, and 3058 went Off, then On with it. One WRN, the old one: that peer's MWB port refuses connections.
+- Release run 51931689119 passed. https://github.com/tsuyoshi-otake/otak-kvm/releases/tag/v0.1.15: the asset downloaded without signing in matches its .sha256, holds 0.1.15+2b4c860 and the same 87 files as the local build, and has the .NET launch condition; notes equal to the section. The asset is the runner's build, so its hash differs from the installed one.
+- Closed by this install: "an elevated install of the real package" of #79 and "the installed agent is still the old build" of #81.
+- Not verified: a file sent to a real MWB or between two PCs, a PC without .NET 10, and CPU use of the installed agent without a peer.
+- Learning: Actions runs again now that the repository is public, so the tag alone makes the release. The settings under ProgramData cannot be read without elevation: compare the start lines of the service log before and after instead.
