@@ -1,13 +1,21 @@
 using System.Reflection;
+using System.Windows;
 using System.Windows.Controls;
+using OtakKvm.App.Updates;
 
 namespace OtakKvm.App.Views;
 
 public partial class AboutView : Page
 {
     public AboutView()
+        : this((Application.Current as App)?.Updater)
+    {
+    }
+
+    internal AboutView(AppUpdater? updater)
     {
         InitializeComponent();
+        UpdateSection.DataContext = updater;
         var assembly = typeof(AboutView).Assembly;
         VersionText.Text = "バージョン " + FormatVersion(
             assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion,

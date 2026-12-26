@@ -50,7 +50,12 @@ msiexec /i otak-kvm-X.Y.Z.msi
 
 - The tray app starts at every sign-in, icon only. `AUTOSTART=0` leaves
   that out; the MSI does not remember it, so pass it with every update.
-- To update, install the newer MSI over the old one. No reboot is needed.
+- To update, press the update button in the tray menu or on the
+  "バージョン情報" page. The tray looks for a new release on GitHub at
+  the start and about once an hour (this can be turned off on that page);
+  nothing is downloaded or installed before the button is pressed, and
+  Windows asks for administrator approval once. Installing the newer MSI
+  over the old one by hand works too. No reboot is needed.
 - Uninstalling removes `%ProgramData%\otak-kvm` (settings, pairing keys,
   logs). `msiexec /x otak-kvm-X.Y.Z.msi KEEPDATA=1` keeps it.
 

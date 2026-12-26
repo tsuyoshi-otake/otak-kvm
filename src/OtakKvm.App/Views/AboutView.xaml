@@ -6,6 +6,9 @@
     Title="バージョン情報"
     ScrollViewer.CanContentScroll="False"
     Foreground="{DynamicResource TextFillColorPrimaryBrush}">
+    <Page.Resources>
+        <BooleanToVisibilityConverter x:Key="BooleanToVisibilityConverter" />
+    </Page.Resources>
     <ScrollViewer Padding="24" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
         <StackPanel MaxWidth="720" HorizontalAlignment="Left">
             <ui:Card Padding="20">
@@ -22,6 +25,47 @@
                         Text="1 組のキーボードとマウスで複数の Windows PC を操作するためのソフトウェアです。Mouse without Borders の PC ともつながります。" />
                 </StackPanel>
             </ui:Card>
+
+            <StackPanel x:Name="UpdateSection">
+                <ui:TextBlock
+                    Margin="4,20,0,8"
+                    FontTypography="BodyStrong"
+                    Text="更新" />
+                <ui:CardControl Margin="0,0,0,6" Icon="{ui:SymbolIcon ArrowDownload24}">
+                    <ui:CardControl.Header>
+                        <ui:TextBlock
+                            AutomationProperties.LiveSetting="Polite"
+                            TextWrapping="Wrap"
+                            Text="{Binding StatusText}" />
+                    </ui:CardControl.Header>
+                    <StackPanel Orientation="Horizontal">
+                        <ui:Button
+                            Command="{Binding CheckCommand}"
+                            Content="今すぐ確認" />
+                        <ui:Button
+                            Margin="8,0,0,0"
+                            Appearance="Primary"
+                            Command="{Binding InstallCommand}"
+                            Content="{Binding InstallText}"
+                            Visibility="{Binding HasUpdate, Converter={StaticResource BooleanToVisibilityConverter}}" />
+                    </StackPanel>
+                </ui:CardControl>
+                <ui:CardControl Margin="0,0,0,6" Icon="{ui:SymbolIcon ArrowSync24}">
+                    <ui:CardControl.Header>
+                        <StackPanel>
+                            <ui:TextBlock FontTypography="BodyStrong" Text="新しいバージョンを自動で確認" />
+                            <ui:TextBlock
+                                Appearance="Secondary"
+                                FontSize="12"
+                                TextWrapping="Wrap"
+                                Text="起動時と約 1 時間ごとに GitHub を確認します。インストールは、更新ボタンを押すまで始まりません。" />
+                        </StackPanel>
+                    </ui:CardControl.Header>
+                    <ui:ToggleSwitch
+                        AutomationProperties.Name="新しいバージョンを自動で確認"
+                        IsChecked="{Binding CheckAutomatically}" />
+                </ui:CardControl>
+            </StackPanel>
 
             <ui:TextBlock
                 Margin="4,20,0,8"
