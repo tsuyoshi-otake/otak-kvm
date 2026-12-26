@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.IO;
 using System.Windows;
 using System.Windows.Controls;
@@ -5,6 +6,7 @@ using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 using H.NotifyIcon;
 using OtakKvm.App.ClipboardSharing;
+using OtakKvm.App.Updates;
 using OtakKvm.App.ViewModels;
 using OtakKvm.Core.Runtime;
 using OtakKvm.Ipc;
@@ -22,7 +24,9 @@ internal sealed class TrayHost : IDisposable
 {
     private readonly App _app;
     private readonly TaskbarIcon _icon;
+    private readonly AppUpdater _updater;
     private MenuItem _statusItem = null!;
+    private MenuItem _updateItem = null!;
     private readonly DispatcherTimer _poll;
     private IReadOnlyList<PeerSnapshot>? _lastPeers;
     private IReadOnlyList<TrayProblem>? _lastProblems;
@@ -38,9 +42,10 @@ internal sealed class TrayHost : IDisposable
     private readonly InstalledVersionWatch _versionWatch = InstalledVersionWatch.ForThisApp();
     private readonly RuntimeRemovalRelaunch _runtimeRelaunch;
 
-    public TrayHost(App app)
+    public TrayHost(App app, AppUpdater updater)
     {
         _app = app;
+        _updater = updater;
         _runtimeRelaunch = new RuntimeRemovalRelaunch(
             SharedFrameworkWatch.ForThisProcess(WindowsInstallerActivity.IsRunning).Check,
             () => app.Dispatcher.BeginInvoke(app.RelaunchOnInstalledRuntime));
@@ -56,11 +61,15 @@ internal sealed class TrayHost : IDisposable
 
         _icon.ForceCreate();
 
+        _updater.PropertyChanged += OnUpdaterChanged;
+        _updater.UpdateFound += OnUpdateFound;
+
         _poll = new DispatcherTimer(DispatcherPriority.Background)
         {
             Interval = TimeSpan.FromSeconds(5),
         };
         _poll.Tick += (_, _) => RelaunchIfUpdated();
+        _poll.Tick += (_, _) => _updater.OnPoll();
         _poll.Tick += async (_, _) => await PollServiceStateAsync();
         _poll.Start();
         _ = PollServiceStateAsync();   // kick once at startup
@@ -195,9 +204,25 @@ internal sealed class TrayHost : IDisposable
         });
     }
 
+    private void OnUpdateFound(object? sender, AvailableUpdate update) =>
+        ShowNotification(
+            NotificationCategory.Update,
+            "otak-kvm の更新",
+            $"v{update.Version} を利用できます。トレイのメニューか「バージョン情報」から更新できます。");
+
+    private void OnUpdaterChanged(object? sender, PropertyChangedEventArgs e) => ShowUpdateItem();
+
+    private void ShowUpdateItem()
+    {
+        _updateItem.Header = _updater.InstallText + " (_U)";
+        _updateItem.Visibility = _updater.HasUpdate ? Visibility.Visible : Visibility.Collapsed;
+    }
+
     private void RelaunchIfUpdated()
     {
-        if (_disposed)
+        // While our own update installs, wait for the installer to end: it
+        // still reads the file this process keeps locked (#86).
+        if (_disposed || _updater.IsInstalling)
         {
             return;
         }
@@ -345,6 +370,7 @@ internal sealed class TrayHost : IDisposable
         PairingSuccess,
         ClipboardReceived,
         ClipboardSent,
+        Update,
         Error,
     }
 
@@ -394,6 +420,12 @@ internal sealed class TrayHost : IDisposable
             IsEnabled = false,
         };
 
+        // Shown only while an update is available. The page shows how the
+        // download and the install go.
+        _updateItem = new MenuItem { Command = _updater.InstallCommand };
+        _updateItem.Click += (_, _) => _app.ShowMainWindow().NavigateTo(nameof(Views.AboutView));
+        ShowUpdateItem();
+
         var open = new MenuItem { Header = "otak-kvm を開く (_O)" };
         open.Click += (_, _) => _app.ShowMainWindow();
 
@@ -409,6 +441,7 @@ internal sealed class TrayHost : IDisposable
         var menu = new ContextMenu();
         menu.Items.Add(_statusItem);
         menu.Items.Add(new Separator());
+        menu.Items.Add(_updateItem);
         menu.Items.Add(open);
         menu.Items.Add(new Separator());
         menu.Items.Add(general);
@@ -464,6 +497,8 @@ internal sealed class TrayHost : IDisposable
 
         _disposed = true;
         _poll.Stop();
+        _updater.PropertyChanged -= OnUpdaterChanged;
+        _updater.UpdateFound -= OnUpdateFound;
         _pushCts?.Cancel();
         _pushCts?.Dispose();
         _clipboardListener?.Dispose();

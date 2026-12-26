@@ -3,6 +3,7 @@ using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Threading;
 using H.NotifyIcon;
+using OtakKvm.App.Updates;
 using OtakKvm.App.ViewModels;
 
 namespace OtakKvm.App;
@@ -19,6 +20,9 @@ public partial class App : Application
     private EventWaitHandle? _showSignal;
     private RegisteredWaitHandle? _showWait;
     private bool _endWithoutRuntimeShutdown;
+
+    /// <summary>Shared by the tray and the About page; set before either exists.</summary>
+    internal AppUpdater? Updater { get; private set; }
 
     protected override void OnStartup(StartupEventArgs e)
     {
@@ -73,7 +77,8 @@ public partial class App : Application
             Timeout.Infinite,
             executeOnlyOnce: false);
 
-        _tray = new TrayHost(this);
+        Updater = AppUpdater.ForThisApp();
+        _tray = new TrayHost(this, Updater);
 
         // An installer that closes the app through Restart Manager to
         // replace its files brings it back, tray only, once the update is
@@ -171,6 +176,7 @@ public partial class App : Application
     protected override void OnExit(ExitEventArgs e)
     {
         _tray?.Dispose();
+        Updater?.Dispose();
         _showWait?.Unregister(null);
         _showSignal?.Dispose();
         if (_instanceMutex is not null)

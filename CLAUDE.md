@@ -293,6 +293,12 @@ something already exists:
   relaunches (`OtakKvm.App/RuntimeRemovalRelaunch.cs`, the #50 path) and the
   installed Service stops with 1157 for SCM recovery
   (`OtakKvm.Service/SharedFrameworkMonitor.cs`, 9011)
+- Update button (#86): `OtakKvm.App/Updates/`. `AppUpdater` (one for the
+  tray and `AboutView`) checks from the 5 s tray poll when `UpdateSchedule`
+  says so and installs only on the button; `LatestRelease` decides which
+  release counts, `GitHubReleases` returns the checked MSI as an open handle
+  that must stay open until `MsiInstaller` ended. release.yml's tag and MSI
+  names are part of that contract. Never install unattended (no signature)
 - Tray after an MSI upgrade (#50): `OtakKvm.App/InstalledVersionWatch.cs`
   (each new Service connection in `TrayHost` arms one check; it waits for
   `Global\_MSIExecute`, then compares the informational version read from
