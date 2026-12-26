@@ -323,6 +323,30 @@ public sealed class MatrixStoreGhostTests : IDisposable
     }
 
     [Fact]
+    public void NoRoom_StillRecordsWhoIsConnected()
+    {
+        // A connected nameless machine holds the last slot. The peer that
+        // finds no room must not cost it its last-seen time, or it counts
+        // as a ghost too early.
+        File.WriteAllText(_path, JsonSerializer.Serialize(new
+        {
+            Width = 2,
+            Height = 1,
+            Slots = new[]
+            {
+                Slot(0, 0, Self, lastSeen: Now),
+                Slot(1, 0, new MachineId(0x21u), lastSeen: Now - TimeSpan.FromDays(6)),
+            },
+        }));
+        var store = NewStore();
+
+        store.EnsurePeer(Self, new MachineId(0x99u), "pc-z", id => id == new MachineId(0x21u))
+            .Kind.ShouldBe(PeerPlacementKind.NoRoom);
+
+        LastSeenInFile(new MachineId(0x21u)).ShouldBe(Now);
+    }
+
+    [Fact]
     public void Save_PlacingTheWaitingPeer_StopsItFromMoving()
     {
         var store = NewStore();

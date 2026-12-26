@@ -897,3 +897,22 @@
 - Verification: the contract test failed before the change. rubric-verifier: C1-C7 pass; C8 failed on a missing line in CLAUDE.md, since added (.claude/goal-loop/installer-runtime/rubric.md). 2,113 tests in 8 assemblies passed, build 0 warnings. Package from build-msi.ps1: value 0 on this PC; the same package asking for 99.0.0 stopped in LaunchConditions with the message and 1603, before anything was changed. A per-user prototype with the same check: install, upgrade refused without the runtime with the old version kept, upgrade, uninstall without the runtime.
 - Not verified: an elevated install of the real package, and a PC that really has no .NET 10.
 - Learning: rules.md [installer].
+
+## 2026-12-26 Matrix tests for eleven unnoticed behaviours, and a smaller rewrite as a patch (#83, 6a33ec2)
+- Request: `/slim-rewrite` without a target, then 「テストを追加」 for the gaps. Target chosen: `MatrixStore.cs` and `MatrixFile.cs`, because their tests need only files; the App and Ipc tests need a named pipe, which the sandbox refuses.
+- Symptom: with 65 deliberate breaks in the two files, their 92 tests noticed 54.
+- Root cause: no test for the 4x4 start and the default path, merging an old edit (smaller layout, a peer the edit already holds, reading order), renamed and blank names, names in an edit, and the last-seen write when there is no room.
+- Fix: 10 tests (6a33ec2), no production change. All 65 breaks are noticed now, with 102 tests.
+- Rewrite: accepted in the first round, 7,317 to 6,604 tokens (-9.7%), 1.30 USD. It is a patch only; nothing in `src/` changed.
+- Verification of the rewrite, outside the sandbox on a copy of 6a33ec2 with the patch: solution build with 0 warnings, 2,069 tests in 8 assemblies passed, no test process left. The original and the rewrite then ran the same random operations side by side: 56,843 on real files and 2,751,880 on in-memory files, with equal results, layouts, names, logs and file contents. Eight planted faults were all found by the in-memory run.
+- Not verified: the flush to disk and the locking (both read in the patch, unchanged in effect).
+- Trade-off: one owner of the layout and its revision, and one commit path, but `EnsurePeer` grows from 97 to 110 lines because the ghost removal and the same-name search moved into it.
+- Learning: rules.md [Verification] (compare a rewrite side by side) and [Tooling] (building this solution in the Codex sandbox).
+
+## 2026-12-26 The smaller MatrixStore and MatrixFile applied (#83, 4dd6400)
+- Request: 「適用する」, after the patch of the entry above.
+- Change: the two files as in the patch, plus three method names in docs/VERIFICATION.md that no longer exist (C_MAT_13, C_MAT_14, the `saveMatrix` size limit).
+- Verification in the checkout: Release build `--no-incremental` with 0 warnings; 2,069 tests in 8 assemblies, one of which failed in the first run: `ClipboardRelayTests.OverTheWire_TheLargestImage_...` timed out after 60 s at line 444. It failed again in 1 of 10 runs of the whole Service project and in 0 of 10 with the original code, so the cause was looked for instead of blaming the load.
+- Root cause (older than this change): `NdjsonRpcServerOptions.NotifyTimeout` is 2 s, so a starved PC drops the client during the 14 MB push, and the test then waits for an image that never comes. Its own 60 s patience does not cover that limit. Proof, one core per run with the CPU at 100%: original 2 of 8 failed at line 444, rewrite 2 of 8 at the same line, original with the limit at 60 s 0 of 8 (two of those took 26 s and 41 s).
+- Not changed here: PR #82 already gives the test's server `NotifyTimeout = patience`.
+- Learning: rules.md [Verification] (a failure seen on one version only).

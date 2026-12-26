@@ -47,9 +47,8 @@ public sealed class MatrixStore
 
     // Layouts by revision, oldest first; the last one is _current.
     private readonly Queue<MatrixRevision> _history = new();
-    private MachineMatrix _current;
+    private MatrixRevision _current;
     private ImmutableDictionary<MachineId, string> _names;
-    private long _revision;
 
     // When each machine in _current was last seen connected, to within
     // SeenResolution. Every machine in _current has an entry.
@@ -58,7 +57,7 @@ public sealed class MatrixStore
     // Peers put in a free slot because every slot of their name was held by
     // a live session (an MWB reconnect that overlaps the old session). Each
     // moves into such a slot once its session is gone (#11). In memory only.
-    private ImmutableHashSet<MachineId> _waiting = ImmutableHashSet<MachineId>.Empty;
+    private readonly HashSet<MachineId> _waiting = [];
 
     // The file is behind memory: the last write failed, or the file lacked
     // last-seen times for some machines.
@@ -80,7 +79,12 @@ public sealed class MatrixStore
         _time = time;
         _file = new MatrixFile(pathOverride ?? Path.Combine(root, "matrix.json"), logger, time, openTemp);
         var stored = _file.Load();
-        _current = stored?.Matrix ?? MachineMatrix.Empty(4, 4);
+
+        // A random start, so a revision the App got from an earlier process
+        // is never taken for one of this process's layouts.
+        _current = new MatrixRevision(
+            stored?.Matrix ?? MachineMatrix.Empty(4, 4), Random.Shared.NextInt64(1, long.MaxValue / 2));
+        _history.Enqueue(_current);
         _names = stored?.Names ?? ImmutableDictionary<MachineId, string>.Empty;
 
         // A machine from a file without LastSeen counts as seen now, so its
@@ -88,28 +92,20 @@ public sealed class MatrixStore
         // goes into the file with the next connect; otherwise every restart
         // would start the retention over.
         var storedSeen = stored?.LastSeen ?? ImmutableDictionary<MachineId, DateTimeOffset>.Empty;
-        _seen = SeenFor(_current, storedSeen, time.GetUtcNow());
+        _seen = SeenFor(_current.Matrix, storedSeen, time.GetUtcNow());
         _unsaved = !ReferenceEquals(_seen, storedSeen);
-
-        // A random start, so a revision the App got from an earlier process
-        // is never taken for one of this process's layouts.
-        _revision = Random.Shared.NextInt64(1, long.MaxValue / 2);
-        _history.Enqueue(new MatrixRevision(_current, _revision));
     }
 
     public string FilePath => _file.FilePath;
 
-    public MachineMatrix Current
-    {
-        get { lock (_gate) { return _current; } }
-    }
+    public MachineMatrix Current => Snapshot().Matrix;
 
     /// <summary>The current layout and its revision, read together.</summary>
     public MatrixRevision Snapshot()
     {
         lock (_gate)
         {
-            return new MatrixRevision(_current, _revision);
+            return _current;
         }
     }
 
@@ -118,7 +114,7 @@ public sealed class MatrixStore
     {
         lock (_gate)
         {
-            return _names.TryGetValue(id, out var name) ? name : null;
+            return _names.GetValueOrDefault(id);
         }
     }
 
@@ -154,27 +150,20 @@ public sealed class MatrixStore
         ArgumentNullException.ThrowIfNull(layout);
         lock (_gate)
         {
-            var stored = layout;
-            var kept = 0;
-            var dropped = 0;
-            if (baseRevision != _revision)
+            if (_history.FirstOrDefault(h => h.Revision == baseRevision) is not { } origin)
             {
-                var origin = _history.FirstOrDefault(h => h.Revision == baseRevision);
-                if (baseRevision == 0 || origin is null)
-                {
-                    return new MatrixSave(MatrixSaveOutcome.Stale, _revision, 0, 0);
-                }
-
-                stored = KeepPlacedSince(origin.Matrix, layout, _current, out kept, out dropped);
+                return new MatrixSave(MatrixSaveOutcome.Stale, _current.Revision, 0, 0);
             }
 
+            // Nothing was placed since when the base is the current revision.
+            var stored = KeepPlacedSince(origin.Matrix, layout, _current.Matrix, out var kept, out var dropped);
             var present = stored.Slots.Values.ToHashSet();
             var names = (editNames ?? []).Where(kvp => present.Contains(kvp.Key)).ToImmutableDictionary()
                 .SetItems(_names.Where(kvp => present.Contains(kvp.Key)));
             var seen = SeenFor(stored, _seen, _time.GetUtcNow());
             if (!_file.TryWrite(stored, names, seen))
             {
-                return new MatrixSave(MatrixSaveOutcome.WriteFailed, _revision, 0, 0);
+                return new MatrixSave(MatrixSaveOutcome.WriteFailed, _current.Revision, 0, 0);
             }
 
             _unsaved = false;
@@ -182,9 +171,9 @@ public sealed class MatrixStore
 
             // A machine the user placed stays where they put it; one only
             // merged in (placed after the editor opened) may still move.
-            _waiting = _waiting.Except(layout.Slots.Values);
+            _waiting.ExceptWith(layout.Slots.Values);
             var outcome = kept > 0 || dropped > 0 ? MatrixSaveOutcome.Merged : MatrixSaveOutcome.Saved;
-            return new MatrixSave(outcome, _revision, kept, dropped);
+            return new MatrixSave(outcome, _current.Revision, kept, dropped);
         }
     }
 
@@ -214,18 +203,17 @@ public sealed class MatrixStore
         dropped = 0;
         var result = saved;
         var originIds = origin.Slots.Values.ToHashSet();
-        var currentIds = current.Slots.Values.ToHashSet();
-        foreach (var ((x, y), id) in current.Slots.OrderBy(kvp => kvp.Key.Y).ThenBy(kvp => kvp.Key.X))
+        foreach (var ((x, y), id) in current.Slots.OrderBy(kvp => (kvp.Key.Y, kvp.Key.X)))
         {
-            if (originIds.Contains(id) || TryFindSlot(result, id, out _))
+            if (originIds.Contains(id) || result.Slots.ContainsValue(id))
             {
                 continue;
             }
 
             var previous = origin.At(x, y);
             if (previous != MachineId.None
-                && !currentIds.Contains(previous)
-                && TryFindSlot(result, previous, out var moved))
+                && !current.Slots.ContainsValue(previous)
+                && FindSlot(result, previous) is { } moved)
             {
                 result = result.WithSlot(moved.X, moved.Y, id);
             }
@@ -233,7 +221,7 @@ public sealed class MatrixStore
             {
                 result = result.WithSlot(x, y, id);
             }
-            else if (TryFindEmpty(result, out var empty))
+            else if (FindCell(result, occupant => occupant == MachineId.None) is { } empty)
             {
                 result = result.WithSlot(empty.X, empty.Y, id);
             }
@@ -287,186 +275,108 @@ public sealed class MatrixStore
         lock (_gate)
         {
             var now = _time.GetUtcNow();
-            var matrix = _current;
-            var names = _names;
+            var matrix = _current.Matrix;
+            var names = name is null || _names.GetValueOrDefault(peerId) == name
+                ? _names
+                : _names.SetItem(peerId, name);
             var seen = Touch(_seen, peerId, now);
-            if (selfId != MachineId.None && !matrix.Slots.Values.Contains(selfId))
+            if (selfId != MachineId.None && !matrix.Slots.ContainsValue(selfId))
             {
                 matrix = matrix.WithSlot(0, 0, selfId);
             }
 
-            matrix = RemoveGhosts(matrix, names, ref seen, selfId, peerId, isConnected, now);
-
-            if (TryFindSlot(matrix, peerId, out var existing))
+            // Ghosts are MWB ids from before names were stored, or machines
+            // whose id changed. Named machines stay: the user placed them, and
+            // the same name takes the slot back when it reconnects.
+            var removed = new List<MachineId>();
+            foreach (var ((x, y), id) in matrix.Slots.OrderBy(kvp => (kvp.Key.Y, kvp.Key.X)))
             {
-                if (name is not null && (!names.TryGetValue(peerId, out var known) || known != name))
+                if (id == MachineId.None || id == selfId || id == peerId)
                 {
-                    names = names.SetItem(peerId, name);
+                    continue;
                 }
 
-                if (name is not null
-                    && _waiting.Contains(peerId)
-                    && FindSameName(matrix, names, name, selfId, peerId, isConnected, out _) is { } freed)
+                if (isConnected(id))
                 {
-                    Commit(
-                        matrix.WithoutSlot(existing.X, existing.Y).WithSlot(freed.X, freed.Y, peerId),
-                        names.Remove(freed.Id),
-                        seen,
-                        now);
-                    _waiting = _waiting.Remove(peerId);
-                    return new PeerPlacement(PeerPlacementKind.MovedToSameName, freed.X, freed.Y, freed.Id);
+                    seen = Touch(seen, id, now);
                 }
-
-                CommitIfChanged(matrix, names, seen, now);
-                return new PeerPlacement(PeerPlacementKind.AlreadyPresent, existing.X, existing.Y);
-            }
-
-            var nameHeldByLive = false;
-            if (name is not null)
-            {
-                if (FindSameName(matrix, names, name, selfId, peerId, isConnected, out nameHeldByLive) is { } free)
+                else if (!names.ContainsKey(id) && now - seen[id] >= GhostRetention)
                 {
-                    Commit(
-                        matrix.WithSlot(free.X, free.Y, peerId),
-                        names.Remove(free.Id).SetItem(peerId, name),
-                        seen,
-                        now);
-                    return new PeerPlacement(PeerPlacementKind.ReplacedSameName, free.X, free.Y, free.Id);
+                    matrix = matrix.WithoutSlot(x, y);
+                    removed.Add(id);
                 }
             }
 
-            for (var y = 0; y < matrix.Height; y++)
+            if (removed.Count > 0)
             {
-                for (var x = 0; x < matrix.Width; x++)
-                {
-                    var occupant = matrix.At(x, y);
-                    var empty = occupant == MachineId.None;
-                    var ghost = !empty
-                        && occupant != selfId
-                        && !names.ContainsKey(occupant)
-                        && !isConnected(occupant);
-                    if (!empty && !ghost)
-                    {
-                        continue;
-                    }
-
-                    if (name is not null)
-                    {
-                        names = names.SetItem(peerId, name);
-                    }
-
-                    Commit(matrix.WithSlot(x, y, peerId), names, seen, now);
-                    if (nameHeldByLive)
-                    {
-                        _waiting = _waiting.Add(peerId);
-                    }
-
-                    return empty
-                        ? new PeerPlacement(PeerPlacementKind.PlacedEmpty, x, y)
-                        : new PeerPlacement(PeerPlacementKind.ReplacedStale, x, y, occupant);
-                }
+                _logger.LogInformation(
+                    KvmLogEvents.MatrixGhostsRemoved,
+                    "Matrix: removed {Count} nameless machine(s) not connected for {RetentionDays} days or more: {Ids}",
+                    removed.Count,
+                    (int)GhostRetention.TotalDays,
+                    string.Join(", ", removed));
             }
 
-            CommitIfChanged(matrix, names, seen, now);
-            return new PeerPlacement(PeerPlacementKind.NoRoom);
+            var existing = FindSlot(matrix, peerId);
+            var takesSameName = name is not null && (existing is null || _waiting.Contains(peerId));
+            var sameName = matrix.Slots
+                .Where(kvp => takesSameName
+                    && kvp.Value != selfId
+                    && kvp.Value != peerId
+                    && string.Equals(names.GetValueOrDefault(kvp.Value), name, StringComparison.OrdinalIgnoreCase))
+                .OrderBy(kvp => (kvp.Key.Y, kvp.Key.X))
+                .ToList();
+            foreach (var ((x, y), id) in sameName)
+            {
+                if (isConnected(id))
+                {
+                    continue;
+                }
+
+                if (existing is { } interim)
+                {
+                    matrix = matrix.WithoutSlot(interim.X, interim.Y);
+                    _waiting.Remove(peerId);
+                }
+
+                Commit(matrix.WithSlot(x, y, peerId), names.Remove(id), seen, now);
+                return new PeerPlacement(
+                    existing is null ? PeerPlacementKind.ReplacedSameName : PeerPlacementKind.MovedToSameName, x, y, id);
+            }
+
+            if (existing is { } slot)
+            {
+                Commit(matrix, names, seen, now);
+                return new PeerPlacement(PeerPlacementKind.AlreadyPresent, slot.X, slot.Y);
+            }
+
+            var free = FindCell(matrix, occupant => occupant == MachineId.None
+                || (occupant != selfId && !names.ContainsKey(occupant) && !isConnected(occupant)));
+            if (free is not { } cell)
+            {
+                // The name is stored only for a peer that has a slot.
+                Commit(matrix, _names, seen, now);
+                return new PeerPlacement(PeerPlacementKind.NoRoom);
+            }
+
+            Commit(matrix.WithSlot(cell.X, cell.Y, peerId), names, seen, now);
+            if (sameName.Count > 0)
+            {
+                _waiting.Add(peerId);
+            }
+
+            return new PeerPlacement(
+                cell.Occupant == MachineId.None ? PeerPlacementKind.PlacedEmpty : PeerPlacementKind.ReplacedStale,
+                cell.X,
+                cell.Y,
+                cell.Occupant);
         }
     }
 
-    /// <summary>
-    /// The first slot in reading order, other than self's and
-    /// <paramref name="peerId"/>'s, remembered under <paramref name="name"/>
-    /// whose machine is not connected; <see langword="null"/> when there is
-    /// none. <paramref name="heldByLive"/> says whether such slots exist but
-    /// all belong to live sessions.
-    /// </summary>
-    private static (int X, int Y, MachineId Id)? FindSameName(
-        MachineMatrix matrix,
-        ImmutableDictionary<MachineId, string> names,
-        string name,
-        MachineId selfId,
-        MachineId peerId,
-        Func<MachineId, bool> isConnected,
-        out bool heldByLive)
-    {
-        heldByLive = false;
-        foreach (var ((x, y), id) in matrix.Slots.OrderBy(kvp => kvp.Key.Y).ThenBy(kvp => kvp.Key.X))
-        {
-            if (id == selfId
-                || id == peerId
-                || !names.TryGetValue(id, out var slotName)
-                || !string.Equals(slotName, name, StringComparison.OrdinalIgnoreCase))
-            {
-                continue;
-            }
-
-            if (!isConnected(id))
-            {
-                heldByLive = false;
-                return (x, y, id);
-            }
-
-            heldByLive = true;
-        }
-
-        return null;
-    }
-
-    /// <summary>
-    /// Marks the connected machines in <paramref name="matrix"/> as seen now
-    /// and takes out nameless ones that are not connected and were last seen
-    /// <see cref="GhostRetention"/> ago or more (an MWB id from before names
-    /// were stored, or a machine whose id changed). Self and
-    /// <paramref name="peerId"/> stay. Named machines stay: the user placed
-    /// them, and the same name takes the slot back when it reconnects.
-    /// </summary>
-    private MachineMatrix RemoveGhosts(
-        MachineMatrix matrix,
-        ImmutableDictionary<MachineId, string> names,
-        ref ImmutableDictionary<MachineId, DateTimeOffset> seen,
-        MachineId selfId,
-        MachineId peerId,
-        Func<MachineId, bool> isConnected,
-        DateTimeOffset now)
-    {
-        List<MachineId>? removed = null;
-        foreach (var ((x, y), id) in matrix.Slots.OrderBy(kvp => kvp.Key.Y).ThenBy(kvp => kvp.Key.X))
-        {
-            if (id == MachineId.None || id == selfId || id == peerId)
-            {
-                continue;
-            }
-
-            if (isConnected(id))
-            {
-                seen = Touch(seen, id, now);
-                continue;
-            }
-
-            if (names.ContainsKey(id) || !seen.TryGetValue(id, out var last) || now - last < GhostRetention)
-            {
-                continue;
-            }
-
-            matrix = matrix.WithoutSlot(x, y);
-            (removed ??= []).Add(id);
-        }
-
-        if (removed is not null)
-        {
-            _logger.LogInformation(
-                KvmLogEvents.MatrixGhostsRemoved,
-                "Matrix: removed {Count} nameless machine(s) not connected for {RetentionDays} days or more: {Ids}",
-                removed.Count,
-                (int)GhostRetention.TotalDays,
-                string.Join(", ", removed));
-        }
-
-        return matrix;
-    }
-
+    // A machine without an entry gets one from SeenFor, once it has a slot.
     private static ImmutableDictionary<MachineId, DateTimeOffset> Touch(
         ImmutableDictionary<MachineId, DateTimeOffset> seen, MachineId id, DateTimeOffset now) =>
-        seen.TryGetValue(id, out var last) && now - last < SeenResolution ? seen : seen.SetItem(id, now);
+        seen.TryGetValue(id, out var last) && now - last >= SeenResolution ? seen.SetItem(id, now) : seen;
 
     // Entries for exactly the machines in the matrix: dropped ones lose
     // theirs, new ones count as seen now. The same instance when nothing
@@ -475,85 +385,36 @@ public sealed class MatrixStore
         MachineMatrix matrix, ImmutableDictionary<MachineId, DateTimeOffset> seen, DateTimeOffset now)
     {
         var present = matrix.Slots.Values.Where(id => id != MachineId.None).ToHashSet();
-        var result = seen;
-        foreach (var id in seen.Keys)
-        {
-            if (!present.Contains(id))
-            {
-                result = result.Remove(id);
-            }
-        }
-
-        foreach (var id in present)
-        {
-            if (!result.ContainsKey(id))
-            {
-                result = result.Add(id, now);
-            }
-        }
-
-        return result;
+        return seen
+            .RemoveRange(seen.Keys.Where(id => !present.Contains(id)))
+            .AddRange(present.Where(id => !seen.ContainsKey(id)).Select(id => KeyValuePair.Create(id, now)));
     }
 
-    private static bool SameEntries(
-        ImmutableDictionary<MachineId, DateTimeOffset> a, ImmutableDictionary<MachineId, DateTimeOffset> b) =>
-        a.Count == b.Count && a.All(kvp => b.TryGetValue(kvp.Key, out var other) && other == kvp.Value);
+    private static (int X, int Y)? FindSlot(MachineMatrix matrix, MachineId id) =>
+        matrix.Slots.Where(kvp => kvp.Value == id).Select(kvp => ((int X, int Y)?)kvp.Key).FirstOrDefault();
 
-    private static bool TryFindSlot(MachineMatrix matrix, MachineId id, out (int X, int Y) slot)
-    {
-        foreach (var (key, value) in matrix.Slots)
-        {
-            if (value == id)
-            {
-                slot = key;
-                return true;
-            }
-        }
-
-        slot = default;
-        return false;
-    }
-
-    private static bool TryFindEmpty(MachineMatrix matrix, out (int X, int Y) slot)
+    /// <summary>The first cell in reading order whose occupant (None when empty) is accepted.</summary>
+    private static (int X, int Y, MachineId Occupant)? FindCell(MachineMatrix matrix, Func<MachineId, bool> accepts)
     {
         for (var y = 0; y < matrix.Height; y++)
         {
             for (var x = 0; x < matrix.Width; x++)
             {
-                if (matrix.At(x, y) == MachineId.None)
+                var occupant = matrix.At(x, y);
+                if (accepts(occupant))
                 {
-                    slot = (x, y);
-                    return true;
+                    return (x, y, occupant);
                 }
             }
         }
 
-        slot = default;
-        return false;
-    }
-
-    // An unchanged placement still writes when the last write failed, so the
-    // file catches up on the next connect.
-    private void CommitIfChanged(
-        MachineMatrix matrix,
-        ImmutableDictionary<MachineId, string> names,
-        ImmutableDictionary<MachineId, DateTimeOffset> seen,
-        DateTimeOffset now)
-    {
-        seen = SeenFor(matrix, seen, now);
-        if (!ReferenceEquals(matrix, _current) || !ReferenceEquals(names, _names) || !SameEntries(seen, _seen))
-        {
-            Commit(matrix, names, seen, now);
-        }
-        else if (_unsaved)
-        {
-            _unsaved = !_file.TryWrite(_current, _names, _seen);
-        }
+        return null;
     }
 
     // Caller holds _gate. Memory first: the session must route by its slot
     // even when the file cannot be written (#7). The write failure is
-    // logged by MatrixFile and retried with the next placement.
+    // logged by MatrixFile and retried with the next placement, even an
+    // unchanged one, so the file catches up on the next connect.
     private void Commit(
         MachineMatrix matrix,
         ImmutableDictionary<MachineId, string> names,
@@ -561,7 +422,17 @@ public sealed class MatrixStore
         DateTimeOffset now)
     {
         seen = SeenFor(matrix, seen, now);
-        Apply(matrix, names, seen);
+        if (!ReferenceEquals(matrix, _current.Matrix)
+            || !ReferenceEquals(names, _names)
+            || !ReferenceEquals(seen, _seen))
+        {
+            Apply(matrix, names, seen);
+        }
+        else if (!_unsaved)
+        {
+            return;
+        }
+
         _unsaved = !_file.TryWrite(matrix, names, seen);
     }
 
@@ -570,12 +441,11 @@ public sealed class MatrixStore
         ImmutableDictionary<MachineId, string> names,
         ImmutableDictionary<MachineId, DateTimeOffset> seen)
     {
-        _current = matrix;
+        _current = new MatrixRevision(matrix, _current.Revision + 1);
         _names = names;
         _seen = seen;
-        _waiting = _waiting.Intersect(matrix.Slots.Values);
-        _revision++;
-        _history.Enqueue(new MatrixRevision(matrix, _revision));
+        _waiting.IntersectWith(matrix.Slots.Values);
+        _history.Enqueue(_current);
         while (_history.Count > HistoryDepth)
         {
             _history.Dequeue();

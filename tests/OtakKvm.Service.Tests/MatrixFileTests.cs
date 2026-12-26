@@ -83,6 +83,17 @@ public sealed class MatrixFileTests : IDisposable
     }
 
     [Fact]
+    public void BlankNameInTheFile_LoadsAsNoName()
+    {
+        File.WriteAllText(_path, """{"Width":2,"Height":1,"Slots":[{"X":0,"Y":0,"MachineId":1,"Name":"  "}]}""");
+
+        var stored = NewFile().Load().ShouldNotBeNull();
+
+        stored.Matrix.At(0, 0).ShouldBe(PeerB);
+        stored.Names.ShouldBeEmpty();
+    }
+
+    [Fact]
     public void Write_FailingHalfway_KeepsThePreviousFile_RemovesTheTemp_AndLogsWrite()
     {
         NewFile().TryWrite(TwoMachines(), ImmutableDictionary<MachineId, string>.Empty).ShouldBeTrue();
