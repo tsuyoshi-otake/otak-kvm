@@ -53,8 +53,6 @@ internal sealed class MatrixFile
 
     public string FilePath { get; }
 
-    private string TempPath => FilePath + ".tmp";
-
     /// <summary>
     /// The stored layout and names; <see langword="null"/> when there is no
     /// file, or when it could not be read (then it was backed up and 4002
@@ -69,29 +67,20 @@ internal sealed class MatrixFile
 
         try
         {
-            MatrixDto? dto;
-            using (var stream = File.OpenRead(FilePath))
-            {
-                dto = JsonSerializer.Deserialize<MatrixDto>(stream, SerializerOptions);
-            }
-
-            if (dto is null)
-            {
-                throw new JsonException("The file holds no layout.");
-            }
-
+            using var stream = File.OpenRead(FilePath);
+            var dto = JsonSerializer.Deserialize<MatrixDto>(stream, SerializerOptions)
+                ?? throw new JsonException("The file holds no layout.");
             var slots = ImmutableDictionary.CreateBuilder<(int, int), MachineId>();
             var names = ImmutableDictionary.CreateBuilder<MachineId, string>();
             var seen = ImmutableDictionary.CreateBuilder<MachineId, DateTimeOffset>();
             foreach (var s in dto.Slots ?? [])
             {
-                if (slots.ContainsKey((s.X, s.Y)))
+                var id = new MachineId(s.MachineId);
+                if (!slots.TryAdd((s.X, s.Y), id))
                 {
                     throw new JsonException($"Slot ({s.X},{s.Y}) is listed more than once.");
                 }
 
-                var id = new MachineId(s.MachineId);
-                slots[(s.X, s.Y)] = id;
                 if (!string.IsNullOrWhiteSpace(s.Name))
                 {
                     names[id] = s.Name;
@@ -109,7 +98,22 @@ internal sealed class MatrixFile
         }
         catch (Exception ex)
         {
-            var backup = TryBackup();
+            string? backup = $"{FilePath}.{_time.GetUtcNow():yyyyMMdd-HHmmss}.bak";
+            try
+            {
+                File.Copy(FilePath, backup, overwrite: true);
+            }
+            catch (Exception backupEx)
+            {
+                _logger.LogWarning(
+                    KvmLogEvents.MatrixFailed,
+                    backupEx,
+                    "Matrix file {Path}: {Operation} failed; the next save replaces the unreadable file",
+                    FilePath,
+                    "Backup");
+                backup = null;
+            }
+
             _logger.LogWarning(
                 KvmLogEvents.MatrixFailed,
                 ex,
@@ -134,34 +138,29 @@ internal sealed class MatrixFile
     {
         ArgumentNullException.ThrowIfNull(matrix);
         ArgumentNullException.ThrowIfNull(names);
+        var tempPath = FilePath + ".tmp";
         try
         {
             var dto = new MatrixDto(
                 matrix.Width,
                 matrix.Height,
                 [.. matrix.Slots
-                    .OrderBy(kvp => kvp.Key.Y).ThenBy(kvp => kvp.Key.X)
+                    .OrderBy(kvp => (kvp.Key.Y, kvp.Key.X))
                     .Select(kvp => new SlotDto(
                         kvp.Key.X,
                         kvp.Key.Y,
                         kvp.Value.Value,
-                        names.TryGetValue(kvp.Value, out var name) ? name : null,
+                        names.GetValueOrDefault(kvp.Value),
                         lastSeen is not null && lastSeen.TryGetValue(kvp.Value, out var seen) ? seen : null))]);
             var bytes = JsonSerializer.SerializeToUtf8Bytes(dto, SerializerOptions);
-            using (var stream = _openTemp(TempPath))
+            using (var stream = _openTemp(tempPath))
             {
                 stream.Write(bytes);
-                if (stream is FileStream file)
-                {
-                    file.Flush(flushToDisk: true);
-                }
-                else
-                {
-                    stream.Flush();
-                }
+                stream.Flush();
+                (stream as FileStream)?.Flush(flushToDisk: true);
             }
 
-            File.Move(TempPath, FilePath, overwrite: true);
+            File.Move(tempPath, FilePath, overwrite: true);
             return true;
         }
         catch (Exception ex)
@@ -172,40 +171,16 @@ internal sealed class MatrixFile
                 "Matrix file {Path}: {Operation} failed; the previous file is unchanged",
                 FilePath,
                 "Write");
-            TryDeleteTemp();
+            try
+            {
+                File.Delete(tempPath);
+            }
+            catch (Exception)
+            {
+                // The next write truncates it anyway.
+            }
+
             return false;
-        }
-    }
-
-    private string? TryBackup()
-    {
-        var backup = $"{FilePath}.{_time.GetUtcNow():yyyyMMdd-HHmmss}.bak";
-        try
-        {
-            File.Copy(FilePath, backup, overwrite: true);
-            return backup;
-        }
-        catch (Exception ex)
-        {
-            _logger.LogWarning(
-                KvmLogEvents.MatrixFailed,
-                ex,
-                "Matrix file {Path}: {Operation} failed; the next save replaces the unreadable file",
-                FilePath,
-                "Backup");
-            return null;
-        }
-    }
-
-    private void TryDeleteTemp()
-    {
-        try
-        {
-            File.Delete(TempPath);
-        }
-        catch (Exception)
-        {
-            // The next write truncates it anyway.
         }
     }
 
