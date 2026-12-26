@@ -424,13 +424,15 @@ public sealed class ClipboardRelayTests
     {
         var h = new Harness();
         var pipe = $"otak-kvm-test-{Guid.NewGuid():N}";
-        await using var server = new NdjsonRpcServer(pipe);
+        // About size, not speed: a second here, but over ten on two starved cores.
+        // The push needs that time too, or the server drops the client as stalled
+        // and the image never comes.
+        var patience = TimeSpan.FromSeconds(60);
+        await using var server = new NdjsonRpcServer(pipe, options: new NdjsonRpcServerOptions { NotifyTimeout = patience });
         var relay = h.Create(notify: (method, payload) => server.NotifyAsync(method, payload));
         server.RegisterMethod<bool>(OtakKvmIpcConstants.PublishClipboardImageMethod, relay.HandlePublishImageRequestAsync);
         server.RegisterMethod<string>("ping", (_, _) => Task.FromResult("pong"));
         server.Start();
-        // About size, not speed: a second here, but over ten on two starved cores.
-        var patience = TimeSpan.FromSeconds(60);
         await using var client = await OtakKvmServiceClient.ConnectAsync(patience, pipeName: pipe, callTimeout: patience);
         var received = new TaskCompletionSource<byte[]>(TaskCreationOptions.RunContinuationsAsynchronously);
         client.ClipboardImageReceived += (_, e) => received.TrySetResult(e.Png);

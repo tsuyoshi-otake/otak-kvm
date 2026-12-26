@@ -81,6 +81,13 @@ public sealed class CapturedInputGate : IDisposable
     public bool HoldsButton(MachineId machine) => _held.HoldsButton(machine);
 
     /// <summary>
+    /// Forget the mouse buttons recorded as held, releasing nothing: the mouse
+    /// hook is being removed, so their releases will not be seen, and the
+    /// buttons may still be down (<see cref="HeldInputTracker.ForgetButtons"/>).
+    /// </summary>
+    public void ForgetButtons() => _held.ForgetButtons();
+
+    /// <summary>
     /// Release every key and button still recorded as held, on whichever
     /// machine saw the press, and forget them. Call when the hook can no
     /// longer see their releases: after an input-desktop or session change

@@ -169,6 +169,67 @@ public sealed class HookWatchdogTests
     }
 
     [Fact]
+    public async Task WithTheMouseHookOff_MissedInputIsNoOutage_AndTheKeyboardHookIsRefreshedEveryFiveMinutes()
+    {
+        // #81: mouse input that nobody should have seen still moves Windows' last input.
+        using var rig = new Rig();
+        rig.MouseCaptureOn = false;
+        rig.ReinstallKeepsTheSilence = true;
+        rig.InputAfterLastCallback(60_000);
+
+        await rig.CheckAsync();
+        rig.Clock.Advance(HookWatchdog.MaxBackoff - TimeSpan.FromMilliseconds(1));
+        await rig.CheckAsync();
+        rig.Reinstalls.ShouldBe(0);
+
+        rig.Clock.Advance(TimeSpan.FromMilliseconds(1));
+        await rig.CheckAsync();
+        await rig.CheckAsync();
+        rig.Reinstalls.ShouldBe(1);
+
+        rig.Clock.Advance(HookWatchdog.MaxBackoff);
+        rig.HookCallback();             // a key: the keyboard hook works
+        rig.InputAfterLastCallback(0);
+        await rig.CheckAsync();
+        rig.Reinstalls.ShouldBe(1);
+        rig.Log.Entries.ShouldBeEmpty();
+    }
+
+    [Fact]
+    public async Task WithTheMouseHookOnAgain_SilenceIsAnOutageAtOnce()
+    {
+        using var rig = new Rig();
+        rig.MouseCaptureOn = false;
+        rig.InputAfterLastCallback(60_000);
+        await rig.CheckAsync();
+        rig.Reinstalls.ShouldBe(0);
+
+        rig.MouseCaptureOn = true;
+        rig.InputAfterLastCallback(5000);
+        await rig.CheckAsync();
+
+        rig.Reinstalls.ShouldBe(1);
+        rig.Log.WithId(KvmLogEvents.InputHookSilent.Id).ShouldHaveSingleItem();
+    }
+
+    [Fact]
+    public async Task WithTheMouseHookOff_AFailedRefreshIsLogged_WithoutAnOutage()
+    {
+        using var rig = new Rig();
+        rig.MouseCaptureOn = false;
+        rig.InputAfterLastCallback(60_000);
+        rig.OnReinstall = () => Task.FromException(new Win32Exception(5));
+        await rig.CheckAsync();
+        rig.Clock.Advance(HookWatchdog.MaxBackoff);
+        await rig.CheckAsync();
+
+        var entry = rig.Log.Entries.ShouldHaveSingleItem();
+        entry.Level.ShouldBe(LogLevel.Warning);
+        entry.Prop<string>("Outcome").ShouldBe("Failed");
+        rig.Log.WithId(KvmLogEvents.InputHookSilent.Id).ShouldBeEmpty();
+    }
+
+    [Fact]
     public async Task AFailedReinstall_IsLoggedWithItsException()
     {
         using var rig = new Rig();
@@ -369,7 +430,8 @@ public sealed class HookWatchdogTests
                 },
                 Log,
                 Clock,
-                reinstallTimeout);
+                reinstallTimeout,
+                () => MouseCaptureOn);
         }
 
         public HookHealth Health { get; } = new();
@@ -381,6 +443,8 @@ public sealed class HookWatchdogTests
         public uint? LastInput { get; set; }
 
         public bool OurDesktop { get; set; } = true;
+
+        public bool MouseCaptureOn { get; set; } = true;
 
         public int DesktopChecks { get; private set; }
 

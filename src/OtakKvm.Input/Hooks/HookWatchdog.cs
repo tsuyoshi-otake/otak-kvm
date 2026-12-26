@@ -23,6 +23,11 @@ namespace OtakKvm.Input.Hooks;
 /// runs on the hook thread; if the thread does not run it within the
 /// reinstall timeout, it is stuck and no further reinstall is queued until
 /// that one has run.</para>
+/// <para>While the mouse hook is off because no peer is connected (#81),
+/// Windows' last input is mostly mouse input that nobody should have seen, so
+/// a gap proves nothing: it is no outage and logs no 3052. A lost keyboard
+/// hook cannot be told apart then, so the hooks are quietly reinstalled at most
+/// every <see cref="MaxBackoff"/> while the gap lasts.</para>
 /// <para><see cref="CheckAsync"/> runs on one thread at a time (the timer
 /// loop, or a test).</para>
 /// </remarks>
@@ -46,6 +51,7 @@ internal sealed class HookWatchdog : IDisposable
     private readonly Func<Task> _reinstall;
     private readonly Func<uint?> _lastSystemInputTick;
     private readonly Func<bool> _inputDesktopIsOurs;
+    private readonly Func<bool> _mouseCaptureOn;
     private readonly ILogger _logger;
     private readonly TimeProvider _time;
     private readonly TimeSpan _reinstallTimeout;
@@ -57,6 +63,7 @@ internal sealed class HookWatchdog : IDisposable
     private int _reinstalls;            // in the open outage; 0 = none open
     private long _lastReinstallAt;      // TimeProvider timestamp
     private long _eventsAtReinstall;
+    private long? _lastQuietReinstallAt; // TimeProvider timestamp, or when the mouse hook went off; null while it is on
     private Task? _loop;
     private bool _disposed;
 
@@ -67,12 +74,14 @@ internal sealed class HookWatchdog : IDisposable
         Func<bool> inputDesktopIsOurs,
         ILogger logger,
         TimeProvider? time = null,
-        TimeSpan? reinstallTimeout = null)
+        TimeSpan? reinstallTimeout = null,
+        Func<bool>? mouseCaptureOn = null)
     {
         _health = health ?? throw new ArgumentNullException(nameof(health));
         _reinstall = reinstall ?? throw new ArgumentNullException(nameof(reinstall));
         _lastSystemInputTick = lastSystemInputTick ?? throw new ArgumentNullException(nameof(lastSystemInputTick));
         _inputDesktopIsOurs = inputDesktopIsOurs ?? throw new ArgumentNullException(nameof(inputDesktopIsOurs));
+        _mouseCaptureOn = mouseCaptureOn ?? (static () => true);
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
         _time = time ?? TimeProvider.System;
         _reinstallTimeout = reinstallTimeout ?? DefaultReinstallTimeout;
@@ -135,6 +144,18 @@ internal sealed class HookWatchdog : IDisposable
             _reinstalls = 0;
         }
 
+        // Read before the ticks: when the mouse hook comes on in between, its
+        // install has already moved LastSeenTick past the older input.
+        var mouseCaptureOn = _mouseCaptureOn();
+        if (mouseCaptureOn)
+        {
+            _lastQuietReinstallAt = null;
+        }
+        else
+        {
+            _lastQuietReinstallAt ??= _time.GetTimestamp();
+        }
+
         if (_lastSystemInputTick() is not { } lastInput)
         {
             return;
@@ -158,6 +179,17 @@ internal sealed class HookWatchdog : IDisposable
             return;
         }
 
+        if (_lastQuietReinstallAt is { } lastQuiet)
+        {
+            if (_time.GetElapsedTime(lastQuiet) >= MaxBackoff)
+            {
+                _lastQuietReinstallAt = _time.GetTimestamp();
+                await ReinstallQuietlyAsync(ct).ConfigureAwait(false);
+            }
+
+            return;
+        }
+
         if (_reinstalls > 0 && _time.GetElapsedTime(_lastReinstallAt) < Backoff(_reinstalls))
         {
             return;
@@ -175,6 +207,17 @@ internal sealed class HookWatchdog : IDisposable
             silentMs,
             outcome,
             _reinstalls);
+    }
+
+    // With the mouse hook off. Only a failure is worth a line.
+    private async Task ReinstallQuietlyAsync(CancellationToken ct)
+    {
+        var (outcome, error) = await ReinstallAsync(ct).ConfigureAwait(false);
+        if (outcome != "Reinstalled")
+        {
+            _logger.LogWarning(
+                error, "Refreshing the keyboard hook while the mouse hook is off: {Outcome}", outcome);
+        }
     }
 
     private async Task<(string Outcome, Exception? Error)> ReinstallAsync(CancellationToken ct)

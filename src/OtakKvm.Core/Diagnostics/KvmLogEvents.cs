@@ -235,6 +235,9 @@ public static class KvmLogEvents
     /// <summary>Warning. A request to hide or show the local cursor could not be applied, so the cursor stays as it was until the next request; the agent stopping always shows it (#21). Request (Hide | Show), Step (CursorPosition | SetWindowPos | WindowThread), Win32Error (0 for WindowThread); Exception for WindowThread.</summary>
     public static readonly EventId CursorHideFailed = new(3057, nameof(CursorHideFailed));
 
+    /// <summary>Information. The mouse hook was removed because no peer is connected and this PC has the input (State=Off), or installed again (State=On); the keyboard hook stays (#81). Also logged at start when it is Off. State (On | Off).</summary>
+    public static readonly EventId MouseCaptureChanged = new(3058, nameof(MouseCaptureChanged));
+
     /// <summary>Information. Logged once at start: the Easy Mouse mode the edge gate uses and where it came from (#48). Mode (Enable | Ctrl | Shift | Disable), Source (Locked: EasyMouseMode set by an environment variable or the command line | Saved: easy-mouse.json | Configured: appsettings or the active profile).</summary>
     public static readonly EventId EasyMouseMode = new(3060, nameof(EasyMouseMode));
 
