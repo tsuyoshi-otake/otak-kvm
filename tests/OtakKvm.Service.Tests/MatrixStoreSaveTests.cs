@@ -143,6 +143,78 @@ public sealed class MatrixStoreSaveTests : IDisposable
     }
 
     [Fact]
+    public void Save_OfASmallerLayout_PlacesAPeerConnectedMeanwhileInsideIt()
+    {
+        var store = NewStore();
+        store.EnsurePeer(Self, PeerB, "pc-b", NoneConnected); // (1,0)
+        var editStart = store.Snapshot().Revision;
+        store.EnsurePeer(Self, PeerC, "pc-c", NoneConnected); // (2,0), outside 2x2
+
+        var result = store.Save(Layout(2, 2, (0, 0, Self), (1, 0, PeerB)), editStart);
+
+        result.Outcome.ShouldBe(MatrixSaveOutcome.Merged);
+        (result.Kept, result.Dropped).ShouldBe((1, 0));
+        store.Current.At(0, 1).ShouldBe(PeerC);
+    }
+
+    [Fact]
+    public void Save_OfAnEditThatAlreadyHoldsThePeer_KeepsItWhereTheEditPutIt()
+    {
+        var store = NewStore();
+        var editStart = store.Snapshot().Revision;
+        store.EnsurePeer(Self, PeerB, "pc-b", NoneConnected); // (1,0)
+        var edit = Layout(4, 4, (0, 0, Self), (2, 2, PeerB));
+
+        var result = store.Save(edit, editStart);
+
+        result.Outcome.ShouldBe(MatrixSaveOutcome.Saved);
+        store.Current.ShouldBe(edit);
+    }
+
+    [Fact]
+    public void Save_FromBeforeSeveralPeersConnected_PlacesThemInReadingOrder()
+    {
+        // Six peers connect after the editor opened, and the edit uses every
+        // slot they got: they fill the free slots in the order of their own.
+        var store = NewStore();
+        store.Save(Layout(4, 4, (0, 0, Self)), store.Snapshot().Revision);
+        var editStart = store.Snapshot().Revision;
+        (int X, int Y)[] used = [(1, 0), (2, 0), (3, 0), (0, 1), (1, 1), (2, 1)];
+        (int X, int Y)[] free = [(3, 1), (0, 2), (1, 2), (2, 2), (3, 2), (0, 3)];
+        var edit = Layout(4, 4, (0, 0, Self));
+        for (var i = 0; i < used.Length; i++)
+        {
+            var placement = store.EnsurePeer(Self, new MachineId(0x10u + (uint)i), $"pc-{i}", NoneConnected);
+            (placement.X, placement.Y).ShouldBe(used[i]);
+            edit = edit.WithSlot(used[i].X, used[i].Y, new MachineId(0x20u + (uint)i));
+        }
+
+        store.Save(edit, editStart).Kept.ShouldBe(used.Length);
+
+        free.Select(slot => store.Current.At(slot.X, slot.Y))
+            .ShouldBe(Enumerable.Range(0, free.Length).Select(i => new MachineId(0x10u + (uint)i)));
+    }
+
+    [Fact]
+    public void Save_NamesInTheEdit_AreUsedOnlyForMachinesInItWithoutAStoredName()
+    {
+        var store = NewStore();
+        store.EnsurePeer(Self, PeerB, "pc-b", NoneConnected);
+
+        store.Save(
+            Layout(4, 4, (0, 0, Self), (1, 0, PeerB), (2, 0, Offline)),
+            store.Snapshot().Revision,
+            new Dictionary<MachineId, string> { [PeerB] = "an older name", [Offline] = "pc-x", [PeerC] = "not in the edit" });
+
+        foreach (var current in new[] { store, NewStore() })
+        {
+            current.NameOf(PeerB).ShouldBe("pc-b");
+            current.NameOf(Offline).ShouldBe("pc-x");
+            current.NameOf(PeerC).ShouldBeNull();
+        }
+    }
+
+    [Fact]
     public void Save_FromAnOlderRevision_StillRemovesWhatTheUserRemoved()
     {
         var store = NewStore();

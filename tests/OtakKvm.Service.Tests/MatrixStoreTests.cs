@@ -170,6 +170,53 @@ public sealed class MatrixStoreTests : IDisposable
     }
 
     [Fact]
+    public void NewInstallation_StartsWithAnEmptyFourByFourLayout()
+    {
+        var layout = new MatrixStore(_path).Current;
+
+        (layout.Width, layout.Height).ShouldBe((4, 4));
+        layout.Slots.ShouldBeEmpty();
+    }
+
+    [Fact]
+    public void FilePath_IsTheGivenFile_AndMatrixJsonInProgramDataByDefault()
+    {
+        new MatrixStore(_path).FilePath.ShouldBe(_path);
+
+        // Opening the default store only reads; nothing is written before a
+        // peer is placed or a layout is saved.
+        new MatrixStore().FilePath.ShouldBe(Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "otak-kvm", "matrix.json"));
+    }
+
+    [Fact]
+    public void RenamedPc_GetsItsNewName()
+    {
+        var store = new MatrixStore(_path);
+        store.EnsurePeer(Self, new MachineId(0x1u), "pc-b", NoneConnected);
+
+        store.EnsurePeer(Self, new MachineId(0x1u), "den-pc", NoneConnected)
+            .Kind.ShouldBe(PeerPlacementKind.AlreadyPresent);
+
+        store.NameOf(new MachineId(0x1u)).ShouldBe("den-pc");
+        new MatrixStore(_path).NameOf(new MachineId(0x1u)).ShouldBe("den-pc");
+    }
+
+    [Fact]
+    public void BlankDisplayName_CountsAsNoName()
+    {
+        var store = new MatrixStore(_path);
+        store.EnsurePeer(Self, new MachineId(0x1u), "  ", NoneConnected);
+        store.NameOf(new MachineId(0x1u)).ShouldBeNull();
+
+        // A nameless machine that is offline gives its slot up; a named one would keep it.
+        var placement = store.EnsurePeer(Self, new MachineId(0x2u), "pc-c", NoneConnected);
+
+        placement.Kind.ShouldBe(PeerPlacementKind.ReplacedStale);
+        placement.Replaced.ShouldBe(new MachineId(0x1u));
+    }
+
+    [Fact]
     public void SelfAndNone_AreIgnored()
     {
         var store = new MatrixStore(_path);
