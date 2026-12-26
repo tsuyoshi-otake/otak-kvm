@@ -170,6 +170,9 @@ public sealed class PacketRouter : IDisposable
     /// <summary>True while a session for <paramref name="id"/> is registered.</summary>
     public bool HasPeer(MachineId id) => _peers.ContainsKey(id);
 
+    /// <summary>Whether any peer has a live session.</summary>
+    public bool HasPeers => !_peers.IsEmpty;
+
     /// <summary>
     /// Route an event originating locally (from the input hook) to every
     /// relevant peer. A local event is never an echo, so it is not checked

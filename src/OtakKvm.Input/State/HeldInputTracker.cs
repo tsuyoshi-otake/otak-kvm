@@ -88,6 +88,19 @@ public sealed class HeldInputTracker
     }
 
     /// <summary>
+    /// Forget every recorded mouse button; keys stay. For when the mouse hook
+    /// goes (#81): a press left here would block edge pushes (#37) after its
+    /// release went unseen.
+    /// </summary>
+    public void ForgetButtons()
+    {
+        lock (_gate)
+        {
+            _held.RemoveAll(h => h.Press is MouseButtonEvent);
+        }
+    }
+
+    /// <summary>
     /// Forget every press sent to <paramref name="destination"/> and return
     /// the matching releases, newest press first (Alt is released before
     /// the Ctrl pressed ahead of it). Each release keeps the press's key or

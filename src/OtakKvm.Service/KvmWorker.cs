@@ -657,6 +657,7 @@ internal sealed class KvmWorker(
         switcher.HideCursorWhenRemote = opts.HideCursorWhenRemote;
         engine.AttachSwitcher(switcher);
         engine.AttachOwnership(ownership);
+        engine.AttachPeerPresence(() => router.HasPeers);
 
         var sessionLoss = new SessionLossHandler(
             id => switcher.ReturnLocalIfUnreachable(id, OtakKvm.Input.Switching.SwitchTrigger.SessionLoss),

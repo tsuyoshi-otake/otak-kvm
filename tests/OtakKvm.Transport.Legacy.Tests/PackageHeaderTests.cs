@@ -45,6 +45,38 @@ public class PackageHeaderTests
     }
 
     [Fact]
+    public void Checksum_IsTheWrappingByteSum_ForAnyPacket_AndIgnoresWhatFollows()
+    {
+        // The vector sum (#81) must equal MWB's byte loop for every packet.
+        var random = new Random(81);
+        for (var round = 0; round < 2000; round++)
+        {
+            var packet = new byte[LegacyDATA.SmallSize + (round % 2 * 32)];
+            random.NextBytes(packet);
+            if (round == 0)
+            {
+                Array.Fill(packet, (byte)0xFF);
+            }
+
+            var magic = (uint)random.NextInt64(0, 1L << 32);
+            PackageHeader.Stamp(packet, magic);
+
+            byte expected = 0;
+            for (var i = 2; i < LegacyDATA.SmallSize; i++)
+            {
+                expected += packet[i];
+            }
+
+            packet[1].ShouldBe(expected);
+            PackageHeader.Validate(packet, magic).ShouldBeTrue();
+
+            // One changed byte among those summed is noticed.
+            packet[4 + (round % 28)] ^= 0x10;
+            PackageHeader.Validate(packet, magic).ShouldBeFalse();
+        }
+    }
+
+    [Fact]
     public void StampAndValidate_AreReciprocal()
     {
         const uint magic = 0x12345678u;

@@ -1,3 +1,4 @@
+using System.IO.Pipes;
 using OtakKvm.Ipc;
 using OtakKvm.Ipc.JsonRpc;
 
@@ -20,6 +21,24 @@ public class NdjsonRpcTests
             pipeName, TimeSpan.FromSeconds(5));
         var result = await client.CallAsync<string>("ping");
         result.ShouldBe("pong");
+    }
+
+    [Fact]
+    public async Task Start_ReturnsWithThePipeThere()
+    {
+        // A client that waits for a missing pipe keeps a pool thread busy, so
+        // on a 2-core machine a pipe created later on the pool may never come.
+        for (var i = 0; i < 20; i++)
+        {
+            var pipeName = UniquePipeName();
+            await using var server = new NdjsonRpcServer(pipeName);
+            server.Start();
+
+            await using var client = new NamedPipeClientStream(
+                ".", pipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
+            client.Connect(0);      // one try, no waiting
+            client.IsConnected.ShouldBeTrue();
+        }
     }
 
     [Fact]

@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Threading.Channels;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -44,6 +45,9 @@ public sealed class InputEngine : IDisposable
     private OtakKvm.Input.State.CursorOwnership? _ownership;
     private Action<MachineId, MachineId>? _ownershipSwitchedHandler;
     private CapturedInputGate? _gate;
+    private Func<bool>? _anyPeer;
+    private bool _mouseCaptureOn = true;    // written on the hook thread under _hookGate
+    private int _mouseCaptureUpdatePending; // 0/1; 1 = an update is queued on the hook thread
     private int _calibrateOnNextMove;   // 0/1 flag; 1 = skip the next move
     private int _parkX;                 // parked-cursor anchor (pixels)
     private int _parkY;
@@ -129,6 +133,19 @@ public sealed class InputEngine : IDisposable
     }
 
     /// <summary>
+    /// Say whether any peer is connected, so the mouse hook is installed only
+    /// while it has a use (#81). Windows wakes the hook thread for every mouse
+    /// event, and with no peer there is no edge to cross and nobody to forward
+    /// to. The answer is read again every second and on every ownership
+    /// switch, on any thread. The keyboard hook always stays: hotkeys work
+    /// without peers. Without this call, or without
+    /// <see cref="AttachOwnership"/>, the mouse hook always stays too. Call
+    /// <b>before</b> <see cref="Start"/>.
+    /// </summary>
+    public void AttachPeerPresence(Func<bool> anyPeer) =>
+        _anyPeer = anyPeer ?? throw new ArgumentNullException(nameof(anyPeer));
+
+    /// <summary>
     /// Whether a mouse button pressed through the hook is still held on
     /// <paramref name="machine"/> (this PC or the peer that got the press).
     /// The switcher refuses edge pushes during such a drag (#37). False
@@ -152,6 +169,9 @@ public sealed class InputEngine : IDisposable
         Volatile.Write(ref _parkY, parkY);
         _remotePointer.Reset();
         Volatile.Write(ref _calibrateOnNextMove, 1);
+
+        // ALL PC mode absorbs the mouse with no peer connected too.
+        RequestMouseCaptureUpdate();
     }
 
     /// <summary>
@@ -160,6 +180,12 @@ public sealed class InputEngine : IDisposable
     /// completes on <see cref="Dispose"/>.
     /// </summary>
     public ChannelReader<InputEvent> Captured => _captured.Reader;
+
+    /// <summary>Whether the mouse hook is meant to be installed now (#81).</summary>
+    internal bool MouseCaptureOn => Volatile.Read(ref _mouseCaptureOn);
+
+    /// <summary>Whether a mouse button is physically down, as Windows sees it (tests replace it).</summary>
+    internal Func<bool> AnyMouseButtonDown { get; init; } = InputActivityProbe.AnyMouseButtonDown;
 
     /// <summary>What the hook callbacks record about themselves (#36).</summary>
     internal HookHealth HookHealth => _hookHealth;
@@ -208,6 +234,7 @@ public sealed class InputEngine : IDisposable
             pump.Start(
                 _ =>
                 {
+                    Volatile.Write(ref _mouseCaptureOn, MouseCaptureWanted());
                     (installHooks ?? InstallInputHooks)();
                     _desktopSwitch = new DesktopSwitchWatcher();
                     if (!_desktopSwitch.Install(() => ResetInputState("DesktopSwitch")))
@@ -243,11 +270,126 @@ public sealed class InputEngine : IDisposable
             ReinstallHooksAsync,
             InputActivityProbe.LastInputTick,
             () => InputActivityProbe.IsInputDesktopOf(pump.ThreadId),
-            _logger);
+            _logger,
+            mouseCaptureOn: () =>
+            {
+                RequestMouseCaptureUpdate();
+                return MouseCaptureOn;
+            });
         _watchdog.Start();
         _started = true;
         _logger.LogInformation("Input engine started (self={SelfId})", _selfId);
+        if (!MouseCaptureOn)
+        {
+            LogMouseCapture();
+        }
+
         ScreenGeometryReport.Log(_logger, _monitors);
+    }
+
+    private bool MouseCaptureWanted() =>
+        _anyPeer is null || _ownership is null || !_ownership.IsLocal || _anyPeer();
+
+    // From any thread: the watchdog's timer and every ownership switch. Never
+    // waits for the hook thread, and queues at most one update on it. A request
+    // that is lost (the thread is ending) or an update that finds the hook
+    // still not wanted is made up for by the next timer tick.
+    private void RequestMouseCaptureUpdate()
+    {
+        if (_pump is not { } pump
+            || MouseCaptureWanted() == MouseCaptureOn
+            || Interlocked.Exchange(ref _mouseCaptureUpdatePending, 1) == 1)
+        {
+            return;
+        }
+
+        _ = UpdateMouseCaptureAsync(pump);
+    }
+
+    // Logs off the hook thread: the file sink writes synchronously.
+    private async Task UpdateMouseCaptureAsync(HookMessageThread pump)
+    {
+        var before = MouseCaptureOn;
+        try
+        {
+            await pump.InvokeAsync(UpdateMouseCapture).ConfigureAwait(false);
+        }
+        catch (ObjectDisposedException)
+        {
+            // Input capture is stopping.
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "The mouse hook could not be updated; it is tried again");
+        }
+        finally
+        {
+            Volatile.Write(ref _mouseCaptureUpdatePending, 0);
+        }
+
+        if (MouseCaptureOn != before)
+        {
+            LogMouseCapture();
+        }
+    }
+
+    private void LogMouseCapture() => _logger.LogInformation(
+        KvmLogEvents.MouseCaptureChanged, "Mouse capture {State}", MouseCaptureOn ? "On" : "Off");
+
+    // On the hook thread.
+    private void UpdateMouseCapture()
+    {
+        lock (_hookGate)
+        {
+            var wanted = MouseCaptureWanted();
+            if (_disposed || wanted == _mouseCaptureOn)
+            {
+                return;
+            }
+
+            if (!wanted)
+            {
+                // Off before the hook goes, so the watchdog never takes the
+                // input it no longer sees for a lost hook.
+                Volatile.Write(ref _mouseCaptureOn, false);
+                _mouseHook?.Dispose();
+                _mouseHook = null;
+
+                // Their releases will not be seen.
+                _gate?.ForgetButtons();
+            }
+            else
+            {
+                // A press made while the hook was off is unknown to the gate,
+                // so an edge push would cut that drag short (#37). Wait for
+                // its end; a remote owner needs the mouse at once.
+                if (_ownership is { IsLocal: true } && AnyMouseButtonDown())
+                {
+                    return;
+                }
+
+                try
+                {
+                    InstallMouseHook();
+                }
+                catch (Win32Exception ex)
+                {
+                    // On, but missing: the watchdog finds it silent and
+                    // reinstalls with its backoff (3052).
+                    _logger.LogWarning(ex, "The mouse hook could not be installed again");
+                }
+
+                _hookHealth.MarkInstalled();
+                Volatile.Write(ref _mouseCaptureOn, true);
+            }
+        }
+    }
+
+    // Caller holds _hookGate, on the hook thread.
+    private void InstallMouseHook()
+    {
+        _mouseHook = new LowLevelMouseHook(_hookHealth);
+        _mouseHook.Install(OnMouseCapturedAbsorbing);
     }
 
     // On the hook thread.
@@ -255,8 +397,11 @@ public sealed class InputEngine : IDisposable
     {
         lock (_hookGate)
         {
-            _mouseHook = new LowLevelMouseHook(_hookHealth);
-            _mouseHook.Install(OnMouseCapturedAbsorbing);
+            if (_mouseCaptureOn)
+            {
+                InstallMouseHook();
+            }
+
             _keyboardHook = new LowLevelKeyboardHook(_hookHealth);
             _keyboardHook.Install(OnKeyboardCaptured);
         }
@@ -272,7 +417,8 @@ public sealed class InputEngine : IDisposable
     }
 
     /// <summary>
-    /// Remove and install both low-level hooks again on the hook thread
+    /// Remove and install the low-level hooks again on the hook thread, the
+    /// mouse hook only while <see cref="MouseCaptureOn"/>
     /// (<see cref="HookWatchdog"/>, when Windows removed them). Does nothing
     /// once the engine is disposed. The task does not complete while the
     /// hook thread is stuck; the watchdog bounds its wait.
@@ -346,7 +492,8 @@ public sealed class InputEngine : IDisposable
             modifiersWereDown);
     }
 
-    private bool OnMouseCapturedAbsorbing(LowLevelMouseEvent raw)
+    /// <summary>The mouse hook's sink; true swallows the event (internal for tests).</summary>
+    internal bool OnMouseCapturedAbsorbing(LowLevelMouseEvent raw)
     {
         // Don't feed our own injected events back into the capture stream.
         if ((raw.Flags & NativeMethods.LLMHF_INJECTED) != 0)
@@ -358,10 +505,28 @@ public sealed class InputEngine : IDisposable
         // cursor. When a remote owns, absorbed moves drift raw.X/Y toward
         // the virtual-desktop edge (the OS cursor is frozen), which would
         // fire a flood of spurious edge hits.
-        if (raw.WindowMessage == NativeMethods.WM_MOUSEMOVE
-            && (_ownership is null || _ownership.IsLocal))
+        var isMove = raw.WindowMessage == NativeMethods.WM_MOUSEMOVE;
+        if (isMove && (_ownership is null || _ownership.IsLocal))
         {
             _edgeDetector.Observe(raw.X, raw.Y);
+        }
+
+        // Moves are by far the most frequent event and are either left to
+        // Windows or measured from the park point, so no event is built from
+        // the pixel position (#81). The owner is read after the edge check,
+        // which may have switched it.
+        if (isMove && _ownership is not null && _gate is not null)
+        {
+            var owner = _ownership.ActiveMachine;
+            if (owner == _ownership.Self)
+            {
+                return false;
+            }
+
+            // Translate pt→delta→accumulator in MWB's "LastPos stays at park
+            // center" style (see MouseWithoutBorders InputHook.cs MouseHookProc).
+            ForwardRemoteMouseMove(raw, NanosNow(), owner);
+            return true;
         }
 
         var ts = NanosNow();
@@ -397,22 +562,7 @@ public sealed class InputEngine : IDisposable
             return false;
         }
 
-        if (evt is not MouseMoveEvent)
-        {
-            return _gate.Route(evt);
-        }
-
-        // Moves go to the current owner. Translate pt→delta→accumulator in
-        // MWB's "LastPos stays at park center" style (see
-        // MouseWithoutBorders InputHook.cs MouseHookProc).
-        var owner = _ownership.ActiveMachine;
-        if (owner == _ownership.Self)
-        {
-            return false;
-        }
-
-        ForwardRemoteMouseMove(raw, ts, owner);
-        return true;
+        return _gate.Route(evt);
     }
 
     private void ForwardRemoteMouseMove(LowLevelMouseEvent raw, long ts, MachineId owner)

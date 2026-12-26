@@ -184,6 +184,20 @@ public class PacketRouterTests
     }
 
     [Fact]
+    public void HasPeers_FollowsTheRegisteredPeers()
+    {
+        using var router = new PacketRouter();
+        router.HasPeers.ShouldBeFalse();
+        var peer = new FakePeer(new MachineId(0x10u));
+
+        router.AddPeer(peer);
+        router.HasPeers.ShouldBeTrue();
+
+        router.RemovePeer(peer);
+        router.HasPeers.ShouldBeFalse();
+    }
+
+    [Fact]
     public void ReplacePeer_SwapsTheInstance_WithoutTheIdEverBeingUnregistered()
     {
         using var router = new PacketRouter();

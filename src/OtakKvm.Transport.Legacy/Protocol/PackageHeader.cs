@@ -1,3 +1,5 @@
+using System.Runtime.Intrinsics;
+
 namespace OtakKvm.Transport.Legacy.Protocol;
 
 /// <summary>
@@ -43,15 +45,19 @@ public static class PackageHeader
 
         packet[3] = (byte)((magicNumber >> 24) & 0xFF);
         packet[2] = (byte)((magicNumber >> 16) & 0xFF);
-        packet[1] = 0;
+        packet[1] = Checksum(packet);
+    }
 
-        byte sum = 0;
-        for (var i = 2; i < LegacyDATA.SmallSize; i++)
-        {
-            sum += packet[i];
-        }
-
-        packet[1] = sum;
+    /// <summary>
+    /// Sum of bytes[2..32], modulo 256. A packet is exactly two 128-bit
+    /// vectors, which every x64 and Arm64 CPU has (#81); wider ones would only
+    /// add the step that folds them back.
+    /// </summary>
+    private static byte Checksum(ReadOnlySpan<byte> packet)
+    {
+        var sums = Vector128.Create(packet[..Vector128<byte>.Count])
+            + Vector128.Create(packet.Slice(Vector128<byte>.Count, Vector128<byte>.Count));
+        return (byte)(Vector128.Sum(sums) - packet[0] - packet[1]);
     }
 
     /// <summary>
@@ -73,13 +79,7 @@ public static class PackageHeader
             return false;
         }
 
-        byte sum = 0;
-        for (var i = 2; i < LegacyDATA.SmallSize; i++)
-        {
-            sum += packet[i];
-        }
-
-        return packet[1] == sum;
+        return packet[1] == Checksum(packet);
     }
 
     /// <summary>
