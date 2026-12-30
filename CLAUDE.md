@@ -344,12 +344,12 @@ rerunning on all cores.
 
 ## Tray icon gotcha
 
-`H.NotifyIcon.Wpf`'s `TaskbarIcon.IconSource` setter re-reads the
-backing URI — a `BitmapImage` built from `StreamSource` NREs inside
-the library. The 4 state icons in `TrayHost` are therefore persisted
-to `%TEMP%\otak-kvm-tray\*.ico` first (via `Bitmap.GetHicon` +
-`Icon.Save`) and the `BitmapImage` points at `UriSource`. Respect
-that constraint if you add more dynamic icons.
+Set `TaskbarIcon.Icon`, never `IconSource`. The `IconSource` setter reads
+the backing URI again on every change: a `BitmapImage` built from
+`StreamSource` NREs inside the library, and one backed by a file in
+`%TEMP%` throws into the dispatcher once that file is gone. `TrayHost.ShowState`
+therefore hands over an icon drawn in memory (`TrayIconRenderer`), a new one
+each time because the library disposes the icon it replaces.
 
 H.NotifyIcon raises the tray events (`TrayLeftMouseUp` and the rest)
 inside its message window's window procedure, which catches nothing: an

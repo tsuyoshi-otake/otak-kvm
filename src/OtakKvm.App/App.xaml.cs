@@ -20,6 +20,7 @@ public partial class App : Application
     private EventWaitHandle? _showSignal;
     private RegisteredWaitHandle? _showWait;
     private bool _endWithoutRuntimeShutdown;
+    private readonly HashSet<Type> _shownFailures = [];
 
     /// <summary>Shared by the tray and the About page; set before either exists.</summary>
     internal AppUpdater? Updater { get; private set; }
@@ -218,19 +219,26 @@ public partial class App : Application
             return;
         }
 
-        // Known IPC failures get their own sentence; FriendlyError logs any
-        // other exception itself, so log here only when it did not.
-        var text = FriendlyError.Describe(e.Exception);
-        if (text != FriendlyError.Unexpected)
+        AppErrorLog.Write("unhandled (UI thread)", e.Exception);
+        e.Handled = true;
+
+        // A toast, not a dialog: the tray keeps running, so there is nothing
+        // to answer. Once per kind of failure, because one that comes back
+        // with every poll would otherwise show every 5 s; the log has all.
+        if (!_shownFailures.Add(e.Exception.GetType()))
         {
-            AppErrorLog.Write("unhandled (UI thread)", e.Exception);
+            return;
         }
 
-        MessageBox.Show(
-            text + Environment.NewLine + Environment.NewLine + "otak-kvm はこのまま動作を続けます。",
-            "otak-kvm",
-            MessageBoxButton.OK,
-            MessageBoxImage.Error);
-        e.Handled = true;
+        var text = FriendlyError.DescribeUnhandled(e.Exception);
+        if (_tray is not null)
+        {
+            _tray.ShowNotification(TrayHost.NotificationCategory.Error, "otak-kvm", text);
+            return;
+        }
+
+        // The tray icon itself could not be created: nothing else can tell
+        // the user why the app does not appear.
+        MessageBox.Show(text, "otak-kvm", MessageBoxButton.OK, MessageBoxImage.Error);
     }
 }

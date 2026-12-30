@@ -1,12 +1,14 @@
-using System.IO;
+using System.Drawing;
+using System.Windows.Threading;
+using H.NotifyIcon;
 using OtakKvm.App.ViewModels;
 
 namespace OtakKvm.App.Tests;
 
 /// <summary>
-/// The .ico container the tray icon is written as: the shell only loads it
-/// when the directory header, the per-frame entries and the data offsets
-/// agree with the PNG frames that follow.
+/// The tray icon of each state, and the .ico container it is built as: it
+/// only loads when the directory header, the per-frame entries and the data
+/// offsets agree with the PNG frames that follow.
 /// </summary>
 public sealed class TrayIconRendererTests
 {
@@ -38,36 +40,80 @@ public sealed class TrayIconRendererTests
         Assert.Throws<ArgumentOutOfRangeException>(() => TrayIconRenderer.BuildIco([257], [[1]]));
     }
 
-    [Fact]
-    public void DeleteStateIcons_RemovesTheDirectoryAndItsIcons()
+    [Theory]
+    [InlineData(nameof(TrayState.Disconnected), 16)]
+    [InlineData(nameof(TrayState.Connecting), 20)]
+    [InlineData(nameof(TrayState.Connected), 24)]
+    [InlineData(nameof(TrayState.Error), 32)]
+    public void CreateStateIcon_HasTheRequestedSizeAndTheBadgeOfTheState(string stateName, int size)
     {
-        var dir = Path.Combine(Path.GetTempPath(), "otak-kvm-tests", Guid.NewGuid().ToString("N"), "otak-kvm-tray");
-        Directory.CreateDirectory(dir);
-        File.WriteAllBytes(Path.Combine(dir, $"{TrayState.Connected}.ico"), [1, 2, 3]);
-        File.WriteAllBytes(Path.Combine(dir, $"{TrayState.Error}.ico"), [4, 5, 6]);
+        var state = Enum.Parse<TrayState>(stateName);
 
-        TrayIconRenderer.DeleteStateIcons(dir);
+        using var icon = TrayIconRenderer.CreateStateIcon(state, new Size(size, size));
 
-        Directory.Exists(dir).ShouldBeFalse();
+        icon.Size.ShouldBe(new Size(size, size));
+        using var picture = icon.ToBitmap();
+        var insideTheDot = (int)(size * 0.75f);
+        picture.GetPixel(insideTheDot, insideTheDot).ToArgb()
+            .ShouldBe(TrayIconRenderer.BadgeColor(state).ToArgb());
+        picture.GetPixel(0, 0).A.ShouldBeLessThan((byte)255); // the logo's rounded corner stays see-through
     }
 
+    /// <summary>
+    /// The state icons used to be files in %TEMP% that the library read again
+    /// on every change. Once they were gone, each change of the connection
+    /// state raised an error dialog that blamed the Service.
+    /// </summary>
     [Fact]
-    public void DeleteStateIcons_LeavesAMissingOrBusyDirectoryWithoutThrowing()
+    public void ShowState_ReplacesTheIcon_WithoutReadingAFile()
     {
-        var dir = Path.Combine(Path.GetTempPath(), "otak-kvm-tests", Guid.NewGuid().ToString("N"), "otak-kvm-tray");
-
-        Should.NotThrow(() => TrayIconRenderer.DeleteStateIcons(dir));
-
-        Directory.CreateDirectory(dir);
-        var busy = Path.Combine(dir, $"{TrayState.Connecting}.ico");
-        using (new FileStream(busy, FileMode.Create, FileAccess.ReadWrite, FileShare.None))
+        var (shown, replacedWasDisposed, source, failures) = LogViewModelTests.OnStaThread(() =>
         {
-            Should.NotThrow(() => TrayIconRenderer.DeleteStateIcons(dir));
-            File.Exists(busy).ShouldBeTrue();
-        }
+            var failures = new List<Exception>();
+            Dispatcher.CurrentDispatcher.UnhandledException += (_, e) =>
+            {
+                failures.Add(e.Exception);
+                e.Handled = true;
+            };
+            using var tray = new TaskbarIcon();
+            var shown = new List<int>();
+            var replacedWasDisposed = new List<bool>();
+            foreach (var state in new[] { TrayState.Connected, TrayState.Connecting, TrayState.Connected })
+            {
+                var replaced = tray.Icon;
+                TrayHost.ShowState(tray, state);
+                Dispatcher.CurrentDispatcher.Invoke(static () => { }, DispatcherPriority.Background);
+                if (replaced is not null)
+                {
+                    replacedWasDisposed.Add(IsDisposed(replaced));
+                }
 
-        TrayIconRenderer.DeleteStateIcons(dir);
-        Directory.Exists(dir).ShouldBeFalse();
+                using var picture = tray.Icon!.ToBitmap();
+                var insideTheDot = (int)(picture.Width * 0.75f);
+                shown.Add(picture.GetPixel(insideTheDot, insideTheDot).ToArgb());
+            }
+
+            return (shown, replacedWasDisposed, tray.IconSource, failures);
+        });
+
+        failures.ShouldBeEmpty();
+        shown.ShouldBe(new[] { TrayState.Connected, TrayState.Connecting, TrayState.Connected }
+            .Select(state => TrayIconRenderer.BadgeColor(state).ToArgb()));
+        replacedWasDisposed.ShouldBe([true, true]); // no icon handle left behind per change
+        source.ShouldBeNull();
+    }
+
+    private static bool IsDisposed(Icon icon)
+    {
+        try
+        {
+            _ = icon.Handle;
+            return false;
+        }
+        catch (ObjectDisposedException)
+        {
+            return true;
+        }
     }
 
     [Fact]

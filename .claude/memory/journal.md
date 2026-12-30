@@ -969,3 +969,21 @@
 - The tray replaced itself 52 s after the install instead of 8 s, because it waits while any Windows Installer transaction runs and the other product's test installs followed one another. As designed (#50).
 - Not verified: pressing the button on an installed version. v0.1.16 is the first one with it, so the next release is the first chance.
 - Learning: rules.md [release] (no time limit around msiexec).
+
+## 2026-12-27 slim-rewrite survey: nothing to rewrite (no issue, base ae07954)
+- Request: `/slim-rewrite` without a file.
+- Result: 135 production files changed in the last year; none repeats 25 % of its code. Among the 15 that cost the most reading the highest share is 2.3 % (`LegacyPeer`), so no rewrite was started, no model was used and no code changed.
+- Costs the most reading: `KvmWorker.cs` (7,551 tokens, 14 changes), of which `ExecuteAsync` is 818 lines. The pairing IPC methods (73 lines) and the profile IPC methods (about 80) have their own reasons to change, and none of the four commits with a single topic since the audits (2c40429, d1dc095, c9aa0e7, c1e5c2b) touched them. The matrix, switch and upload methods already have handler classes (`MatrixIpcHandler`, `IpcSwitchHandler`, `FileUploadHandler`); these two do not, and no test builds `KvmWorker`, so their Service side runs in no test.
+- Left alone: `KvmLogEvents` (a catalogue), `LegacyPeer` (one session's life, helpers already extracted), `TrayHost` (wires extracted classes together).
+- Not done: moving the pairing and profile methods into handlers of their own. An ordinary refactoring, proposed to the user.
+- Learning: long is not repetitive here. For this repository look at `split?`, not at a rewrite.
+
+## 2026-12-31 The "connection to the Service was lost" dialog was a missing tray icon file (#89, base ae07954)
+- Symptom: a modal error dialog 「サービスとの接続が切れました。再試行してください。」, 5 times on 2026-12-30 (20:16-20:17 and 23:59), each time the other PC went away or came back.
+- Root cause: the App log shows no lost Service connection. `%TEMP%\otak-kvm-tray` was gone while the tray had been running since 12-26, and `TaskbarIcon.IconSource` opens its file again on every change, so each change of the tray state threw DirectoryNotFoundException into the dispatcher. `FriendlyError.Describe` turned that IOException into "connection lost". What deleted the folder was not found.
+- Fix: `TrayHost.ShowState` sets `Icon` to one drawn in memory; no files, so the clean-up of #39 went away too. An unhandled UI exception is now a tray notification, once per exception type and run, instead of a dialog; every one is still logged. `DescribeUnhandled` names the Service only for ServiceUnavailableException and RpcException.
+- Verification: with ShowState temporarily made file-backed again, the new test run crashed with the logged exception; with the fix it passes, and 8 state changes on a real notification-area icon each reached the shell. Solution build with 0 warnings, 2,234 tests in 8 projects passed.
+- Not verified: the installed App with this change, and the notification itself on screen.
+- Scope (A): TrayHost, TrayIconRenderer, App.xaml.cs, FriendlyError and their tests. (B) The library had to be decompiled for who disposes an icon and which size it asks for. (C) `TrayIconRenderer` owns the picture, `TrayHost` which state is shown; the file system is no longer a dependency. (D) A change to the tray icon no longer needs the %TEMP% life cycle.
+- Side effect: at more than 100 % scaling the icon now uses the shell's small-icon size (SM_CXSMICON) instead of that size divided by the scale.
+- Learning: rules.md [WPF tray], [App].
