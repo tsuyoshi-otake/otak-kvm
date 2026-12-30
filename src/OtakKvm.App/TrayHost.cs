@@ -2,9 +2,9 @@ using System.ComponentModel;
 using System.IO;
 using System.Windows;
 using System.Windows.Controls;
-using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 using H.NotifyIcon;
+using H.NotifyIcon.Interop;
 using OtakKvm.App.ClipboardSharing;
 using OtakKvm.App.Updates;
 using OtakKvm.App.ViewModels;
@@ -55,8 +55,8 @@ internal sealed class TrayHost : IDisposable
             ToolTipText = TrayStatus.CheckingTooltip,
             NoLeftClickDelay = true,
             ContextMenu = BuildMenu(),
-            IconSource = BuildStateIcon(TrayState.Disconnected),
         };
+        ShowState(_icon, _lastState);
         TrayIconClicks.Attach(_icon, () => _app.ShowMainWindow());
 
         _icon.ForceCreate();
@@ -333,36 +333,18 @@ internal sealed class TrayHost : IDisposable
         }
 
         _lastState = state;
-        _icon.IconSource = BuildStateIcon(state);
+        ShowState(_icon, state);
     }
 
-    private static readonly Dictionary<TrayState, BitmapImage> _iconCache = new();
-
-    /// <summary>Where the state icons are written (per user: %TEMP%).</summary>
-    private static readonly string IconDirectory = Path.Combine(Path.GetTempPath(), "otak-kvm-tray");
-
-    private static BitmapImage BuildStateIcon(TrayState state)
-    {
-        if (_iconCache.TryGetValue(state, out var cached))
-        {
-            return cached;
-        }
-
-        // H.NotifyIcon's IconSource setter re-reads the underlying URI,
-        // so a pure StreamSource-backed BitmapImage NREs. Persist each
-        // state variant as a real .ico file under %TEMP% and hand back
-        // a URI-backed BitmapImage pointing at it.
-        var path = TrayIconRenderer.WriteStateIcon(state, IconDirectory);
-
-        var img = new BitmapImage();
-        img.BeginInit();
-        img.CacheOption = BitmapCacheOption.OnLoad;
-        img.UriSource = new Uri(path, UriKind.Absolute);
-        img.EndInit();
-        img.Freeze();
-        _iconCache[state] = img;
-        return img;
-    }
+    /// <summary>
+    /// Show the icon for <paramref name="state"/>. Sets <c>Icon</c>, not
+    /// <c>IconSource</c>: that one reads its file again on every change and
+    /// throws into the dispatcher when the file is gone. The library disposes
+    /// the icon it replaces, so each call makes a new one.
+    /// </summary>
+    internal static void ShowState(TaskbarIcon icon, TrayState state) =>
+        icon.Icon = TrayIconRenderer.CreateStateIcon(
+            state, IconUtilities.GetRequiredCustomIconSize(largeIcon: false));
 
     internal enum NotificationCategory
     {
@@ -504,9 +486,5 @@ internal sealed class TrayHost : IDisposable
         _clipboardListener?.Dispose();
         _clipboardSync.Dispose();
         _icon.Dispose();
-
-        // The state icons exist only for the tray icon just disposed; do not
-        // leave them in %TEMP% after the app exits or is uninstalled (#39).
-        TrayIconRenderer.DeleteStateIcons(IconDirectory);
     }
 }

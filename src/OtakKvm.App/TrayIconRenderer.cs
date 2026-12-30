@@ -16,7 +16,9 @@ namespace OtakKvm.App;
 /// Each size the shell may ask for (100–300 % scaling) is drawn on its own
 /// rather than scaled from one bitmap, and stored as a PNG frame with real
 /// alpha. <c>Bitmap.GetHicon</c> + <c>Icon.Save</c> drops the alpha
-/// channel and leaves jagged black edges.
+/// channel and leaves jagged black edges. The icon never goes through a
+/// file: files in %TEMP% can disappear while the tray still needs them
+/// (#89).
 /// </remarks>
 internal static class TrayIconRenderer
 {
@@ -35,35 +37,15 @@ internal static class TrayIconRenderer
     };
 
     /// <summary>
-    /// Write the icon for <paramref name="state"/> to
-    /// <paramref name="directory"/> and return its path.
+    /// A new icon for <paramref name="state"/>, with the frame closest to
+    /// <paramref name="size"/>. The caller owns it.
     /// </summary>
-    public static string WriteStateIcon(TrayState state, string directory)
+    public static Icon CreateStateIcon(TrayState state, System.Drawing.Size size)
     {
         using var logo = LoadLogo();
-        var frames = Sizes.Select(size => RenderPng(logo, size, BadgeColor(state))).ToArray();
-
-        Directory.CreateDirectory(directory);
-        var path = Path.Combine(directory, $"{state}.ico");
-        File.WriteAllBytes(path, BuildIco(Sizes, frames));
-        return path;
-    }
-
-    /// <summary>
-    /// Delete <paramref name="directory"/> and the icons
-    /// <see cref="WriteStateIcon"/> wrote there (#39). Best effort: a file
-    /// still in use or a directory already gone is left as it is.
-    /// </summary>
-    public static void DeleteStateIcons(string directory)
-    {
-        try
-        {
-            Directory.Delete(directory, recursive: true);
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            // Next start writes the icons again; nothing to report.
-        }
+        var frames = Sizes.Select(px => RenderPng(logo, px, BadgeColor(state))).ToArray();
+        using var ico = new MemoryStream(BuildIco(Sizes, frames));
+        return new Icon(ico, size);
     }
 
     /// <summary>
@@ -116,7 +98,7 @@ internal static class TrayIconRenderer
 
     private static Bitmap LoadLogo()
     {
-        var resource = Application.GetResourceStream(new Uri("pack://application:,,,/Assets/app.ico", UriKind.Absolute))
+        var resource = Application.GetResourceStream(new Uri("/otak-kvm;component/Assets/app.ico", UriKind.Relative))
             ?? throw new InvalidOperationException("Assets/app.ico is missing.");
         using var stream = resource.Stream;
         using var icon = new Icon(stream, 256, 256);

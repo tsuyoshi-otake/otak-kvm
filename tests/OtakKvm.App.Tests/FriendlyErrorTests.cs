@@ -49,6 +49,20 @@ public class FriendlyErrorTests
     }
 
     [Fact]
+    public void DescribeUnhandled_BlamesTheServiceOnlyForItsOwnFailures()
+    {
+        // A missing file is an IOException too, and was shown as "the
+        // connection to the Service was lost".
+        FriendlyError.DescribeUnhandled(new DirectoryNotFoundException("Connecting.ico"))
+            .ShouldBe(FriendlyError.Unexpected);
+        FriendlyError.DescribeUnhandled(new IOException("x")).ShouldBe(FriendlyError.Unexpected);
+        FriendlyError.DescribeUnhandled(new ServiceUnavailableException("pipe"))
+            .ShouldBe(FriendlyError.ServiceUnavailable);
+        FriendlyError.DescribeUnhandled(new RpcException(-32603, "InvalidOperationException: boom"))
+            .ShouldContain("boom");
+    }
+
+    [Fact]
     public void Describe_Unexpected_HidesTheTypeAndLogsIt()
     {
         var dir = Path.Combine(Path.GetTempPath(), "otak-kvm-app-tests", Guid.NewGuid().ToString("N"));

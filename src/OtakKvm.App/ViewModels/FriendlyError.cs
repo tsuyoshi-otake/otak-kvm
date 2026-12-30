@@ -36,6 +36,15 @@ public static class FriendlyError
         _ => LogUnexpected(ex),
     };
 
+    /// <summary>
+    /// Message for an exception that reached the dispatcher from an unknown
+    /// place. Only a type the IPC client alone throws names the Service here:
+    /// an <see cref="IOException"/> can just as well be a missing file. The
+    /// caller logs the exception.
+    /// </summary>
+    public static string DescribeUnhandled(Exception ex) =>
+        ex is ServiceUnavailableException or RpcException ? Describe(ex) : Unexpected;
+
     /// <summary>Message for a file that <c>uploadFile</c> did not send.</summary>
     public static string DescribeUploadFailure(Exception ex) => (ex as RpcException)?.Message switch
     {
