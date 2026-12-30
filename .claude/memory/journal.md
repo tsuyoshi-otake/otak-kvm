@@ -983,7 +983,17 @@
 - Root cause: the App log shows no lost Service connection. `%TEMP%\otak-kvm-tray` was gone while the tray had been running since 12-26, and `TaskbarIcon.IconSource` opens its file again on every change, so each change of the tray state threw DirectoryNotFoundException into the dispatcher. `FriendlyError.Describe` turned that IOException into "connection lost". What deleted the folder was not found.
 - Fix: `TrayHost.ShowState` sets `Icon` to one drawn in memory; no files, so the clean-up of #39 went away too. An unhandled UI exception is now a tray notification, once per exception type and run, instead of a dialog; every one is still logged. `DescribeUnhandled` names the Service only for ServiceUnavailableException and RpcException.
 - Verification: with ShowState temporarily made file-backed again, the new test run crashed with the logged exception; with the fix it passes, and 8 state changes on a real notification-area icon each reached the shell. Solution build with 0 warnings, 2,234 tests in 8 projects passed.
-- Not verified: the installed App with this change, and the notification itself on screen.
+- Not verified: the new tray notification on screen (nothing has failed since). The installed build is in the v0.1.17 entry below.
 - Scope (A): TrayHost, TrayIconRenderer, App.xaml.cs, FriendlyError and their tests. (B) The library had to be decompiled for who disposes an icon and which size it asks for. (C) `TrayIconRenderer` owns the picture, `TrayHost` which state is shown; the file system is no longer a dependency. (D) A change to the tray icon no longer needs the %TEMP% life cycle.
 - Side effect: at more than 100 % scaling the icon now uses the shell's small-icon size (SM_CXSMICON) instead of that size divided by the scale.
 - Learning: rules.md [WPF tray], [App].
+
+## 2026-12-31 v0.1.17 release: the tray icon drawn in memory (#89, PR #90)
+- Request: 「リリースして再インストールしといて」.
+- PR #90 held the fix, the memory notes and the release notes together, so CI ran once: passed, automatic review without findings, independent verifier 7 of 7 (2,234 tests). Squashed as 49189db, same content as the verified head.
+- Pre-release checks: no secret, real account name or local user path in the tracked files; identities unchanged; repository public; LICENSE present.
+- Install before the tag (local build of 49189db, elevated `msiexec /qb`, 00:16:12-00:16:49, exit 0): DisplayVersion and both files 0.1.17+49189db; launcher and agent started 00:16:47; the tray replaced itself at 00:16:54. Machine id (Stored), profile, layout, Easy Mouse mode and the paired peer kept; Run entry and both firewall rules present. The peer was back over QUIC 1 s and over MWB 5 s after the start.
+- The new tray ran without a `%TEMP%\otak-kvm-tray` folder and wrote no error to the App log.
+- Release run 52778894287 passed. https://github.com/tsuyoshi-otake/otak-kvm/releases/tag/v0.1.17: the asset downloaded without signing in matches its .sha256, holds 0.1.17+49189db and the same 93 files as the local build (`wix msi decompile -x`, no install needed); notes equal to the section. The asset is the runner's build, so its hash differs from the installed one.
+- Since the start the Service log repeats one warning a minute, "2 live sessions under different ids" for the other PC, as it did before the update. Not looked into.
+- Not verified: the peer going away and coming back with the installed build (the case that showed the dialog); the update button from v0.1.16 to this release, because this PC was updated with the MSI. Another PC on v0.1.16 can show it.
